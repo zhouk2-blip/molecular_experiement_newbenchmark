@@ -1,0 +1,60 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://haco.local/schemas/objective-result.schema.json",
+  "title": "HACO Objective Result",
+  "oneOf": [
+    {
+      "type": "object",
+      "required": [
+        "schema_version", "status", "task", "seed", "oracle_calls",
+        "initial_top1", "final_top1", "improvement", "auc",
+        "proposal_attempts", "accepted_attempts", "invalid_attempts",
+        "duplicate_attempts", "budget_full_attempts", "validity",
+        "duplicate_rate", "valid_rate", "oracle_seconds", "wall_seconds",
+        "trajectory"
+      ],
+      "properties": {
+        "schema_version": {"type": "integer", "const": 1},
+        "status": {"const": "ok"},
+        "task": {"type": "string", "minLength": 1},
+        "seed": {"type": "integer"},
+        "oracle_calls": {"type": "integer", "minimum": 1},
+        "initial_top1": {"type": "number", "minimum": 0, "maximum": 1},
+        "final_top1": {"type": "number", "minimum": 0, "maximum": 1},
+        "improvement": {"type": "number", "minimum": 0, "maximum": 1},
+        "auc": {"type": "number", "minimum": 0, "maximum": 1},
+        "proposal_attempts": {"type": "integer", "minimum": 1},
+        "accepted_attempts": {"type": "integer", "minimum": 0},
+        "invalid_attempts": {"type": "integer", "minimum": 0},
+        "duplicate_attempts": {"type": "integer", "minimum": 0},
+        "budget_full_attempts": {"type": "integer", "minimum": 0},
+        "validity": {"type": "number", "minimum": 0, "maximum": 1},
+        "duplicate_rate": {"type": "number", "minimum": 0, "maximum": 1},
+        "valid_rate": {"type": "number", "minimum": 0, "maximum": 1},
+        "oracle_seconds": {"type": "number", "minimum": 0},
+        "wall_seconds": {"type": "number", "minimum": 0},
+        "trajectory": {"type": "string", "minLength": 1}
+      },
+      "additionalProperties": false
+    },
+    {
+      "type": "object",
+      "required": [
+        "schema_version", "status", "error_kind", "error", "task", "seed",
+        "oracle_calls", "wall_seconds", "trajectory"
+      ],
+      "properties": {
+        "schema_version": {"type": "integer", "const": 1},
+        "status": {"enum": ["buggy", "retryable"]},
+        "error_kind": {"type": "string", "minLength": 1},
+        "error": {"type": "string", "minLength": 1},
+        "task": {"type": "string", "minLength": 1},
+        "seed": {"type": "integer"},
+        "oracle_calls": {"type": "integer", "minimum": 0},
+        "wall_seconds": {"type": "number", "minimum": 0},
+        "trajectory": {"type": "string", "minLength": 1}
+      },
+      "additionalProperties": false
+    }
+  ]
+}

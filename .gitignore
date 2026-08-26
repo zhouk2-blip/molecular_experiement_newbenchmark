@@ -1,0 +1,15 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.scratch/
+
+haco-assets/
+data/
+runs/
+
+.evaluator-venv/
+.candidate-base-venv/
+.worktrees/
+.slots/
+.resources/
+.candidate-cache/

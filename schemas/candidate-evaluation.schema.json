@@ -1,0 +1,32 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://haco.local/schemas/candidate-evaluation.schema.json",
+  "title": "HACO Candidate Evaluation",
+  "type": "object",
+  "required": [
+    "schema_version", "suite", "status", "standard", "seed",
+    "budget_per_task", "initial_evaluations", "total_oracle_evaluations",
+    "val_score", "tasks", "wall_seconds"
+  ],
+  "properties": {
+    "schema_version": {"type": "integer", "const": 1},
+    "suite": {"type": "string", "minLength": 1},
+    "status": {"enum": ["ok", "buggy", "retryable"]},
+    "standard": {"type": "boolean"},
+    "seed": {"type": "integer"},
+    "budget_per_task": {"type": "integer", "minimum": 1},
+    "initial_evaluations": {"type": "integer", "minimum": 1},
+    "total_oracle_evaluations": {"type": "integer", "minimum": 0},
+    "val_score": {"type": ["number", "null"], "minimum": 0, "maximum": 1},
+    "tasks": {
+      "type": "array",
+      "minItems": 0,
+      "maxItems": 5,
+      "items": {"$ref": "objective-result.schema.json"}
+    },
+    "error_kind": {"type": "string", "minLength": 1},
+    "error": {"type": "string", "minLength": 1},
+    "wall_seconds": {"type": "number", "minimum": 0}
+  },
+  "additionalProperties": false
+}

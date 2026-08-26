@@ -1,0 +1,21 @@
+{
+  "schema_version": 1,
+  "suite": "POLI/PMO Hard-Five Benchmark",
+  "description": "Five independent scalar molecular-optimization tasks. One optimizer implementation is restarted from clean state for each task.",
+  "tasks": [
+    {"slug": "zaleplon_mpo", "family": "guacamol", "direction": "maximize"},
+    {"slug": "deco_hop", "family": "guacamol", "direction": "maximize"},
+    {"slug": "drd2_docking", "family": "pmo_extension", "direction": "maximize"},
+    {"slug": "median_2", "family": "guacamol", "direction": "maximize"},
+    {"slug": "sitagliptin_mpo", "family": "guacamol", "direction": "maximize"}
+  ],
+  "evaluation_budget": 300,
+  "initial_evaluations": 10,
+  "seed": 0,
+  "proposal_limit": 3000,
+  "suggestion_batch_size": 10,
+  "task_timeout_seconds": 3600,
+  "prepare_timeout_seconds": 3600,
+  "stop_grace_seconds": 5,
+  "improvement_epsilon": 0.0001
+}

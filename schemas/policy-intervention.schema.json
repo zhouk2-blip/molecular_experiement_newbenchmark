@@ -1,0 +1,100 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "policy-intervention.schema.json",
+  "title": "Graph-policy intervention proposal",
+  "type": "object",
+  "additionalProperties": true,
+  "required": ["action", "raw_instruction"],
+  "properties": {
+    "action": {
+      "enum": [
+        "add_focus",
+        "replace_focus",
+        "shutdown_focus",
+        "revert_intervention",
+        "update_autonomous_profiles",
+        "update_method_aliases",
+        "block_node",
+        "block_fingerprint",
+        "block_lineage",
+        "boost_tag",
+        "suppress_tag"
+      ]
+    },
+    "raw_instruction": {"type": "string", "minLength": 1},
+    "trigger_nodes": {"type": "array", "items": {"type": "string"}},
+    "observed_frontier": {"type": "array", "items": {"type": "string"}},
+    "target_focus_id": {"type": "string"},
+    "target_intervention_id": {"type": "string"},
+    "target": {"type": "string"},
+    "focus": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "focus_id": {"type": "string"},
+        "anchor_node": {"type": ["string", "null"]},
+        "method_selector": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "pair": {"type": "array", "items": {"type": "string"}},
+            "required_tags": {"type": "object"}
+          }
+        },
+        "research_brief": {"type": "string"},
+        "objective_priority": {"const": "pareto"},
+        "hypothesis_scope": {"type": ["string", "null"]}
+      }
+    },
+    "autonomous_profiles": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["0", "1", "2", "3", "4"],
+      "properties": {
+        "0": {"$ref": "#/$defs/fourAutonomousRoles"},
+        "1": {"$ref": "#/$defs/threeAutonomousRoles"},
+        "2": {"$ref": "#/$defs/twoAutonomousRoles"},
+        "3": {"$ref": "#/$defs/oneAutonomousRole"},
+        "4": {"type": "array", "maxItems": 0}
+      }
+    },
+    "method_aliases": {"type": "object"}
+  },
+  "$defs": {
+    "autonomousRole": {
+      "enum": [
+        "pareto",
+        "val_score",
+        "novel_method",
+        "lineage_compensation",
+        "sample_efficiency",
+        "novelty",
+        "validation_diversity"
+      ]
+    },
+    "fourAutonomousRoles": {
+      "type": "array",
+      "minItems": 4,
+      "maxItems": 4,
+      "items": {"$ref": "#/$defs/autonomousRole"}
+    },
+    "threeAutonomousRoles": {
+      "type": "array",
+      "minItems": 3,
+      "maxItems": 3,
+      "items": {"$ref": "#/$defs/autonomousRole"}
+    },
+    "twoAutonomousRoles": {
+      "type": "array",
+      "minItems": 2,
+      "maxItems": 2,
+      "items": {"$ref": "#/$defs/autonomousRole"}
+    },
+    "oneAutonomousRole": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 1,
+      "items": {"$ref": "#/$defs/autonomousRole"}
+    }
+  }
+}

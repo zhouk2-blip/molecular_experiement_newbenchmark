@@ -1,0 +1,3 @@
+# Backward-compatible entrypoint for the Candidate base environment.
+# Evaluator-only dependencies live in requirements-evaluator.txt.
+-r requirements-candidate.txt

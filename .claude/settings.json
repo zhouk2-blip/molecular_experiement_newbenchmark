@@ -1,0 +1,81 @@
+{
+  "permissions": {
+    "defaultMode": "auto",
+    "allow": [
+      "Read(*)",
+      "Edit(.worktrees/**/optimize.py)",
+      "Write(.worktrees/**/optimize.py)",
+      "Edit(.slots/**)",
+      "Write(.slots/**)",
+      "Bash(git:*)",
+      "Bash(grep:*)",
+      "Bash(tail:*)",
+      "Bash(head:*)",
+      "Bash(awk:*)",
+      "Bash(sed:*)",
+      "Bash(wc:*)",
+      "Bash(cat:*)",
+      "Bash(ls:*)",
+      "Bash(find:*)",
+      "Bash(test:*)",
+      "Bash(pgrep:*)",
+      "Bash(scripts/*.sh:*)",
+      "Bash(uv:*)",
+      "Bash(.worktrees/*/runs/staging/.venv/bin/python:*)",
+      "Bash(.base-venv/bin/python:*)",
+      "Bash(nvidia-smi:*)",
+      "Agent(*)",
+      "WebSearch",
+      "WebFetch"
+    ],
+    "deny": [
+      "Edit(evaluate.py)",
+      "Write(evaluate.py)",
+      "Edit(prepare.py)",
+      "Write(prepare.py)",
+      "Edit(benchmark_tasks.json)",
+      "Write(benchmark_tasks.json)",
+      "Edit(requirements.txt)",
+      "Write(requirements.txt)",
+      "Edit(data/**)",
+      "Write(data/**)",
+      "Bash(git push:*)"
+    ],
+    "additionalDirectories": []
+  },
+  "hooks": {
+    "SessionStart": [
+      {
+        "matcher": "compact",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "cat \"$CLAUDE_PROJECT_DIR\"/program.md"
+          }
+        ]
+      }
+    ],
+    "SubagentStop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "mkdir -p \"$CLAUDE_PROJECT_DIR\"/.slots && printf 'subagent_stop %s\\n' \"$(date +%s)\" >> \"$CLAUDE_PROJECT_DIR\"/.slots/events.log"
+          }
+        ]
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "Edit|Write|NotebookEdit|MultiEdit|Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"$CLAUDE_PROJECT_DIR\"/.claude/hooks/guard.py"
+          }
+        ]
+      }
+    ]
+  },
+  "_comment": "Launch with --dangerously-skip-permissions. The guard still protects benchmark infrastructure; each candidate has an isolated node venv and may extend only that venv before runtime."
+}

@@ -1,0 +1,31 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://haco.local/schemas/candidate-analysis.schema.json",
+  "title": "HACO Candidate Analysis",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "verdict",
+    "finding",
+    "possible_failure_causes",
+    "applicability_conditions"
+  ],
+  "properties": {
+    "schema_version": {"type": "integer", "const": 1},
+    "verdict": {
+      "enum": ["confirmed", "refuted", "inconclusive", "failure"]
+    },
+    "finding": {"type": "string", "minLength": 1},
+    "possible_failure_causes": {
+      "type": "array",
+      "maxItems": 10,
+      "items": {"type": "string", "minLength": 1}
+    },
+    "applicability_conditions": {
+      "type": "array",
+      "maxItems": 10,
+      "items": {"type": "string", "minLength": 1}
+    }
+  },
+  "additionalProperties": false
+}
