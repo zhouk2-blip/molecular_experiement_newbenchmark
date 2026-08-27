@@ -49,6 +49,7 @@ N_CHAINS = 24
 MIN_PCN_STEPS = 36
 MAX_PCN_STEPS = 96
 TARGET_POOL_SIZE = 160
+LOCAL_NEIGHBOR_COUNT = 16
 
 
 def log(message: str) -> None:
@@ -462,6 +463,11 @@ class ExactTanimotoGP:
         raw_scale = max(float(np.std(train_y)), 0.075)
         self.raw_mean = raw_mean
         self.raw_scale = raw_scale
+        raw_targets = torch.as_tensor(
+            train_y,
+            dtype=torch.float32,
+            device=train_x.device,
+        )
         normalized = torch.as_tensor(
             (train_y - raw_mean) / raw_scale,
             dtype=torch.float32,
@@ -483,8 +489,32 @@ class ExactTanimotoGP:
         self.factor = factor
         self.alpha = torch.cholesky_solve(normalized[:, None], factor)[:, 0]
 
+        # The diagonal of K^-1 gives every observation's exact leave-one-out
+        # predictive distribution without fitting n additional GPs.  These
+        # pointwise likelihoods become a local competence map for this view;
+        # unlike a cumulative batch likelihood, their scale does not grow with
+        # the number of completed oracle batches.
+        precision_diagonal = torch.diagonal(
+            torch.cholesky_inverse(factor)
+        ).clamp_min(1e-8)
+        loo_normalized_mean = normalized - self.alpha / precision_diagonal
+        loo_mean = self.raw_mean + self.raw_scale * loo_normalized_mean
+        loo_variance = (
+            (self.raw_scale**2) / precision_diagonal
+        ).clamp_min(1e-8) + 1e-5
+        self.loo_log_likelihood = (
+            -0.5
+            * (
+                torch.log(2.0 * math.pi * loo_variance)
+                + (raw_targets - loo_mean).square() / loo_variance
+            )
+        ).clamp(min=-25.0, max=5.0)
+
     def predict(self, query: Tensor) -> tuple[Tensor, Tensor]:
         cross = tanimoto_kernel(query, self.train_x)
+        return self._predict_from_cross(cross)
+
+    def _predict_from_cross(self, cross: Tensor) -> tuple[Tensor, Tensor]:
         normalized_mean = cross @ self.alpha
         solved = torch.linalg.solve_triangular(
             self.factor, cross.transpose(0, 1), upper=False
@@ -495,6 +525,31 @@ class ExactTanimotoGP:
             normalized_variance + self.noise**2
         ) + 1e-5
         return mean, observation_variance
+
+    def predict_with_local_evidence(
+        self, query: Tensor
+    ) -> tuple[Tensor, Tensor, Tensor]:
+        """Predict scores and local LOO evidence around each query structure."""
+
+        cross = tanimoto_kernel(query, self.train_x)
+        mean, variance = self._predict_from_cross(cross)
+        neighbor_count = min(LOCAL_NEIGHBOR_COUNT, self.train_x.shape[0])
+        similarities, indices = torch.topk(
+            cross, k=neighbor_count, dim=1, largest=True, sorted=False
+        )
+        neighbor_weights = similarities.square()
+        weight_mass = neighbor_weights.sum(dim=1, keepdim=True)
+        normalized_weights = neighbor_weights / weight_mass.clamp_min(1e-8)
+        local_evidence = (
+            normalized_weights * self.loo_log_likelihood[indices]
+        ).sum(dim=1)
+        global_evidence = self.loo_log_likelihood.mean().expand_as(local_evidence)
+        local_evidence = torch.where(
+            weight_mass[:, 0] > 1e-8,
+            local_evidence,
+            global_evidence,
+        )
+        return mean, variance, local_evidence
 
 
 def encode_smiles_batch(
@@ -514,11 +569,6 @@ def encode_smiles_batch(
     with torch.inference_mode():
         means, _ = model.encode(tensor)
     return means
-
-
-def numpy_logsumexp(values: np.ndarray) -> float:
-    maximum = float(np.max(values))
-    return maximum + math.log(float(np.exp(values - maximum).sum()))
 
 
 class AdaptiveCowboys:
@@ -555,19 +605,10 @@ class AdaptiveCowboys:
         if len(self.smiles) != 10:
             raise ValueError("exactly ten initial observations are required")
 
-        self.log_weights = np.full(
-            len(FINGERPRINT_NAMES), -math.log(len(FINGERPRINT_NAMES)), dtype=np.float64
-        )
         self.models: list[ExactTanimotoGP] = []
-        self.candidate_score_cache: dict[str, float] = {}
-        self.pending_predictions: dict[str, np.ndarray] = {}
+        self.candidate_score_cache: dict[str, tuple[float, np.ndarray]] = {}
         self.pending_batch: set[str] = set()
         self.batch_number = 0
-
-    @property
-    def weights(self) -> np.ndarray:
-        centered = self.log_weights - numpy_logsumexp(self.log_weights)
-        return np.exp(centered)
 
     def fit_models(self) -> None:
         feature_views = self.fingerprinter.batch(self.smiles)
@@ -582,36 +623,38 @@ class AdaptiveCowboys:
 
     def score_candidates(
         self, candidates: Sequence[str]
-    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        """Score candidates with a local likelihood-gated six-GP mixture."""
+
         if not candidates:
             return (
                 np.empty(0, dtype=np.float64),
-                np.empty((0, len(FINGERPRINT_NAMES), 2), dtype=np.float64),
+                np.empty((0, len(FINGERPRINT_NAMES)), dtype=np.float64),
                 np.empty((0, FINGERPRINT_SIZE), dtype=np.float32),
+                np.empty((0, len(FINGERPRINT_NAMES)), dtype=np.float64),
             )
         feature_views = self.fingerprinter.batch(candidates)
         best = float(max(self.scores))
         log_pis: list[Tensor] = []
-        predictions = np.zeros(
-            (len(candidates), len(FINGERPRINT_NAMES), 2), dtype=np.float64
-        )
-        for index, (model, features) in enumerate(zip(self.models, feature_views)):
+        local_evidence: list[Tensor] = []
+        for model, features in zip(self.models, feature_views):
             tensor = torch.as_tensor(features, dtype=torch.float32, device=self.device)
-            mean, variance = model.predict(tensor)
+            mean, variance, evidence = model.predict_with_local_evidence(tensor)
             standardized = (mean - best - 0.002) / torch.sqrt(variance)
             log_pi = torch.special.log_ndtr(standardized).clamp(min=-60.0, max=0.0)
             log_pis.append(log_pi)
-            predictions[:, index, 0] = mean.detach().cpu().numpy()
-            predictions[:, index, 1] = variance.detach().cpu().numpy()
-        stacked = torch.stack(log_pis, dim=1)
-        log_weights = torch.as_tensor(
-            np.log(self.weights), dtype=torch.float32, device=self.device
-        )
-        ensemble_log_pi = torch.logsumexp(stacked + log_weights[None, :], dim=1)
+            local_evidence.append(evidence)
+
+        stacked_log_pi = torch.stack(log_pis, dim=1)
+        stacked_evidence = torch.stack(local_evidence, dim=1)
+        local_log_gates = torch.log_softmax(stacked_evidence, dim=1)
+        expert_log_targets = stacked_log_pi + local_log_gates
+        ensemble_log_pi = torch.logsumexp(expert_log_targets, dim=1)
         return (
             ensemble_log_pi.detach().cpu().numpy().astype(np.float64),
-            predictions,
+            expert_log_targets.detach().cpu().numpy().astype(np.float64),
             feature_views[0],
+            local_log_gates.exp().detach().cpu().numpy().astype(np.float64),
         )
 
     def decode_and_canonicalize(
@@ -628,18 +671,38 @@ class AdaptiveCowboys:
             canonical.append(parsed[0] if parsed is not None else None)
         return canonical
 
-    def score_chain_states(self, states: Sequence[str | None]) -> np.ndarray:
+    def score_chain_states(
+        self,
+        states: Sequence[str | None],
+        expert_indices: np.ndarray,
+    ) -> np.ndarray:
+        if len(states) != len(expert_indices):
+            raise ValueError("each pCN state must have one fingerprint expert")
         unique = sorted({item for item in states if item is not None})
         missing = [item for item in unique if item not in self.candidate_score_cache]
         if missing:
-            scores, _, _ = self.score_candidates(missing)
-            self.candidate_score_cache.update(zip(missing, scores.tolist()))
-        return np.asarray(
-            [self.candidate_score_cache.get(item, -60.0) for item in states],
-            dtype=np.float64,
-        )
+            scores, expert_scores, _, _ = self.score_candidates(missing)
+            for item, score, per_expert in zip(missing, scores, expert_scores):
+                self.candidate_score_cache[item] = (
+                    float(score),
+                    per_expert.copy(),
+                )
+
+        output = np.full(len(states), -60.0, dtype=np.float64)
+        for index, (item, expert) in enumerate(zip(states, expert_indices)):
+            cached = self.candidate_score_cache.get(item) if item is not None else None
+            if cached is not None:
+                output[index] = cached[1][int(expert)]
+        return output
 
     def pcn_pool(self) -> dict[str, float]:
+        expert_count = len(FINGERPRINT_NAMES)
+        if N_CHAINS % expert_count != 0:
+            raise RuntimeError("pCN chains must divide evenly across fingerprint experts")
+        # Every structure GP owns an equal subpopulation.  Its chains move on
+        # that expert's locally gated LogPI surface rather than all chains
+        # sharing one globally averaged surface.
+        expert_indices = np.arange(N_CHAINS, dtype=np.int64) % expert_count
         ranked = np.argsort(np.asarray(self.scores))[::-1]
         anchors = [self.smiles[int(ranked[index % len(ranked)])] for index in range(N_CHAINS)]
         latent = encode_smiles_batch(
@@ -647,7 +710,7 @@ class AdaptiveCowboys:
         )
         latent = latent + 0.04 * torch.randn_like(latent)
         current_smiles = self.decode_and_canonicalize(latent, stochastic=False)
-        current_scores = self.score_chain_states(current_smiles)
+        current_scores = self.score_chain_states(current_smiles, expert_indices)
         betas = torch.full(
             (N_CHAINS, 1), 0.18, dtype=torch.float32, device=self.device
         )
@@ -659,7 +722,9 @@ class AdaptiveCowboys:
             proposal_smiles = self.decode_and_canonicalize(
                 proposal_latent, stochastic=False
             )
-            proposal_scores = self.score_chain_states(proposal_smiles)
+            proposal_scores = self.score_chain_states(
+                proposal_smiles, expert_indices
+            )
             log_ratio = np.minimum(proposal_scores - current_scores, 0.0)
             random_logs = np.log(np.random.random(N_CHAINS).clip(1e-12, 1.0))
             accept_numpy = random_logs < log_ratio
@@ -672,7 +737,10 @@ class AdaptiveCowboys:
                 current_smiles[chain] = proposal_smiles[chain]
                 candidate = proposal_smiles[chain]
                 if candidate is not None and candidate not in self.seen:
-                    pool[candidate] = max(pool.get(candidate, -math.inf), proposal_scores[chain])
+                    mixture_score = self.candidate_score_cache[candidate][0]
+                    pool[candidate] = max(
+                        pool.get(candidate, -math.inf), mixture_score
+                    )
 
             acceptance_probability = np.exp(log_ratio)
             gain = 0.5 * ((step + 1) ** -0.6)
@@ -700,7 +768,9 @@ class AdaptiveCowboys:
             proposal_smiles = self.decode_and_canonicalize(
                 proposal_latent, stochastic=True
             )
-            proposal_scores = self.score_chain_states(proposal_smiles)
+            proposal_scores = self.score_chain_states(
+                proposal_smiles, expert_indices
+            )
             log_ratio = np.minimum(proposal_scores - current_scores, 0.0)
             accept_numpy = (
                 np.log(np.random.random(N_CHAINS).clip(1e-12, 1.0)) < log_ratio
@@ -714,7 +784,10 @@ class AdaptiveCowboys:
                 current_smiles[chain] = proposal_smiles[chain]
                 candidate = proposal_smiles[chain]
                 if candidate is not None and candidate not in self.seen:
-                    pool[candidate] = max(pool.get(candidate, -math.inf), proposal_scores[chain])
+                    mixture_score = self.candidate_score_cache[candidate][0]
+                    pool[candidate] = max(
+                        pool.get(candidate, -math.inf), mixture_score
+                    )
             enrichment_steps += 1
 
         if len(pool) < 10:
@@ -753,7 +826,7 @@ class AdaptiveCowboys:
         self.fit_models()
         pool = self.pcn_pool()
         candidates = list(pool)
-        scores, predictions, ecfp = self.score_candidates(candidates)
+        scores, _, ecfp, local_gates = self.score_candidates(candidates)
         selected_indices = self.select_diverse_batch(candidates, scores, ecfp)
         batch = [candidates[index] for index in selected_indices]
         if len(batch) != 10 or len(set(batch)) != 10:
@@ -761,19 +834,17 @@ class AdaptiveCowboys:
         if any(item in self.seen for item in batch):
             raise RuntimeError("internal duplicate escaped filtering")
 
-        self.pending_predictions = {
-            candidates[index]: predictions[index] for index in selected_indices
-        }
         self.pending_batch = set(batch)
         self.seen.update(batch)
         self.batch_number += 1
-        weight_text = ",".join(
+        gate_mass = local_gates.mean(axis=0)
+        gate_text = ",".join(
             f"{name}={weight:.3f}"
-            for name, weight in zip(FINGERPRINT_NAMES, self.weights)
+            for name, weight in zip(FINGERPRINT_NAMES, gate_mass)
         )
         log(
             f"batch={self.batch_number} observed={len(self.smiles)} "
-            f"pool={len(candidates)} weights[{weight_text}]"
+            f"pool={len(candidates)} local_gate_mass[{gate_text}]"
         )
         return batch
 
@@ -782,7 +853,6 @@ class AdaptiveCowboys:
         if not isinstance(accepted, list):
             raise ValueError("observe.accepted must be a list")
 
-        likelihood_update = np.zeros(len(FINGERPRINT_NAMES), dtype=np.float64)
         new_observations: list[tuple[str, float]] = []
         for record in accepted:
             if not isinstance(record, dict):
@@ -792,32 +862,15 @@ class AdaptiveCowboys:
             score = float(record["score"])
             if submitted not in self.pending_batch:
                 raise ValueError("an accepted molecule was not in the pending batch")
-            predictive = self.pending_predictions.get(submitted)
-            if predictive is None:
-                raise ValueError("missing a pending GP prediction")
-            means = predictive[:, 0]
-            variances = np.maximum(predictive[:, 1], 1e-8)
-            point_log_likelihood = -0.5 * (
-                np.log(2.0 * math.pi * variances)
-                + np.square(score - means) / variances
-            )
-            likelihood_update += np.clip(point_log_likelihood, -25.0, 5.0)
             new_observations.append((canonical, score))
 
         if new_observations:
-            self.log_weights += likelihood_update
-            self.log_weights -= numpy_logsumexp(self.log_weights)
-            # Preserve only a numerical floor; the update itself is the full
-            # batch predictive likelihood product.
-            self.log_weights = np.maximum(self.log_weights, -30.0)
-            self.log_weights -= numpy_logsumexp(self.log_weights)
             for canonical, score in new_observations:
                 self.smiles.append(canonical)
                 self.scores.append(score)
                 self.seen.add(canonical)
                 self.fingerprinter.one(canonical)
 
-        self.pending_predictions = {}
         self.pending_batch = set()
 
 
