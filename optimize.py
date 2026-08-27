@@ -21,8 +21,11 @@ relative-gain expected improvement are retained in their causal roles.  After
 each feedback batch, six complementary Tanimoto-kernel Gaussian processes fit
 the task's absolute score surface.  Their prequential predictive likelihoods
 weight an absolute-score expected-improvement critic, which is fused with the
-lineage critic to prescreen the same whole-fragment candidate pool before ten
-molecules consume oracle calls.
+lineage critic to prescreen whole-fragment candidates before ten molecules
+consume oracle calls.  The fused critic also promotes an unevaluated beam from
+the first Graph-GA/direct generation.  Those virtual candidates become anchors
+for one further attachment-typed generation while their evaluated roots remain
+the only lineage parents, and the expanded union is reranked before emission.
 
 The implementation is inspired by the official GenMol implementation
 (https://github.com/NVIDIA-BioNeMo/genmol) and the official genetic-GFlowNet
@@ -86,6 +89,9 @@ GP_NOISE = 0.10
 GP_JITTER = 1e-6
 GP_FINGERPRINTS = ("ecfp", "fcfp", "rdk", "atom_pair", "torsion", "maccs")
 ABSOLUTE_EI_FUSION_WEIGHT = 0.70
+VIRTUAL_BEAM_WIDTH = 8
+VIRTUAL_SECOND_GENERATION_SPECS = 64
+VIRTUAL_EDIT_PREFIX = "virtual_lineage_second_generation:"
 
 
 def log(message: str) -> None:
@@ -923,6 +929,15 @@ class LineageRecord:
     edit: str
     strength: float
     all_fragments: bool
+
+
+@dataclass
+class AcquisitionState:
+    lineage_values: np.ndarray
+    absolute_values: Optional[np.ndarray]
+    fused_values: np.ndarray
+    lineage_active: bool
+    absolute_active: bool
 
 
 class HybridOptimizer:
@@ -1830,6 +1845,189 @@ class HybridOptimizer:
         self.last_spec_allocation = dict(running)
         return specs
 
+    def _evaluated_roots(self, candidate: Candidate) -> Tuple[str, ...]:
+        """Keep virtual search credit attached only to oracle-labeled roots."""
+        roots = [
+            value for value in candidate.parents
+            if value in self.by_smiles
+        ]
+        if not roots and candidate.seed_smiles in self.by_smiles:
+            roots.append(candidate.seed_smiles)
+        return tuple(dict.fromkeys(roots))
+
+    def _virtual_lineage_beam(
+        self, pool: Sequence[Candidate]
+    ) -> List[Candidate]:
+        """Promote acquisition-ranked, unevaluated first-generation anchors."""
+        eligible = [
+            index for index, candidate in enumerate(pool)
+            if candidate.smiles is not None
+            and candidate.source in ("graph_ga_repair", "direct_diffusion")
+            and bool(self._evaluated_roots(candidate))
+        ]
+        if not eligible:
+            return []
+        acquisition = self._pool_acquisition(pool)
+        order = sorted(
+            eligible,
+            key=lambda index: (
+                -float(acquisition.fused_values[index]),
+                str(pool[index].smiles),
+            ),
+        )
+        width = min(VIRTUAL_BEAM_WIDTH, len(order))
+
+        # Both fixed generators remain represented when both produced a legal
+        # first generation.  Within each source the promoted anchor is still
+        # the highest acquisition-ranked member, and all remaining slots follow
+        # the global fused-EI order.
+        selected_indices: List[int] = []
+        for source in ("graph_ga_repair", "direct_diffusion"):
+            source_index = next(
+                (index for index in order if pool[index].source == source), None
+            )
+            if source_index is not None and len(selected_indices) < width:
+                selected_indices.append(source_index)
+        for index in order:
+            if len(selected_indices) >= width:
+                break
+            if index not in selected_indices:
+                selected_indices.append(index)
+        beam = [pool[index] for index in selected_indices]
+        selected_fused = [
+            float(acquisition.fused_values[index]) for index in selected_indices
+        ]
+        selected_absolute = [
+            float(acquisition.absolute_values[index])
+            if acquisition.absolute_values is not None else 0.0
+            for index in selected_indices
+        ]
+        selected_lineage = [
+            float(acquisition.lineage_values[index]) for index in selected_indices
+        ]
+        roots = {
+            root for candidate in beam for root in self._evaluated_roots(candidate)
+        }
+        jlog(
+            {
+                "event": "virtual_lineage_beam_promotion",
+                "round": self.round + 1,
+                "first_generation_pool": len(pool),
+                "beam": len(beam),
+                "absolute_active": bool(acquisition.absolute_active),
+                "lineage_active": bool(acquisition.lineage_active),
+                "selected_fused_quantile_mean": round(
+                    float(np.mean(selected_fused)), 6
+                ) if selected_fused else 0.0,
+                "selected_absolute_ei_mean": round(
+                    float(np.mean(selected_absolute)), 10
+                ) if selected_absolute else 0.0,
+                "selected_lineage_ei_mean": round(
+                    float(np.mean(selected_lineage)), 10
+                ) if selected_lineage else 0.0,
+                "sources": dict(
+                    collections.Counter(candidate.source for candidate in beam)
+                ),
+                "evaluated_roots": len(roots),
+            }
+        )
+        return beam
+
+    def _virtual_graph_offspring(
+        self, first: Candidate, second: Candidate
+    ) -> Optional[Tuple[str, str]]:
+        """Apply the existing Graph-GA operators between virtual anchors."""
+        if first.smiles is None or second.smiles is None:
+            return None
+        first_smiles = str(first.smiles)
+        second_smiles = str(second.smiles)
+        for _ in range(6):
+            child: Optional[str] = None
+            crossed = False
+            mutated = False
+            if first_smiles != second_smiles and self.rng.random() < 0.82:
+                child = graph_crossover(first_smiles, second_smiles, self.rng)
+                crossed = child is not None
+            if child is None:
+                child = first_smiles
+            if self.rng.random() < 0.88 or child == first_smiles:
+                mutation = graph_mutation(child, self.rng)
+                if mutation is not None:
+                    child = mutation
+                    mutated = True
+            canonical = canonicalize(child)
+            if (
+                canonical is None
+                or canonical in self.seen
+                or canonical in (first_smiles, second_smiles)
+            ):
+                continue
+            if crossed and mutated:
+                edit = "crossover+mutation"
+            elif crossed:
+                edit = "crossover"
+            elif mutated:
+                edit = "mutation"
+            else:
+                continue
+            return canonical, edit
+        return None
+
+    def _virtual_lineage_specs(
+        self, beam: Sequence[Candidate], count: int
+    ) -> List[RepairSpec]:
+        """Expand promoted anchors once without inventing virtual labels."""
+        if not beam or count <= 0:
+            return []
+        specs: List[RepairSpec] = []
+        beam_size = len(beam)
+        for index in range(count):
+            anchor_index = (index // 2) % beam_size
+            anchor = beam[anchor_index]
+            anchor_roots = self._evaluated_roots(anchor)
+            if anchor.smiles is None or not anchor_roots:
+                continue
+            if index % 2 == 0:
+                cycle = index // max(1, 2 * beam_size)
+                mate_index = (anchor_index + 1 + cycle) % beam_size
+                mate = beam[mate_index]
+                offspring = self._virtual_graph_offspring(anchor, mate)
+                if offspring is not None:
+                    child, edit = offspring
+                    roots = tuple(
+                        dict.fromkeys(
+                            anchor_roots + self._evaluated_roots(mate)
+                        )
+                    )
+                    specs.append(
+                        RepairSpec(
+                            child,
+                            "graph_ga_repair",
+                            0.32 + 0.12 * self.rng.random(),
+                            True,
+                            roots,
+                            VIRTUAL_EDIT_PREFIX + edit,
+                        )
+                    )
+                    continue
+            # Every failed Graph-GA attempt still becomes a genuine second
+            # whole-fragment hop through the fixed direct GenMol channel.
+            specs.append(
+                RepairSpec(
+                    str(anchor.smiles),
+                    "direct_diffusion",
+                    0.42 + 0.28 * self.rng.random(),
+                    False,
+                    anchor_roots,
+                    VIRTUAL_EDIT_PREFIX + "fragment_remask",
+                )
+            )
+        allocation = collections.Counter(spec.source for spec in specs)
+        running = collections.Counter(self.last_spec_allocation)
+        running.update(allocation)
+        self.last_spec_allocation = dict(running)
+        return specs
+
     def _offer(self, pool: List[Candidate], candidate: Candidate) -> None:
         self.generation_counter["raw"] += 1
         if candidate.smiles is None:
@@ -1854,34 +2052,29 @@ class HybridOptimizer:
             )
         )
 
-    def _diverse_batch(self, pool: Sequence[Candidate]) -> List[Candidate]:
-        remaining = list(pool)
-        selected: List[Candidate] = []
-        selected_fps: List[Any] = []
-        source_count: collections.Counter = collections.Counter()
+    def _pool_acquisition(self, pool: Sequence[Candidate]) -> AcquisitionState:
+        """Evaluate the unchanged absolute/lineage EI fusion on one pool."""
         ranks = self.empirical_ranks()
-        pool_smiles = [str(candidate.smiles) for candidate in remaining]
+        pool_smiles = [str(candidate.smiles) for candidate in pool]
         lineage_active = bool(self.gain_models)
         lineage_values = np.asarray(
             [
                 self._candidate_expected_improvement(candidate, ranks)
                 if lineage_active else 0.0
-                for candidate in remaining
+                for candidate in pool
             ],
             dtype=np.float64,
         )
         absolute_values = self._absolute_gp_expected_improvement(pool_smiles)
         absolute_active = absolute_values is not None
-        acquisition_active = lineage_active or absolute_active
-
         lineage_quantiles = (
             self._acquisition_quantiles(lineage_values)
-            if lineage_active else np.zeros(len(remaining), dtype=np.float64)
+            if lineage_active else np.zeros(len(pool), dtype=np.float64)
         )
         absolute_quantiles = (
             self._acquisition_quantiles(absolute_values)
             if absolute_values is not None
-            else np.zeros(len(remaining), dtype=np.float64)
+            else np.zeros(len(pool), dtype=np.float64)
         )
         if absolute_active and lineage_active:
             fused_values = (
@@ -1893,7 +2086,28 @@ class HybridOptimizer:
         elif lineage_active:
             fused_values = lineage_quantiles
         else:
-            fused_values = np.zeros(len(remaining), dtype=np.float64)
+            fused_values = np.zeros(len(pool), dtype=np.float64)
+        return AcquisitionState(
+            lineage_values,
+            absolute_values,
+            fused_values,
+            lineage_active,
+            absolute_active,
+        )
+
+    def _diverse_batch(self, pool: Sequence[Candidate]) -> List[Candidate]:
+        remaining = list(pool)
+        selected: List[Candidate] = []
+        selected_fps: List[Any] = []
+        source_count: collections.Counter = collections.Counter()
+        pool_smiles = [str(candidate.smiles) for candidate in remaining]
+        acquisition = self._pool_acquisition(remaining)
+        lineage_values = acquisition.lineage_values
+        absolute_values = acquisition.absolute_values
+        fused_values = acquisition.fused_values
+        lineage_active = acquisition.lineage_active
+        absolute_active = acquisition.absolute_active
+        acquisition_active = lineage_active or absolute_active
         lineage_ei = {
             smiles: float(value) for smiles, value in zip(pool_smiles, lineage_values)
         }
@@ -2033,7 +2247,7 @@ class HybridOptimizer:
         began = time.monotonic()
         pool: List[Candidate] = []
         self.last_spec_allocation = {}
-        passes = 0
+        first_generation_passes = 0
         for _ in range(10):
             if len(pool) >= 32:
                 break
@@ -2041,11 +2255,32 @@ class HybridOptimizer:
             if not specs:
                 break
             repaired = self.repair_many(specs)
-            passes += 1
+            first_generation_passes += 1
             for candidate in repaired:
                 self._offer(pool, candidate)
             if self.elapsed() > 3300:
                 break
+        first_generation_pool = len(pool)
+
+        # The critic first acts as a generator controller: promote unevaluated
+        # whole-fragment children, expand them for exactly one bounded virtual
+        # generation, and only then use the same critic to select oracle calls.
+        beam: List[Candidate] = []
+        virtual_specs: List[RepairSpec] = []
+        virtual_repaired: List[Candidate] = []
+        virtual_passes = 0
+        if first_generation_pool >= BATCH_SIZE and self.elapsed() <= 3300:
+            beam = self._virtual_lineage_beam(pool)
+            virtual_specs = self._virtual_lineage_specs(
+                beam, VIRTUAL_SECOND_GENERATION_SPECS
+            )
+            if virtual_specs:
+                virtual_repaired = self.repair_many(virtual_specs)
+                virtual_passes = 1
+                for candidate in virtual_repaired:
+                    self._offer(pool, candidate)
+        virtual_pool_added = len(pool) - first_generation_pool
+
         if len(pool) < BATCH_SIZE:
             for _ in range(5):
                 repaired = self.repair_many(self._emergency_scaffolds(80))
@@ -2090,12 +2325,28 @@ class HybridOptimizer:
             self.seen.add(smiles)
             self.emitted_source[smiles] = candidate.source
             self.emitted_lineage[smiles] = candidate
+        virtual_selected = sum(
+            candidate.edit.startswith(VIRTUAL_EDIT_PREFIX) for candidate in chosen
+        )
         self.generation_counter["emitted"] += len(chosen)
+        self.generation_counter["virtual_promoted"] += len(beam)
+        self.generation_counter["virtual_specs"] += len(virtual_specs)
+        self.generation_counter["virtual_repaired"] += len(virtual_repaired)
+        self.generation_counter["virtual_pool_added"] += virtual_pool_added
+        self.generation_counter["virtual_emitted"] += virtual_selected
         jlog(
             {
                 "event": "generation",
                 "round": self.round + 1,
-                "passes": passes,
+                "passes": first_generation_passes + virtual_passes,
+                "first_generation_passes": first_generation_passes,
+                "virtual_passes": virtual_passes,
+                "first_generation_pool": first_generation_pool,
+                "virtual_beam": len(beam),
+                "virtual_specs": len(virtual_specs),
+                "virtual_repaired": len(virtual_repaired),
+                "virtual_pool_added": virtual_pool_added,
+                "virtual_selected": virtual_selected,
                 "pool": len(pool),
                 "sources": dict(collections.Counter(value.source for value in chosen)),
                 "spec_sources": dict(self.last_spec_allocation),
@@ -2103,6 +2354,21 @@ class HybridOptimizer:
                 "raw": int(self.generation_counter["raw"]),
                 "invalid": int(self.generation_counter["invalid"]),
                 "duplicate": int(self.generation_counter["duplicate"]),
+                "cumulative_virtual_promoted": int(
+                    self.generation_counter["virtual_promoted"]
+                ),
+                "cumulative_virtual_specs": int(
+                    self.generation_counter["virtual_specs"]
+                ),
+                "cumulative_virtual_repaired": int(
+                    self.generation_counter["virtual_repaired"]
+                ),
+                "cumulative_virtual_pool_added": int(
+                    self.generation_counter["virtual_pool_added"]
+                ),
+                "cumulative_virtual_emitted": int(
+                    self.generation_counter["virtual_emitted"]
+                ),
                 "elapsed_s": round(self.elapsed(), 2),
                 "batch_s": round(time.monotonic() - began, 2),
             }
