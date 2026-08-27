@@ -17,13 +17,19 @@ factorizations.  During optimization, empirical top-quantile parents still
 undergo graph crossover and mutation and a second channel still directly
 remasks strong observed molecules.  Empirical-rank-weighted graph-denoising
 replay, the lineage gain posterior, adaptive dual-generator allocation, and
-diversity-conditioned incumbent expected improvement are retained unchanged in
-their causal roles.
+relative-gain expected improvement are retained in their causal roles.  After
+each feedback batch, six complementary Tanimoto-kernel Gaussian processes fit
+the task's absolute score surface.  Their prequential predictive likelihoods
+weight an absolute-score expected-improvement critic, which is fused with the
+lineage critic to prescreen the same whole-fragment candidate pool before ten
+molecules consume oracle calls.
 
 The implementation is inspired by the official GenMol implementation
 (https://github.com/NVIDIA-BioNeMo/genmol) and the official genetic-GFlowNet
 implementation (https://github.com/hyeonahkimm/genetic_gfn).  Corpus rows are
-used only for unsupervised preparation and never form a proposal library.
+used only for unsupervised preparation and never form a proposal library.  The
+multi-fingerprint prescreen follows the low-budget critic mechanism introduced
+by MolLIBRA (https://arxiv.org/abs/2602.07002).
 """
 from __future__ import annotations
 
@@ -41,8 +47,9 @@ from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
+from scipy.linalg import solve_triangular
 from rdkit import Chem, DataStructs, RDLogger
-from rdkit.Chem import AllChem, BRICS
+from rdkit.Chem import AllChem, BRICS, MACCSkeys, rdMolDescriptors
 
 RDLogger.DisableLog("rdApp.*")
 
@@ -75,6 +82,10 @@ FALLBACK_TAILS = (
     "O", "N", "F", "Cl", "OC", "NC", "C#N", "C(=O)O", "C(=O)N",
     "c1ccccc1", "c1ccncc1", "C1CCCCC1", "C1CCNCC1",
 )
+GP_NOISE = 0.10
+GP_JITTER = 1e-6
+GP_FINGERPRINTS = ("ecfp", "fcfp", "rdk", "atom_pair", "torsion", "maccs")
+ABSOLUTE_EI_FUSION_WEIGHT = 0.70
 
 
 def log(message: str) -> None:
@@ -954,6 +965,18 @@ class HybridOptimizer:
         self.emitted_lineage: Dict[str, Candidate] = {}
         self.lineage_records: List[LineageRecord] = []
         self.fp_cache: Dict[str, Any] = {}
+        self.mol_cache: Dict[str, Any] = {}
+        self.gp_fp_cache: Dict[Tuple[str, str], Optional[np.ndarray]] = {}
+        self.gp_log_weights: Dict[str, float] = {
+            kind: 0.0 for kind in GP_FINGERPRINTS
+        }
+        # Models remain frozen from proposal until its labels arrive, making
+        # each weight update genuinely prequential.  They are then refitted on
+        # the enlarged task-local history before the next candidate pool.
+        self.gp_models: Dict[str, Dict[str, Any]] = {}
+        self.gp_last_weights: Dict[str, float] = {}
+        self.gp_last_ei: Tuple[float, float] = (0.0, 0.0)
+        self.gp_fit_size = -1
         self.embedding_cache: Dict[str, np.ndarray] = {}
         feature_rng = np.random.default_rng(self.seed + 880301)
         self.feature_projection = feature_rng.choice(
@@ -1042,6 +1065,313 @@ class HybridOptimizer:
                 AllChem.GetMorganFingerprintAsBitVect(mol, 2, nBits=1024) if mol is not None else None
             )
         return self.fp_cache[smiles]
+
+    def mol_for(self, smiles: str):
+        if smiles not in self.mol_cache:
+            self.mol_cache[smiles] = Chem.MolFromSmiles(smiles)
+        return self.mol_cache[smiles]
+
+    def gp_fingerprint(self, smiles: str, kind: str) -> Optional[np.ndarray]:
+        """Return one cached binary molecular view for a Tanimoto GP."""
+        key = (kind, smiles)
+        if key in self.gp_fp_cache:
+            return self.gp_fp_cache[key]
+        mol = self.mol_for(smiles)
+        fp = None
+        try:
+            if mol is None:
+                fp = None
+            elif kind == "ecfp":
+                fp = AllChem.GetMorganFingerprintAsBitVect(mol, 2, nBits=1024)
+            elif kind == "fcfp":
+                fp = AllChem.GetMorganFingerprintAsBitVect(
+                    mol, 2, nBits=1024, useFeatures=True
+                )
+            elif kind == "rdk":
+                fp = Chem.RDKFingerprint(mol, fpSize=1024)
+            elif kind == "atom_pair":
+                fp = rdMolDescriptors.GetHashedAtomPairFingerprintAsBitVect(
+                    mol, nBits=1024
+                )
+            elif kind == "torsion":
+                fp = rdMolDescriptors.GetHashedTopologicalTorsionFingerprintAsBitVect(
+                    mol, nBits=1024
+                )
+            elif kind == "maccs":
+                fp = MACCSkeys.GenMACCSKeys(mol)
+        except Exception:
+            fp = None
+        if fp is None:
+            self.gp_fp_cache[key] = None
+            return None
+        vector = np.zeros(int(fp.GetNumBits()), dtype=np.uint8)
+        try:
+            DataStructs.ConvertToNumpyArray(fp, vector)
+        except Exception:
+            self.gp_fp_cache[key] = None
+            return None
+        self.gp_fp_cache[key] = vector
+        return vector
+
+    @staticmethod
+    def tanimoto_matrix(left: np.ndarray, right: np.ndarray) -> np.ndarray:
+        """Dense positive Tanimoto kernel between binary fingerprint rows."""
+        lhs = np.asarray(left, dtype=np.float64)
+        rhs = np.asarray(right, dtype=np.float64)
+        intersection = lhs @ rhs.T
+        denominator = (
+            lhs.sum(axis=1)[:, None]
+            + rhs.sum(axis=1)[None, :]
+            - intersection
+        )
+        return np.divide(
+            intersection,
+            denominator,
+            out=np.zeros_like(intersection),
+            where=denominator > 0,
+        )
+
+    def _absolute_gp_weights(
+        self, models: Optional[Dict[str, Dict[str, Any]]] = None
+    ) -> Dict[str, float]:
+        """Normalize accumulated held-out likelihood with a robustness floor."""
+        active = self.gp_models if models is None else models
+        kinds = [kind for kind in GP_FINGERPRINTS if kind in active]
+        if not kinds:
+            return {}
+        logs = np.asarray(
+            [self.gp_log_weights[kind] for kind in kinds], dtype=np.float64
+        )
+        logs -= float(logs.max())
+        weights = np.exp(np.clip(logs, -50.0, 0.0))
+        weights /= max(1e-12, float(weights.sum()))
+        # No single ten-label batch can permanently eliminate a molecular view.
+        weights = 0.9 * weights + 0.1 / len(kinds)
+        return {kind: float(value) for kind, value in zip(kinds, weights)}
+
+    def _fit_absolute_gp_models(self) -> Dict[str, Dict[str, Any]]:
+        """Fit absolute-score Tanimoto GPs on the current task-local history."""
+        self.gp_fit_size = len(self.observations)
+        if len(self.observations) < 3:
+            self.gp_models = {}
+            self.gp_last_weights = {}
+            return self.gp_models
+        scores = np.asarray(
+            [observation.score for observation in self.observations],
+            dtype=np.float64,
+        )
+        centre = float(scores.mean())
+        scale = float(scores.std())
+        if not math.isfinite(scale) or scale < 1e-8:
+            self.gp_models = {}
+            self.gp_last_weights = {}
+            jlog(
+                {
+                    "event": "absolute_score_gp_fit",
+                    "round": self.round,
+                    "records": len(self.observations),
+                    "models": [],
+                    "reason": "tied_scores",
+                }
+            )
+            return self.gp_models
+
+        target = (scores - centre) / scale
+        models: Dict[str, Dict[str, Any]] = {}
+        for kind in GP_FINGERPRINTS:
+            vectors = [
+                self.gp_fingerprint(observation.smiles, kind)
+                for observation in self.observations
+            ]
+            if any(vector is None for vector in vectors):
+                continue
+            train = np.stack(vectors, axis=0)
+            kernel = self.tanimoto_matrix(train, train)
+            kernel = 0.5 * (kernel + kernel.T)
+            diagonal = np.diag_indices_from(kernel)
+            kernel[diagonal] += GP_NOISE + GP_JITTER
+            try:
+                chol = np.linalg.cholesky(kernel)
+                alpha = solve_triangular(
+                    chol.T,
+                    solve_triangular(
+                        chol, target, lower=True, check_finite=False
+                    ),
+                    lower=False,
+                    check_finite=False,
+                )
+            except np.linalg.LinAlgError:
+                kernel[diagonal] += 100.0 * GP_JITTER
+                try:
+                    chol = np.linalg.cholesky(kernel)
+                    alpha = solve_triangular(
+                        chol.T,
+                        solve_triangular(
+                            chol, target, lower=True, check_finite=False
+                        ),
+                        lower=False,
+                        check_finite=False,
+                    )
+                except np.linalg.LinAlgError:
+                    continue
+            models[kind] = {
+                "kind": kind,
+                "train": train,
+                "chol": chol,
+                "alpha": alpha,
+                "centre": centre,
+                "scale": scale,
+                "noise": GP_NOISE,
+            }
+        self.gp_models = models
+        self.gp_last_weights = self._absolute_gp_weights(models)
+        jlog(
+            {
+                "event": "absolute_score_gp_fit",
+                "round": self.round,
+                "records": len(self.observations),
+                "models": sorted(models),
+                "weights": {
+                    kind: round(value, 6)
+                    for kind, value in sorted(self.gp_last_weights.items())
+                },
+            }
+        )
+        return models
+
+    def _ensure_absolute_gp_models(self) -> Dict[str, Dict[str, Any]]:
+        if self.gp_fit_size != len(self.observations):
+            return self._fit_absolute_gp_models()
+        return self.gp_models
+
+    def _absolute_gp_predict_model(
+        self, model: Dict[str, Any], smiles: Sequence[str]
+    ) -> Optional[Tuple[np.ndarray, np.ndarray]]:
+        vectors = [self.gp_fingerprint(value, model["kind"]) for value in smiles]
+        if any(vector is None for vector in vectors):
+            return None
+        test = np.stack(vectors, axis=0)
+        cross = self.tanimoto_matrix(model["train"], test)
+        mean_z = cross.T @ model["alpha"]
+        try:
+            solved = solve_triangular(
+                model["chol"], cross, lower=True, check_finite=False
+            )
+        except (ValueError, np.linalg.LinAlgError):
+            return None
+        variance_z = np.maximum(1e-8, 1.0 - np.sum(solved * solved, axis=0))
+        mean = model["centre"] + model["scale"] * mean_z
+        variance = (model["scale"] ** 2) * variance_z
+        return mean, variance
+
+    def _update_absolute_gp_likelihood(
+        self, labeled: Sequence[Tuple[str, float]]
+    ) -> None:
+        """Score each fingerprint only on the next, previously unseen batch."""
+        if not labeled or not self.gp_models:
+            return
+        smiles = [value for value, _score in labeled]
+        actual = np.asarray([score for _value, score in labeled], dtype=np.float64)
+        evidence: Dict[str, float] = {}
+        for kind, model in self.gp_models.items():
+            predicted = self._absolute_gp_predict_model(model, smiles)
+            if predicted is None:
+                continue
+            mean, latent_variance = predicted
+            variance = latent_variance + (model["scale"] ** 2) * model["noise"]
+            variance = np.maximum(variance, 1e-12)
+            log_probability = -0.5 * (
+                (actual - mean) ** 2 / variance
+                + np.log(2.0 * math.pi * variance)
+            )
+            # Treat a correlated batch as one evidence update rather than ten.
+            value = float(np.mean(np.clip(log_probability, -20.0, 20.0)))
+            self.gp_log_weights[kind] += value
+            evidence[kind] = value
+        if self.gp_log_weights:
+            offset = max(self.gp_log_weights.values())
+            for kind in self.gp_log_weights:
+                self.gp_log_weights[kind] -= offset
+        if evidence:
+            jlog(
+                {
+                    "event": "absolute_score_gp_prequential",
+                    "round": self.round + 1,
+                    "batch": len(labeled),
+                    "log_likelihood": {
+                        kind: round(value, 6)
+                        for kind, value in sorted(evidence.items())
+                    },
+                }
+            )
+
+    def _absolute_gp_expected_improvement(
+        self, pool: Sequence[str]
+    ) -> Optional[np.ndarray]:
+        """Likelihood-weighted absolute-score EI for the generated pool."""
+        models = self._ensure_absolute_gp_models()
+        weights = self.gp_last_weights
+        if not models or not weights or not pool:
+            self.gp_last_ei = (0.0, 0.0)
+            return None
+        best = max(observation.score for observation in self.observations)
+        acquisition = np.zeros(len(pool), dtype=np.float64)
+        used_weight = 0.0
+        for kind, model in models.items():
+            weight = weights.get(kind, 0.0)
+            if weight <= 0.0:
+                continue
+            predicted = self._absolute_gp_predict_model(model, pool)
+            if predicted is None:
+                continue
+            mean, variance = predicted
+            sigma = np.sqrt(np.maximum(variance, 1e-12))
+            gain = mean - best
+            z_value = gain / sigma
+            distribution = np.asarray(
+                [
+                    0.5 * (1.0 + math.erf(float(value) / math.sqrt(2.0)))
+                    for value in z_value
+                ],
+                dtype=np.float64,
+            )
+            density = np.exp(-0.5 * z_value * z_value) / math.sqrt(
+                2.0 * math.pi
+            )
+            acquisition += weight * (gain * distribution + sigma * density)
+            used_weight += weight
+        if used_weight <= 0.0:
+            self.gp_last_ei = (0.0, 0.0)
+            return None
+        acquisition = np.maximum(acquisition / used_weight, 1e-15)
+        self.gp_last_ei = (
+            float(acquisition.min()),
+            float(acquisition.max()),
+        )
+        return acquisition
+
+    @staticmethod
+    def _acquisition_quantiles(values: Sequence[float]) -> np.ndarray:
+        """Tie-aware within-pool calibration for combining unlike EI scales."""
+        array = np.asarray(values, dtype=np.float64)
+        if not len(array):
+            return array
+        finite = np.isfinite(array)
+        if not bool(finite.all()):
+            floor = float(array[finite].min()) - 1.0 if bool(finite.any()) else -1.0
+            array = np.where(finite, array, floor)
+        order = np.argsort(array, kind="mergesort")
+        quantiles = np.zeros(len(array), dtype=np.float64)
+        start = 0
+        while start < len(order):
+            end = start + 1
+            while end < len(order) and array[order[end]] == array[order[start]]:
+                end += 1
+            # Average one-based order statistic, kept strictly inside (0, 1).
+            value = (0.5 * (start + end - 1) + 1.0) / (len(order) + 1.0)
+            quantiles[order[start:end]] = value
+            start = end
+        return quantiles
 
     def empirical_ranks(self) -> Dict[str, float]:
         """Return tie-aware task-local ranks on a stable [0, 1] scale."""
@@ -1530,12 +1860,54 @@ class HybridOptimizer:
         selected_fps: List[Any] = []
         source_count: collections.Counter = collections.Counter()
         ranks = self.empirical_ranks()
-        acquisition_active = bool(self.gain_models)
-        expected_improvement = {
-            candidate.smiles: self._candidate_expected_improvement(candidate, ranks)
-            if acquisition_active else 0.0
-            for candidate in remaining
-            if candidate.smiles is not None
+        pool_smiles = [str(candidate.smiles) for candidate in remaining]
+        lineage_active = bool(self.gain_models)
+        lineage_values = np.asarray(
+            [
+                self._candidate_expected_improvement(candidate, ranks)
+                if lineage_active else 0.0
+                for candidate in remaining
+            ],
+            dtype=np.float64,
+        )
+        absolute_values = self._absolute_gp_expected_improvement(pool_smiles)
+        absolute_active = absolute_values is not None
+        acquisition_active = lineage_active or absolute_active
+
+        lineage_quantiles = (
+            self._acquisition_quantiles(lineage_values)
+            if lineage_active else np.zeros(len(remaining), dtype=np.float64)
+        )
+        absolute_quantiles = (
+            self._acquisition_quantiles(absolute_values)
+            if absolute_values is not None
+            else np.zeros(len(remaining), dtype=np.float64)
+        )
+        if absolute_active and lineage_active:
+            fused_values = (
+                ABSOLUTE_EI_FUSION_WEIGHT * absolute_quantiles
+                + (1.0 - ABSOLUTE_EI_FUSION_WEIGHT) * lineage_quantiles
+            )
+        elif absolute_active:
+            fused_values = absolute_quantiles
+        elif lineage_active:
+            fused_values = lineage_quantiles
+        else:
+            fused_values = np.zeros(len(remaining), dtype=np.float64)
+        lineage_ei = {
+            smiles: float(value) for smiles, value in zip(pool_smiles, lineage_values)
+        }
+        absolute_ei = {
+            smiles: float(value)
+            for smiles, value in zip(
+                pool_smiles,
+                absolute_values
+                if absolute_values is not None
+                else np.zeros(len(pool_smiles), dtype=np.float64),
+            )
+        }
+        fused_acquisition = {
+            smiles: float(value) for smiles, value in zip(pool_smiles, fused_values)
         }
         primary_sources = {
             candidate.source for candidate in remaining
@@ -1560,7 +1932,7 @@ class HybridOptimizer:
                 if acquisition_active:
                     novelty = max(0.05, 1.0 - similarity * similarity)
                     value = math.log(
-                        max(1e-300, expected_improvement.get(candidate.smiles, 0.0))
+                        max(1e-12, fused_acquisition.get(str(candidate.smiles), 0.0))
                     ) + math.log(novelty)
                 else:
                     balance = (
@@ -1579,10 +1951,10 @@ class HybridOptimizer:
             if fp is not None:
                 selected_fps.append(fp)
             source_count[candidate.source] += 1
-        if acquisition_active:
-            pool_values = list(expected_improvement.values())
+        if lineage_active:
+            pool_values = list(lineage_ei.values())
             selected_values = [
-                expected_improvement.get(candidate.smiles, 0.0) for candidate in selected
+                lineage_ei.get(str(candidate.smiles), 0.0) for candidate in selected
             ]
             pool_log_values = [math.log(max(1e-300, value)) for value in pool_values]
             selected_log_values = [
@@ -1597,6 +1969,36 @@ class HybridOptimizer:
                     if pool_log_values else -690.0,
                     "selected_log_ei_mean": round(float(np.mean(selected_log_values)), 5)
                     if selected_log_values else -690.0,
+                    "sources": dict(source_count),
+                }
+            )
+        if absolute_active and absolute_values is not None:
+            selected_absolute = [
+                absolute_ei.get(str(candidate.smiles), 0.0) for candidate in selected
+            ]
+            selected_fused = [
+                fused_acquisition.get(str(candidate.smiles), 0.0)
+                for candidate in selected
+            ]
+            jlog(
+                {
+                    "event": "multifingerprint_gp_fusion",
+                    "round": self.round + 1,
+                    "records": len(self.observations),
+                    "models": sorted(self.gp_models),
+                    "weights": {
+                        kind: round(value, 6)
+                        for kind, value in sorted(self.gp_last_weights.items())
+                    },
+                    "absolute_ei_min": round(float(absolute_values.min()), 10),
+                    "absolute_ei_max": round(float(absolute_values.max()), 10),
+                    "selected_absolute_ei_mean": round(
+                        float(np.mean(selected_absolute)), 10
+                    ) if selected_absolute else 0.0,
+                    "selected_fused_quantile_mean": round(
+                        float(np.mean(selected_fused)), 6
+                    ) if selected_fused else 0.0,
+                    "lineage_active": bool(lineage_active),
                     "sources": dict(source_count),
                 }
             )
@@ -1805,14 +2207,22 @@ class HybridOptimizer:
 
     def observe(self, accepted: Sequence[Dict[str, Any]]) -> None:
         previous_best = max((row.score for row in self.observations), default=-float("inf"))
+        labeled: List[Tuple[str, float]] = []
         for entry in accepted:
             smiles = entry.get("canonical_smiles") or entry.get("smiles", "")
             canonical = canonicalize(smiles)
             if canonical is None:
                 continue
+            labeled.append((canonical, float(entry["score"])))
+
+        # The models used to choose this batch are still frozen here, so their
+        # predictive likelihood is out-of-sample evidence about fingerprint
+        # competence rather than an in-sample fit statistic.
+        self._update_absolute_gp_likelihood(labeled)
+        for canonical, score in labeled:
             was_known = canonical in self.by_smiles
             source = self.emitted_source.get(canonical, "feedback")
-            self.add_observation(canonical, float(entry["score"]), source)
+            self.add_observation(canonical, score, source)
             lineage = self.emitted_lineage.get(canonical)
             if not was_known and lineage is not None:
                 parents = tuple(
@@ -1835,6 +2245,7 @@ class HybridOptimizer:
         self.last_best = current_best
         self.round += 1
         self._fit_gain_posterior()
+        self._fit_absolute_gp_models()
         self.replay()
 
 
