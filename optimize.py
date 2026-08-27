@@ -46,25 +46,29 @@ Method (InVirtuoGen family, arXiv:2509.26405 / github.com/invirtuolabs/InVirtuoG
   that is bit-identical to the modal label of a tie-saturated batch and, when
   the history carries no above-modal molecule at all, reverts sampling to
   prior-plus-length-diversity.
+* Acquisition ....... every accepted batch also updates predictive-likelihood
+  weights over complementary Tanimoto-kernel Gaussian processes (ECFP, FCFP,
+  path, atom-pair, torsion, and MACCS views).  The next round decodes a broad
+  pool from the same de novo flow channels, computes uncertainty-aware expected
+  improvement under the weighted ensemble, and greedily local-penalizes similar
+  choices before selecting the ten molecules that consume oracle calls.  Thus
+  the flow remains the proposal generator while score feedback directly decides
+  which of its generated molecules are evaluated.
 * Fallback .......... if the flow cannot fill a batch, the bounded fallback is
   prior sampling from the same flow at a raised temperature; the last resort is
   attachment-typed recombination of fragments taken from the scored molecules,
   which stays inside the same fragment representation and never reranks corpus
   rows.
 
-No surrogate model and no acquisition function are used: the fine-tuned flow is
-itself the acquisition optimizer, and posterior-mean-style top-k batch selection
-is deliberately avoided.
-
 Generation accounting: ``raw_generated`` counts every candidate that entered the
 local validation funnel and equals ``local_invalid + within_batch_duplicate +
-previously_seen + emitted`` exactly.  Sequences produced by a sampling pass that
-was already past a full batch, and core-losing constrained candidates that the
-batch never needed, never enter the funnel and are reported separately as
-``screened_out``, with ``total_generated = raw_generated + screened_out``; the
-per-batch ``core_specs`` / ``core_kept`` / ``core_rejected`` /
-``core_deferred_used`` fields make the constrained channel's conversion rate
-directly readable.
+previously_seen + prescreened_out + emitted`` exactly.  Valid candidates not
+selected by the GP acquisition are ``prescreened_out``.  Sequences produced by
+a sampling pass after the pool was full, and core-losing constrained candidates
+that the pool never needed, never enter the funnel and are ``screened_out``, with
+``total_generated = raw_generated + screened_out``; the per-batch ``core_specs``
+/ ``core_kept`` / ``core_rejected`` / ``core_deferred_used`` fields keep the
+constrained channel's conversion rate directly readable.
 """
 from __future__ import annotations
 
@@ -81,11 +85,12 @@ import time
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
+from scipy.linalg import solve_triangular
 
 os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
 
 from rdkit import Chem, DataStructs, RDLogger
-from rdkit.Chem import AllChem, BRICS, rdFMCS
+from rdkit.Chem import AllChem, BRICS, MACCSkeys, rdFMCS, rdMolDescriptors
 
 RDLogger.DisableLog("rdApp.*")
 
@@ -115,6 +120,10 @@ MAX_DEFERRED = 64
 MAX_PRIMARY_PASSES = 6
 MAX_FALLBACK_PASSES = 4
 MAX_RECOMBINATIONS = 400
+PRESCREEN_POOL = 64             # broad flow pool ranked before ten oracle calls
+GP_NOISE = 0.10                 # observation variance in standardized-score space
+GP_JITTER = 1e-6
+GP_FINGERPRINTS = ("ecfp", "fcfp", "rdk", "atom_pair", "torsion", "maccs")
 TOKEN_RE = re.compile(r"(\[[^\]]+\]|Br|Cl|Si|Se|se|As|@@|%\d{2}|.)")
 DUMMY_RE = re.compile(r"\[(\d+)\*\]")
 LAST_RESORT_TAILS = ("O", "N", "OC", "C(=O)O", "C(=O)N", "OCC", "S", "F",
@@ -1010,6 +1019,16 @@ class Optimizer:
         self.best_top10: List[float] = []
         self.generic_cache: Dict[str, Optional[str]] = {}
         self.fp_cache: Dict[str, Any] = {}
+        self.gp_fp_cache: Dict[Tuple[str, str], Optional[np.ndarray]] = {}
+        self.gp_log_weights: Dict[str, float] = {
+            kind: 0.0 for kind in GP_FINGERPRINTS
+        }
+        # These models are fitted on the observations available when a batch is
+        # proposed.  ``observe`` uses that pre-batch state for genuine
+        # out-of-sample predictive-likelihood weight updates, then invalidates it.
+        self.gp_models: Dict[str, Dict[str, Any]] = {}
+        self.gp_last_weights: Dict[str, float] = {}
+        self.gp_last_ei: Tuple[float, float] = (0.0, 0.0)
         self.mol_cache: Dict[str, Any] = {}
         self.bond_cache: Dict[str, List[Any]] = {}
         self.block_cache: Dict[str, Any] = {}
@@ -1116,6 +1135,255 @@ class Optimizer:
             if mol is not None else None
         self.fp_cache[smiles] = fp
         return fp
+
+    # -- complementary-fingerprint structured GPs -----------------------
+
+    def gp_fingerprint(self, smiles: str, kind: str) -> Optional[np.ndarray]:
+        """A cached binary view used by one member of the GP ensemble."""
+        key = (kind, smiles)
+        if key in self.gp_fp_cache:
+            return self.gp_fp_cache[key]
+        mol = self.mol_for(smiles)
+        fp = None
+        try:
+            if mol is None:
+                fp = None
+            elif kind == "ecfp":
+                fp = AllChem.GetMorganFingerprintAsBitVect(mol, 2, nBits=1024)
+            elif kind == "fcfp":
+                fp = AllChem.GetMorganFingerprintAsBitVect(
+                    mol, 2, nBits=1024, useFeatures=True
+                )
+            elif kind == "rdk":
+                fp = Chem.RDKFingerprint(mol, fpSize=1024)
+            elif kind == "atom_pair":
+                fp = rdMolDescriptors.GetHashedAtomPairFingerprintAsBitVect(
+                    mol, nBits=1024
+                )
+            elif kind == "torsion":
+                fp = rdMolDescriptors.GetHashedTopologicalTorsionFingerprintAsBitVect(
+                    mol, nBits=1024
+                )
+            elif kind == "maccs":
+                fp = MACCSkeys.GenMACCSKeys(mol)
+        except Exception:
+            fp = None
+        if fp is None:
+            self.gp_fp_cache[key] = None
+            return None
+        arr = np.zeros(int(fp.GetNumBits()), dtype=np.uint8)
+        try:
+            DataStructs.ConvertToNumpyArray(fp, arr)
+        except Exception:
+            self.gp_fp_cache[key] = None
+            return None
+        self.gp_fp_cache[key] = arr
+        return arr
+
+    @staticmethod
+    def tanimoto_matrix(left: np.ndarray, right: np.ndarray) -> np.ndarray:
+        """Dense Tanimoto kernel for two binary fingerprint matrices."""
+        lhs = np.asarray(left, dtype=np.float64)
+        rhs = np.asarray(right, dtype=np.float64)
+        intersection = lhs @ rhs.T
+        denominator = (lhs.sum(axis=1)[:, None] + rhs.sum(axis=1)[None, :]
+                       - intersection)
+        out = np.divide(intersection, denominator,
+                        out=np.zeros_like(intersection), where=denominator > 0)
+        return out
+
+    def fit_gp_models(self) -> Dict[str, Dict[str, Any]]:
+        """Fit independent Tanimoto GPs on the current task-local history.
+
+        Scores are standardized once for numerical conditioning; every model
+        sees exactly the same labels and differs only in molecular view.  Model
+        weights are not in-sample fit scores: they are accumulated from the
+        predictive likelihood of batches that arrived after the prior fit.
+        """
+        if len(self.observations) < 3:
+            self.gp_models = {}
+            self.gp_last_weights = {}
+            return self.gp_models
+        scores = np.asarray(self.scores(), dtype=np.float64)
+        centre = float(scores.mean())
+        scale = float(scores.std())
+        if not math.isfinite(scale) or scale < 1e-8:
+            self.gp_models = {}
+            self.gp_last_weights = {}
+            return self.gp_models
+        target = (scores - centre) / scale
+        models: Dict[str, Dict[str, Any]] = {}
+        for kind in GP_FINGERPRINTS:
+            vectors = [self.gp_fingerprint(obs.smiles, kind)
+                       for obs in self.observations]
+            if any(vec is None for vec in vectors):
+                continue
+            train = np.stack(vectors, axis=0)
+            kernel = self.tanimoto_matrix(train, train)
+            kernel = 0.5 * (kernel + kernel.T)
+            diagonal = np.diag_indices_from(kernel)
+            kernel[diagonal] += GP_NOISE + GP_JITTER
+            try:
+                chol = np.linalg.cholesky(kernel)
+                alpha = solve_triangular(
+                    chol.T,
+                    solve_triangular(chol, target, lower=True, check_finite=False),
+                    lower=False,
+                    check_finite=False,
+                )
+            except np.linalg.LinAlgError:
+                # A second, still-small diagonal guard handles repeated
+                # fingerprints without turning a single bad view into a failure
+                # of the acquisition layer.
+                kernel[diagonal] += 100.0 * GP_JITTER
+                try:
+                    chol = np.linalg.cholesky(kernel)
+                    alpha = solve_triangular(
+                        chol.T,
+                        solve_triangular(chol, target, lower=True, check_finite=False),
+                        lower=False,
+                        check_finite=False,
+                    )
+                except np.linalg.LinAlgError:
+                    continue
+            models[kind] = {
+                "kind": kind,
+                "train": train,
+                "chol": chol,
+                "alpha": alpha,
+                "centre": centre,
+                "scale": scale,
+                "noise": GP_NOISE,
+            }
+        self.gp_models = models
+        self.gp_last_weights = self.gp_weights(models)
+        return models
+
+    def gp_weights(self, models: Optional[Dict[str, Dict[str, Any]]] = None
+                   ) -> Dict[str, float]:
+        """Predictive-likelihood weights with a small uniform robustness floor."""
+        models = self.gp_models if models is None else models
+        kinds = [kind for kind in GP_FINGERPRINTS if kind in models]
+        if not kinds:
+            return {}
+        logs = np.asarray([self.gp_log_weights[kind] for kind in kinds],
+                          dtype=np.float64)
+        logs -= float(logs.max())
+        raw = np.exp(np.clip(logs, -50.0, 0.0))
+        raw /= max(float(raw.sum()), 1e-12)
+        # Early batches are noisy.  Retaining support for every complementary
+        # view is the ensemble analogue of a proper prior, not a task heuristic.
+        raw = 0.9 * raw + 0.1 / len(kinds)
+        return {kind: float(value) for kind, value in zip(kinds, raw)}
+
+    def gp_predict_model(self, model: Dict[str, Any], smiles: Sequence[str]
+                         ) -> Optional[Tuple[np.ndarray, np.ndarray]]:
+        vectors = [self.gp_fingerprint(smi, model["kind"]) for smi in smiles]
+        if any(vec is None for vec in vectors):
+            return None
+        test = np.stack(vectors, axis=0)
+        cross = self.tanimoto_matrix(model["train"], test)
+        mean_z = cross.T @ model["alpha"]
+        try:
+            solved = solve_triangular(model["chol"], cross, lower=True,
+                                      check_finite=False)
+        except (ValueError, np.linalg.LinAlgError):
+            return None
+        var_z = np.maximum(1e-8, 1.0 - np.sum(solved * solved, axis=0))
+        mean = model["centre"] + model["scale"] * mean_z
+        variance = (model["scale"] ** 2) * var_z
+        return mean, variance
+
+    def update_gp_likelihood(self, labeled: Sequence[Tuple[str, float]]) -> None:
+        """Update critic weights using only genuinely held-out batch labels."""
+        if not labeled or not self.gp_models:
+            return
+        smiles = [smi for smi, _ in labeled]
+        actual = np.asarray([score for _, score in labeled], dtype=np.float64)
+        for kind, model in self.gp_models.items():
+            predicted = self.gp_predict_model(model, smiles)
+            if predicted is None:
+                continue
+            mean, latent_var = predicted
+            variance = latent_var + (model["scale"] ** 2) * model["noise"]
+            variance = np.maximum(variance, 1e-12)
+            logp = -0.5 * ((actual - mean) ** 2 / variance
+                           + np.log(2.0 * math.pi * variance))
+            # A batch contributes one unit of evidence, preventing its ten
+            # correlated members from making a critic irreversible at once.
+            evidence = float(np.mean(np.clip(logp, -20.0, 20.0)))
+            self.gp_log_weights[kind] += evidence
+        if self.gp_log_weights:
+            offset = max(self.gp_log_weights.values())
+            for kind in self.gp_log_weights:
+                self.gp_log_weights[kind] -= offset
+
+    def gp_expected_improvement(self, pool: Sequence[str]
+                                ) -> Tuple[Optional[np.ndarray], Optional[np.ndarray]]:
+        """Likelihood-weighted EI and weighted structural similarity for a pool."""
+        models = self.fit_gp_models()
+        weights = self.gp_last_weights
+        if not models or not weights or not pool:
+            return None, None
+        best = max(self.scores())
+        acquisition = np.zeros(len(pool), dtype=np.float64)
+        similarity = np.zeros((len(pool), len(pool)), dtype=np.float64)
+        used_weight = 0.0
+        for kind, model in models.items():
+            weight = weights.get(kind, 0.0)
+            if weight <= 0.0:
+                continue
+            predicted = self.gp_predict_model(model, pool)
+            vectors = [self.gp_fingerprint(smi, kind) for smi in pool]
+            if predicted is None or any(vec is None for vec in vectors):
+                continue
+            mean, variance = predicted
+            sigma = np.sqrt(np.maximum(variance, 1e-12))
+            gain = mean - best
+            z = gain / sigma
+            # Standard-normal CDF/PDF; pool sizes are small enough that the
+            # scalar erf is deterministic and avoids another runtime dependency.
+            cdf = np.asarray([0.5 * (1.0 + math.erf(float(v) / math.sqrt(2.0)))
+                              for v in z], dtype=np.float64)
+            pdf = np.exp(-0.5 * z * z) / math.sqrt(2.0 * math.pi)
+            acquisition += weight * (gain * cdf + sigma * pdf)
+            matrix = np.stack(vectors, axis=0)
+            similarity += weight * self.tanimoto_matrix(matrix, matrix)
+            used_weight += weight
+        if used_weight <= 0.0:
+            return None, None
+        acquisition /= used_weight
+        similarity /= used_weight
+        acquisition = np.maximum(acquisition, 1e-15)
+        self.gp_last_ei = (float(acquisition.min()), float(acquisition.max()))
+        return acquisition, similarity
+
+    def prescreen(self, pool: Sequence[str]) -> List[int]:
+        """Select a quality-seeking, locally penalized ten from de novo proposals."""
+        if len(pool) <= BATCH_SIZE:
+            # Still fit: its state supplies held-out likelihood evidence when the
+            # evaluator returns this batch, even if there is nothing to rank.
+            self.fit_gp_models()
+            return list(range(len(pool)))
+        acquisition, similarity = self.gp_expected_improvement(pool)
+        if acquisition is None or similarity is None:
+            return list(range(BATCH_SIZE))
+        selected: List[int] = []
+        available = np.ones(len(pool), dtype=bool)
+        while len(selected) < BATCH_SIZE and bool(available.any()):
+            if selected:
+                nearest = np.max(similarity[:, selected], axis=1)
+                # Greedy local penalization is batch-aware: a second candidate
+                # must offer EI not already covered by the selected structures.
+                novelty = np.maximum(0.05, 1.0 - nearest)
+                utility = acquisition * novelty
+            else:
+                utility = acquisition.copy()
+            utility[~available] = -np.inf
+            chosen = int(np.argmax(utility))
+            selected.append(chosen)
+            available[chosen] = False
+        return selected
 
     def mol_for(self, smiles: str):
         if smiles not in self.mol_cache:
@@ -1432,13 +1700,13 @@ class Optimizer:
         force_prior = (regime == "blind")
 
         st: collections.Counter = collections.Counter()
-        batch: List[str] = []
-        batch_set: set = set()
-        batch_fps: List[Any] = []
-        sources: collections.Counter = collections.Counter()
+        pool: List[str] = []
+        pool_sources: List[str] = []
+        pool_set: set = set()
+        pool_fps: List[Any] = []
         kinds: collections.Counter = collections.Counter()
         # candidates from the constrained channel that lost the clamped core are
-        # deferred, not thrown away: they enter the funnel only if the batch
+        # deferred, not thrown away: they enter the funnel only if the broad pool
         # cannot be filled with core-preserving proposals.
         deferred: List[str] = []
         deferred_used = 0
@@ -1455,29 +1723,29 @@ class Optimizer:
             if smi in self.seen and not allow_seen:
                 st["previously_seen"] += 1
                 return
-            if smi in batch_set:
+            if smi in pool_set:
                 st["within_batch"] += 1
                 return
-            if cap < 1.0 and batch_fps:
+            if cap < 1.0 and pool_fps:
                 fp = self.fingerprint(smi)
                 if fp is not None:
-                    if max(DataStructs.BulkTanimotoSimilarity(fp, batch_fps)) > cap:
+                    if max(DataStructs.BulkTanimotoSimilarity(fp, pool_fps)) > cap:
                         st["within_batch"] += 1
                         st["near_duplicate"] += 1
                         return
-                    batch_fps.append(fp)
+                    pool_fps.append(fp)
             elif cap < 1.0:
                 fp = self.fingerprint(smi)
                 if fp is not None:
-                    batch_fps.append(fp)
-            batch.append(smi)
-            batch_set.add(smi)
-            sources[source] += 1
+                    pool_fps.append(fp)
+            pool.append(smi)
+            pool_sources.append(source)
+            pool_set.add(smi)
 
         def consume(rows, specs, fallback: bool, cap: float) -> int:
             examined = 0
             for row, spec in zip(rows, specs):
-                if len(batch) >= BATCH_SIZE:
+                if len(pool) >= PRESCREEN_POOL:
                     break
                 examined += 1
                 ids = [int(v) for v in row if int(v) != PAD_ID]
@@ -1500,7 +1768,7 @@ class Optimizer:
         noise = 0.3 + 0.5 * min(1.0, self.dup_rate)
         passes = 0
         for _ in range(MAX_PRIMARY_PASSES):
-            if len(batch) >= BATCH_SIZE:
+            if len(pool) >= PRESCREEN_POOL:
                 break
             specs = self.make_specs(self.pool_size(), regime, elites, has_core,
                                     force_prior)
@@ -1517,13 +1785,13 @@ class Optimizer:
 
         # core-losing constrained candidates are still valid flow proposals: use
         # them before falling back to the unconditional prior.
-        while len(batch) < BATCH_SIZE and deferred_used < len(deferred):
+        while len(pool) < PRESCREEN_POOL and deferred_used < len(deferred):
             smi = deferred[deferred_used]
             deferred_used += 1
             offer(smi, "constrained_offcore", False, SIM_CAP)
 
         fb_passes = 0
-        while len(batch) < BATCH_SIZE and fb_passes < MAX_FALLBACK_PASSES:
+        while len(pool) < PRESCREEN_POOL and fb_passes < MAX_FALLBACK_PASSES:
             fb_passes += 1
             specs = self.prior_specs(self.pool_size())
             rows = self.generate(specs, noise=1.0, temperature=1.0 + 0.1 * fb_passes)
@@ -1538,19 +1806,19 @@ class Optimizer:
         # fragments carried by the scored molecules (same fragment representation,
         # constructed, never a corpus row).
         recombinations = 0
-        if len(batch) < BATCH_SIZE:
+        if len(pool) < BATCH_SIZE:
             pool1, pool2 = self.recombination_pools()
-            while len(batch) < BATCH_SIZE and recombinations < MAX_RECOMBINATIONS:
+            while len(pool) < BATCH_SIZE and recombinations < MAX_RECOMBINATIONS:
                 recombinations += 1
                 smi = recombine_fragments(pool1, pool2, self.rng) if pool1 else None
                 offer(smi, "recombination", True, 1.0)
                 if not pool1:
                     break
 
-        if len(batch) < BATCH_SIZE:
+        if len(pool) < BATCH_SIZE:
             index = 0
             limit = len(LAST_RESORT_TAILS) * 28
-            while len(batch) < BATCH_SIZE and index < limit:
+            while len(pool) < BATCH_SIZE and index < limit:
                 chain = 1 + (index // len(LAST_RESORT_TAILS)) % 14
                 tail = LAST_RESORT_TAILS[index % len(LAST_RESORT_TAILS)]
                 index += 1
@@ -1563,25 +1831,31 @@ class Optimizer:
         # absolute guarantee of a full 10-wide batch: resubmit already scored
         # molecules, which the evaluator rejects as duplicates without spending
         # budget.  Unreachable unless every generator above failed.
-        if len(batch) < BATCH_SIZE:
+        if len(pool) < BATCH_SIZE:
             for obs in sorted(self.observations, key=lambda o: o.score, reverse=True):
-                if len(batch) >= BATCH_SIZE:
+                if len(pool) >= BATCH_SIZE:
                     break
                 offer(obs.smiles, "repeat", True, 1.0, allow_seen=True)
 
         # deferred candidates that were never needed never entered the funnel
         st["screened_out"] += max(0, len(deferred) - deferred_used)
 
-        emitted = list(batch)
+        selected = self.prescreen(pool)
+        emitted = [pool[index] for index in selected]
+        selected_sources = [pool_sources[index] for index in selected]
+        sources = collections.Counter(selected_sources)
+        all_sources = collections.Counter(pool_sources)
+        st["prescreened_out"] = max(0, len(pool) - len(emitted))
         fb_emitted = sum(count for src, count in sources.items()
                          if src in FALLBACK_SOURCES)
         bucket_sum = (st["invalid"] + st["within_batch"] + st["previously_seen"]
-                      + len(emitted))
+                      + st["prescreened_out"] + len(emitted))
         record = {
             "raw_generated": int(st["raw"]),
             "local_invalid": int(st["invalid"]),
             "within_batch_duplicate": int(st["within_batch"]),
             "previously_seen": int(st["previously_seen"]),
+            "prescreened_out": int(st["prescreened_out"]),
             "fallback_generated": int(st["fb_raw"]),
             "emitted": int(len(emitted)),
             "screened_out": int(st["screened_out"]),
@@ -1612,7 +1886,13 @@ class Optimizer:
             "near_duplicate": int(st["near_duplicate"]),
             "emitted_fallback": int(fb_emitted),
             "invariant_ok": bool(bucket_sum == st["raw"]),
+            "prescreen_pool": int(len(pool)),
+            "pool_sources": {k: int(v) for k, v in sorted(all_sources.items())},
             "sources": {k: int(v) for k, v in sorted(sources.items())},
+            "gp_models": sorted(self.gp_models),
+            "gp_weights": {k: round(v, 6)
+                           for k, v in sorted(self.gp_last_weights.items())},
+            "gp_ei_range": [round(v, 8) for v in self.gp_last_ei],
             "optimizer_seconds": round(self.optimizer_seconds, 2),
             "elapsed_s": round(self.elapsed(), 1),
             **record,
@@ -1627,12 +1907,20 @@ class Optimizer:
     def observe(self, accepted: List[Dict[str, Any]]) -> None:
         t_begin = time.monotonic()
         batch_scores = [float(a["score"]) for a in accepted]
+        labeled: List[Tuple[str, float]] = []
         for entry in accepted:
             smi = entry.get("canonical_smiles") or entry["smiles"]
             canon = Chem.MolFromSmiles(smi)
             if canon is not None:
                 smi = Chem.MolToSmiles(canon, canonical=True, isomericSmiles=True)
-            self.add_observation(smi, float(entry["score"]))
+            labeled.append((smi, float(entry["score"])))
+
+        # The fitted models predate this batch, so this is honest predictive
+        # evidence for choosing among complementary molecular representations.
+        self.update_gp_likelihood(labeled)
+        for smi, score in labeled:
+            self.add_observation(smi, score)
+        self.gp_models = {}
 
         degenerate = False
         batch_modal: Optional[float] = None
