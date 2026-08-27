@@ -1,17 +1,24 @@
 #!/usr/bin/env python3
-"""GenMol-style masked SAFE diffusion coupled to a task-local Graph-GA.
+"""Whole-BRICS-fragment graph diffusion coupled to a task-local Graph-GA.
 
-The prepared model is an absorbing-mask discrete denoiser over BRICS/SAFE-like
-fragment strings.  During optimization, empirical top-quantile parents undergo
-graph crossover and mutation, and every resulting fragment sequence passes
-through masked neural repair before it can be proposed.  A second channel
-directly remasks fragments of strong observed molecules.  Following every
-feedback batch, empirical-rank-weighted masked-denoising replay distils useful
-outputs of both channels into the task-local denoiser, while an unlabeled anchor
-loss conservatively retains the pretrained chemical prior.  Repair lineage is
-retained through feedback so a Bayesian-bootstrap posterior over child-minus-
-best-parent rank gain can allocate the two repair contexts and select a diverse
-incumbent-expected-improvement batch from the valid decoded pool.
+The prepared model is an absorbing-mask denoiser whose discrete states are
+complete BRICS motifs rather than SMILES content characters.  Each graph edge
+records the BRICS environment at both attachment ports, and a masked node may
+only become a motif with the identical typed port multiset.  Consequently a
+normal-path diffusion transition is a chemically coherent motif substitution
+which can always be reattached to the seed topology, instead of a local syntax
+rewrite which frequently decodes to an invalid string or the same molecule.
+
+Unlabeled preparation presents two independently fragmented graph views of
+each corpus molecule.  Masked whole-fragment reconstruction is trained jointly
+with an in-batch view-alignment objective, so the denoiser learns both local
+port compatibility and a molecule-level representation stable across BRICS
+factorizations.  During optimization, empirical top-quantile parents still
+undergo graph crossover and mutation and a second channel still directly
+remasks strong observed molecules.  Empirical-rank-weighted graph-denoising
+replay, the lineage gain posterior, adaptive dual-generator allocation, and
+diversity-conditioned incumbent expected improvement are retained unchanged in
+their causal roles.
 
 The implementation is inspired by the official GenMol implementation
 (https://github.com/NVIDIA-BioNeMo/genmol) and the official genetic-GFlowNet
@@ -31,7 +38,7 @@ import re
 import sys
 import time
 from dataclasses import dataclass
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 from rdkit import Chem, DataStructs, RDLogger
@@ -46,21 +53,24 @@ RDLogger.DisableLog("rdApp.*")
 
 PAD_ID = 0
 MASK_ID = 1
-SEP_ID = 2
-BOS_ID = 3
-EOS_ID = 4
-SPECIAL = ("<pad>", "<mask>", "<sep>", "<bos>", "<eos>")
-SEP = "<sep>"
-BLOCK = 128
+UNK_ID = 2
+SPECIAL = ("<pad>", "<mask>", "<unk>")
 MAX_FRAGS = 6
-MAX_LABELS = 7
 BATCH_SIZE = 10
 REPLAY_ROWS = 48
 ANCHOR_ROWS = 24
 MAX_HEAVY = 72
-TOKEN_RE = re.compile(r"(\[[^\]]+\]|Br|Cl|Si|Se|se|As|@@|%\d{2}|.)")
 DUMMY_RE = re.compile(r"\[(\d+)\*\]")
-ONE_DUMMY_RE = re.compile(r"\[(?:\d+)?\*\]|\*")
+PORT_TYPES = (
+    "1", "2", "3", "4", "5", "6", "7a", "7b", "8", "9", "10",
+    "11", "12", "13", "14", "15", "16",
+)
+PORT_TO_CODE = {value: index + 1 for index, value in enumerate(PORT_TYPES)}
+PORT_CARDINALITY = len(PORT_TYPES)
+PORT_STRIDE = 64
+EDGE_TYPE_SIZE = 1 + PORT_CARDINALITY * PORT_CARDINALITY
+PACK_WIDTH = 2 * MAX_FRAGS + MAX_FRAGS * MAX_FRAGS
+FIRST_FRAGMENT_ID = len(SPECIAL)
 FALLBACK_TAILS = (
     "O", "N", "F", "Cl", "OC", "NC", "C#N", "C(=O)O", "C(=O)N",
     "c1ccccc1", "c1ccncc1", "C1CCCCC1", "C1CCNCC1",
@@ -99,93 +109,124 @@ def canonicalize(smiles: str) -> Optional[str]:
 
 
 # ---------------------------------------------------------------------------
-# SAFE-like BRICS fragment codec
+# Attachment-typed whole-BRICS-fragment graph codec
 # ---------------------------------------------------------------------------
 
-def _break_bonds(mol, bonds: Sequence[Any]):
-    """Break bonds and mark each paired end with a stable shared label."""
+def _break_typed_bonds(mol, bonds: Sequence[Any]):
+    """Break BRICS bonds with a recoverable edge id and endpoint environment."""
     editable = Chem.RWMol(mol)
-    label = 1
-    for specification in bonds:
-        ia, ib = specification[0] if isinstance(specification[0], tuple) else specification
+    bond_types: Dict[int, Any] = {}
+    for edge_id, specification in enumerate(bonds, start=1):
+        (ia, ib), (left_type, right_type) = specification
         bond = mol.GetBondBetweenAtoms(int(ia), int(ib))
-        if bond is None:
-            continue
+        if bond is None or left_type not in PORT_TO_CODE or right_type not in PORT_TO_CODE:
+            return None, {}
         bond_type = bond.GetBondType()
+        bond_types[edge_id] = bond_type
         editable.RemoveBond(int(ia), int(ib))
-        for idx in (int(ia), int(ib)):
+        for idx, port_type in ((int(ia), left_type), (int(ib), right_type)):
             dummy = Chem.Atom(0)
-            dummy.SetIsotope(label)
+            dummy.SetIsotope(edge_id * PORT_STRIDE + PORT_TO_CODE[port_type])
             dummy.SetNoImplicit(True)
             new_idx = editable.AddAtom(dummy)
             editable.AddBond(idx, new_idx, bond_type)
-        label += 1
     result = editable.GetMol()
     Chem.SanitizeMol(result)
-    return result
+    return result, bond_types
 
 
-def _relabel_fragments(raw: Sequence[Tuple[str, int, int]]) -> List[Tuple[str, int, int]]:
-    mapping: Dict[int, int] = {}
-    output: List[Tuple[str, int, int]] = []
-    for smiles, heavy, dummies in sorted(raw, key=lambda row: (-row[1], -row[2], row[0])):
-        for match in DUMMY_RE.finditer(smiles):
-            old = int(match.group(1))
-            if old not in mapping:
-                mapping[old] = len(mapping) + 1
-        relabelled = DUMMY_RE.sub(lambda m: "[%d*]" % mapping[int(m.group(1))], smiles)
-        output.append((relabelled, heavy, dummies))
-    if mapping and max(mapping.values()) > MAX_LABELS:
-        return []
-    return output
+@dataclass
+class FragmentGraph:
+    fragments: List[str]
+    port_edges: List[List[Tuple[int, int]]]
+    bond_types: Dict[int, Any]
 
 
-def fragment_smiles(smiles: str, rng: random.Random) -> Optional[List[Tuple[str, int, int]]]:
-    """Encode one molecule as an ordered, attachment-labelled fragment sequence."""
+def fragment_graph(smiles: str, rng: random.Random) -> Optional[FragmentGraph]:
+    """Return one stochastic BRICS view with complete motifs as graph nodes."""
     try:
         mol = Chem.MolFromSmiles(smiles)
         if mol is None:
             return None
-        bonds = list(BRICS.FindBRICSBonds(mol))
-        rng.shuffle(bonds)
-        # Different preparation epochs see different legal SAFE factorizations.
-        if bonds:
-            n_cut = min(len(bonds), MAX_FRAGS - 1)
-            n_cut = rng.randint(1, n_cut)
-            fragmented = _break_bonds(mol, bonds[:n_cut])
-        else:
-            fragmented = mol
-        pieces = Chem.GetMolFrags(fragmented, asMols=True, sanitizeFrags=True)
-        if not pieces or len(pieces) > MAX_FRAGS:
+        bonds = [
+            value for value in BRICS.FindBRICSBonds(mol)
+            if value[1][0] in PORT_TO_CODE and value[1][1] in PORT_TO_CODE
+        ]
+        if not bonds:
             return None
-        raw: List[Tuple[str, int, int]] = []
+        rng.shuffle(bonds)
+        # Independently sampled cut subsets create distinct graph views during
+        # preparation and distinct legal transition contexts during generation.
+        n_cut = rng.randint(1, min(len(bonds), MAX_FRAGS - 1))
+        fragmented, bond_types = _break_typed_bonds(mol, bonds[:n_cut])
+        if fragmented is None:
+            return None
+        pieces = Chem.GetMolFrags(fragmented, asMols=True, sanitizeFrags=True)
+        if len(pieces) < 2 or len(pieces) > MAX_FRAGS:
+            return None
+        rows: List[Tuple[str, List[Tuple[int, int]]]] = []
         for piece in pieces:
+            ports_by_atom: Dict[int, Tuple[int, int]] = {}
+            for atom in piece.GetAtoms():
+                if atom.GetAtomicNum() != 0:
+                    continue
+                encoded = int(atom.GetIsotope())
+                edge_id, port_code = divmod(encoded, PORT_STRIDE)
+                if edge_id <= 0 or not (1 <= port_code <= PORT_CARDINALITY):
+                    return None
+                ports_by_atom[atom.GetIdx()] = (edge_id, port_code)
+                # The vocabulary identity retains the BRICS environment but not
+                # the view-local edge number.
+                atom.SetIsotope(port_code)
+            if not ports_by_atom or piece.GetNumHeavyAtoms() < 1:
+                return None
+            ranks = list(Chem.CanonicalRankAtoms(piece, breakTies=True))
+            # Slot order disambiguates repeated endpoint environments without
+            # leaking view-local edge ids into the motif vocabulary.
+            ordered_atoms = sorted(
+                ports_by_atom,
+                key=lambda index: (ports_by_atom[index][1], ranks[index], index),
+            )
+            ports = [ports_by_atom[index] for index in ordered_atoms]
             text = Chem.MolToSmiles(piece, canonical=True, isomericSmiles=True)
-            n_dummy = sum(atom.GetAtomicNum() == 0 for atom in piece.GetAtoms())
-            raw.append((text, piece.GetNumAtoms() - n_dummy, int(n_dummy)))
-        return _relabel_fragments(raw)
+            rows.append((text, ports))
+        endpoints: Dict[int, List[int]] = collections.defaultdict(list)
+        for node, (_text, ports) in enumerate(rows):
+            for edge_id, _port_code in ports:
+                endpoints[edge_id].append(node)
+        if any(len(values) != 2 for values in endpoints.values()):
+            return None
+        return FragmentGraph(
+            [row[0] for row in rows],
+            [row[1] for row in rows],
+            bond_types,
+        )
     except Exception:
         return None
 
 
-def fragments_to_tokens(fragments: Sequence[str]) -> List[str]:
-    tokens: List[str] = []
-    for index, fragment in enumerate(fragments):
-        if index:
-            tokens.append(SEP)
-        tokens.extend(TOKEN_RE.findall(fragment))
-    return tokens
+def fragment_signature(fragment: str) -> Optional[Tuple[int, ...]]:
+    try:
+        mol = Chem.MolFromSmiles(fragment)
+        if mol is None:
+            return None
+        values = sorted(
+            int(atom.GetIsotope()) for atom in mol.GetAtoms()
+            if atom.GetAtomicNum() == 0
+        )
+        if not values or any(value < 1 or value > PORT_CARDINALITY for value in values):
+            return None
+        return tuple(values)
+    except Exception:
+        return None
 
 
-def tokens_to_fragments(tokens: Sequence[str]) -> Optional[List[str]]:
-    pieces: List[List[str]] = [[]]
-    for token in tokens:
-        if token == SEP:
-            pieces.append([])
-        else:
-            pieces[-1].append(token)
-    fragments = ["".join(piece) for piece in pieces]
-    return None if any(not fragment for fragment in fragments) else fragments
+def signature_key(signature: Sequence[int]) -> str:
+    return ",".join(str(int(value)) for value in signature)
+
+
+def directed_edge_type(own_port: int, other_port: int) -> int:
+    return 1 + (int(own_port) - 1) * PORT_CARDINALITY + (int(other_port) - 1)
 
 
 def bridge_fragments(fragments: Sequence[str]) -> Optional[str]:
@@ -236,80 +277,149 @@ def bridge_fragments(fragments: Sequence[str]) -> Optional[str]:
 
 
 class Vocab:
-    def __init__(self, tokens: Sequence[str]):
+    def __init__(self, tokens: Sequence[str], signatures: Sequence[str]):
         self.itos = list(tokens)
         self.stoi = {token: index for index, token in enumerate(self.itos)}
         if tuple(self.itos[: len(SPECIAL)]) != SPECIAL:
             raise ValueError("invalid vocabulary special-token prefix")
         self.size = len(self.itos)
-        self.attachment_ids = {
-            index for index, token in enumerate(self.itos) if DUMMY_RE.fullmatch(token)
+        self.signature_itos = list(signatures)
+        self.signature_stoi = {
+            value: index for index, value in enumerate(self.signature_itos)
         }
+        if not self.signature_itos or self.signature_itos[0] != "<unk_signature>":
+            raise ValueError("invalid signature vocabulary")
+        self.by_signature: Dict[Tuple[int, ...], List[int]] = collections.defaultdict(list)
+        self.id_signature: Dict[int, Tuple[int, ...]] = {}
+        for index, fragment in enumerate(self.itos[FIRST_FRAGMENT_ID:], start=FIRST_FRAGMENT_ID):
+            signature = fragment_signature(fragment)
+            if signature is None:
+                raise ValueError("fragment token lacks typed attachment ports")
+            self.id_signature[index] = signature
+            self.by_signature[signature].append(index)
 
-    def encode(self, tokens: Sequence[str]) -> Optional[List[int]]:
-        result: List[int] = []
-        for token in tokens:
-            value = self.stoi.get(token)
-            if value is None:
-                return None
-            result.append(value)
-        return result
-
-    def decode(self, values: Sequence[int]) -> List[str]:
-        return [self.itos[int(value)] for value in values]
+    def signature_id(self, signature: Sequence[int]) -> int:
+        return int(self.signature_stoi.get(signature_key(signature), 0))
 
 
 @dataclass
-class Encoding:
+class GraphEncoding:
+    graph: FragmentGraph
     ids: List[int]
-    spans: List[Tuple[int, int]]
+    signature_ids: List[int]
+    signatures: List[Tuple[int, ...]]
+    edge_types: np.ndarray
 
 
-def encode_molecule(smiles: str, vocab: Vocab, rng: random.Random) -> Optional[Encoding]:
-    fragmented = fragment_smiles(smiles, rng)
-    if not fragmented:
+def encode_molecule(smiles: str, vocab: Vocab, rng: random.Random) -> Optional[GraphEncoding]:
+    graph = fragment_graph(smiles, rng)
+    if graph is None:
         return None
-    ids: List[int] = [BOS_ID]
-    spans: List[Tuple[int, int]] = []
-    for index, row in enumerate(fragmented):
-        if index:
-            ids.append(SEP_ID)
-        encoded = vocab.encode(TOKEN_RE.findall(row[0]))
-        if not encoded:
+    signatures: List[Tuple[int, ...]] = []
+    for fragment in graph.fragments:
+        signature = fragment_signature(fragment)
+        if signature is None:
             return None
-        start = len(ids)
-        ids.extend(encoded)
-        spans.append((start, len(ids)))
-    ids.append(EOS_ID)
-    if len(ids) > BLOCK:
+        signatures.append(signature)
+    ids = [int(vocab.stoi.get(fragment, UNK_ID)) for fragment in graph.fragments]
+    signature_ids = [vocab.signature_id(value) for value in signatures]
+    edge_types = np.zeros((len(ids), len(ids)), dtype=np.uint16)
+    endpoints: Dict[int, List[Tuple[int, int]]] = collections.defaultdict(list)
+    for node, ports in enumerate(graph.port_edges):
+        for edge_id, port_code in ports:
+            endpoints[edge_id].append((node, port_code))
+    for values in endpoints.values():
+        if len(values) != 2:
+            return None
+        (first, first_port), (second, second_port) = values
+        edge_types[first, second] = directed_edge_type(first_port, second_port)
+        edge_types[second, first] = directed_edge_type(second_port, first_port)
+    return GraphEncoding(graph, ids, signature_ids, signatures, edge_types)
+
+
+def pack_encoding(encoding: GraphEncoding) -> np.ndarray:
+    packed = np.zeros(PACK_WIDTH, dtype=np.uint16)
+    count = len(encoding.ids)
+    packed[:count] = np.asarray(encoding.ids, dtype=np.uint16)
+    packed[MAX_FRAGS : MAX_FRAGS + count] = np.asarray(
+        encoding.signature_ids, dtype=np.uint16
+    )
+    packed[2 * MAX_FRAGS :] = np.pad(
+        encoding.edge_types,
+        ((0, MAX_FRAGS - count), (0, MAX_FRAGS - count)),
+    ).reshape(-1)
+    return packed
+
+
+def assemble_graph(encoding: GraphEncoding, ids: Sequence[int], vocab: Vocab) -> Optional[str]:
+    """Install port-compatible motif states and reconnect the fixed graph."""
+    if len(ids) != len(encoding.ids):
         return None
-    return Encoding(ids=ids, spans=spans)
-
-
-def decode_sequence(ids: Sequence[int], vocab: Vocab) -> Optional[str]:
-    tokens: List[str] = []
-    started = False
-    for value in ids:
+    fragments: List[str] = []
+    for node, value in enumerate(ids):
         value = int(value)
-        if value == PAD_ID:
-            continue
-        if value == BOS_ID and not started:
-            started = True
-            continue
-        if value == EOS_ID:
-            break
-        if value == MASK_ID or value == BOS_ID:
-            return None
-        if value == SEP_ID:
-            tokens.append(SEP)
-        elif 0 <= value < vocab.size:
-            tokens.append(vocab.itos[value])
+        if value >= FIRST_FRAGMENT_ID:
+            if value >= vocab.size or vocab.id_signature.get(value) != encoding.signatures[node]:
+                return None
+            fragments.append(vocab.itos[value])
+        elif value == UNK_ID:
+            fragments.append(encoding.graph.fragments[node])
         else:
             return None
-    fragments = tokens_to_fragments(tokens)
-    if fragments is None or len(fragments) > MAX_FRAGS:
+    try:
+        combined = None
+        dummy_to_edge: Dict[int, int] = {}
+        offset = 0
+        for node, text in enumerate(fragments):
+            mol = Chem.MolFromSmiles(text)
+            if mol is None:
+                return None
+            ranks = list(Chem.CanonicalRankAtoms(mol, breakTies=True))
+            actual: Dict[int, List[int]] = collections.defaultdict(list)
+            for atom in mol.GetAtoms():
+                if atom.GetAtomicNum() == 0:
+                    actual[int(atom.GetIsotope())].append(atom.GetIdx())
+            expected: Dict[int, List[int]] = collections.defaultdict(list)
+            for edge_id, port_code in encoding.graph.port_edges[node]:
+                expected[port_code].append(edge_id)
+            if set(actual) != set(expected) or any(
+                len(actual[key]) != len(expected[key]) for key in expected
+            ):
+                return None
+            for port_code in sorted(expected):
+                atoms = sorted(actual[port_code], key=lambda index: (ranks[index], index))
+                edges = expected[port_code]
+                for atom_index, edge_id in zip(atoms, edges):
+                    dummy_to_edge[offset + atom_index] = edge_id
+            combined = mol if combined is None else Chem.CombineMols(combined, mol)
+            offset += mol.GetNumAtoms()
+        if combined is None:
+            return None
+        endpoints: Dict[int, List[Tuple[int, int, Any]]] = collections.defaultdict(list)
+        for dummy_index, edge_id in dummy_to_edge.items():
+            dummy = combined.GetAtomWithIdx(dummy_index)
+            neighbors = [value for value in dummy.GetNeighbors() if value.GetAtomicNum() != 0]
+            if len(neighbors) != 1:
+                return None
+            neighbor = neighbors[0]
+            endpoints[edge_id].append(
+                (dummy_index, neighbor.GetIdx(), encoding.graph.bond_types[edge_id])
+            )
+        if any(len(values) != 2 for values in endpoints.values()):
+            return None
+        editable = Chem.RWMol(combined)
+        for edge_id in sorted(endpoints):
+            first, second = endpoints[edge_id]
+            if first[1] == second[1] or editable.GetBondBetweenAtoms(first[1], second[1]) is not None:
+                return None
+            editable.AddBond(first[1], second[1], first[2])
+        for dummy_index in sorted(dummy_to_edge, reverse=True):
+            editable.RemoveAtom(dummy_index)
+        result = editable.GetMol()
+        Chem.SanitizeMol(result)
+        return canonicalize(Chem.MolToSmiles(result, canonical=True, isomericSmiles=True))
+    except Exception:
         return None
-    return bridge_fragments(fragments)
 
 
 # ---------------------------------------------------------------------------
@@ -319,29 +429,41 @@ def decode_sequence(ids: Sequence[int], vocab: Vocab) -> Optional[str]:
 _WORKER: Dict[str, Any] = {}
 
 
-def _worker_init(vocab_tokens: List[str], seed: int) -> None:
-    _WORKER["vocab"] = Vocab(vocab_tokens)
+def _worker_init(vocab_tokens: List[str], signature_tokens: List[str], seed: int) -> None:
+    _WORKER["vocab"] = Vocab(vocab_tokens, signature_tokens)
     _WORKER["seed"] = int(seed)
 
 
 def _worker_chunk(job: Tuple[int, List[str]]) -> bytes:
+    """Materialize two independent BRICS graph views for every retained row."""
     index, lines = job
     vocab: Vocab = _WORKER["vocab"]
     rng = random.Random(_WORKER["seed"] * 1000003 + index * 9176)
-    rows = np.zeros((len(lines), BLOCK), dtype=np.uint16)
+    rows = np.zeros((len(lines), 2, PACK_WIDTH), dtype=np.uint16)
     kept = 0
     for smiles in lines:
         if not smiles or "." in smiles:
             continue
-        encoding = encode_molecule(smiles, vocab, rng)
-        if encoding is None:
+        first = encode_molecule(smiles, vocab, rng)
+        second = encode_molecule(smiles, vocab, rng)
+        if first is None or second is None:
             continue
-        rows[kept, : len(encoding.ids)] = np.asarray(encoding.ids, dtype=np.uint16)
+        # At least one known whole-fragment target in each view is required for
+        # the absorbing-mask objective.  Unknown motifs remain useful context.
+        if not any(value >= FIRST_FRAGMENT_ID for value in first.ids):
+            continue
+        if not any(value >= FIRST_FRAGMENT_ID for value in second.ids):
+            continue
+        rows[kept, 0] = pack_encoding(first)
+        rows[kept, 1] = pack_encoding(second)
         kept += 1
     return rows[:kept].tobytes()
 
 
-def build_vocab(corpus_path: str, seed: int, scan: int = 70000) -> List[str]:
+def build_vocab(
+    corpus_path: str, seed: int, scan: int = 90000
+) -> Tuple[List[str], List[str]]:
+    """Build a finite state alphabet of complete typed BRICS motifs."""
     counter: collections.Counter = collections.Counter()
     rng = random.Random(seed + 31)
     kept = 0
@@ -350,22 +472,25 @@ def build_vocab(corpus_path: str, seed: int, scan: int = 70000) -> List[str]:
             smiles = line.strip()
             if not smiles or "." in smiles:
                 continue
-            fragmented = fragment_smiles(smiles, rng)
-            if not fragmented:
+            graph = fragment_graph(smiles, rng)
+            if graph is None:
                 continue
-            counter.update(fragments_to_tokens([row[0] for row in fragmented]))
+            counter.update(graph.fragments)
             kept += 1
             if kept >= scan:
                 break
-    tokens = list(SPECIAL) + ["[%d*]" % label for label in range(1, MAX_LABELS + 1)]
-    forced = set(tokens)
-    for token, count in sorted(counter.items(), key=lambda item: (-item[1], item[0])):
-        if token in forced or count < 3:
+    tokens = list(SPECIAL)
+    for fragment, count in sorted(counter.items(), key=lambda item: (-item[1], item[0])):
+        if count < 2 or fragment_signature(fragment) is None:
             continue
-        tokens.append(token)
-        if len(tokens) >= 512:
+        tokens.append(fragment)
+        if len(tokens) >= 8192:
             break
-    return tokens
+    signatures = sorted(
+        {signature_key(fragment_signature(value) or ()) for value in tokens[FIRST_FRAGMENT_ID:]}
+    )
+    signatures = ["<unk_signature>"] + [value for value in signatures if value]
+    return tokens, signatures
 
 
 def build_torch(device: str):
@@ -383,40 +508,84 @@ def build_torch(device: str):
 def make_model_class(torch):
     import torch.nn as nn
 
-    class MaskedSAFE(nn.Module):
-        def __init__(self, vocab_size: int, dim: int, layers: int, heads: int, dropout: float = 0.05):
+    class GraphBlock(nn.Module):
+        def __init__(self, dim: int, dropout: float):
+            super().__init__()
+            self.self_linear = nn.Linear(dim, dim)
+            self.neighbor_linear = nn.Linear(dim, dim)
+            self.global_linear = nn.Linear(dim, dim)
+            self.norm1 = nn.LayerNorm(dim)
+            self.ff = nn.Sequential(
+                nn.Linear(dim, 4 * dim),
+                nn.GELU(),
+                nn.Dropout(dropout),
+                nn.Linear(4 * dim, dim),
+            )
+            self.norm2 = nn.LayerNorm(dim)
+            self.dropout = nn.Dropout(dropout)
+
+        def forward(self, hidden, edge_hidden, edge_mask, valid):
+            weights = edge_mask.to(hidden.dtype)
+            degree = weights.sum(dim=2, keepdim=True).clamp_min(1.0)
+            messages = hidden[:, None, :, :] + edge_hidden
+            neighbor = (messages * weights[:, :, :, None]).sum(dim=2) / degree.sqrt()
+            valid_weights = valid.to(hidden.dtype)
+            global_context = (
+                hidden * valid_weights[:, :, None]
+            ).sum(dim=1, keepdim=True) / valid_weights.sum(dim=1, keepdim=True).clamp_min(1.0)[:, :, None]
+            update = self.self_linear(hidden) + self.neighbor_linear(neighbor)
+            update = update + self.global_linear(global_context)
+            hidden = self.norm1(hidden + self.dropout(torch.nn.functional.silu(update)))
+            hidden = self.norm2(hidden + self.dropout(self.ff(hidden)))
+            return hidden * valid[:, :, None].to(hidden.dtype)
+
+    class MaskedFragmentGraph(nn.Module):
+        def __init__(
+            self,
+            vocab_size: int,
+            signature_size: int,
+            dim: int,
+            layers: int,
+            heads: int,
+            dropout: float = 0.05,
+        ):
             super().__init__()
             self.token = nn.Embedding(vocab_size, dim)
-            self.position = nn.Embedding(BLOCK, dim)
+            self.signature = nn.Embedding(signature_size, dim)
+            self.edge = nn.Embedding(EDGE_TYPE_SIZE, dim, padding_idx=0)
             self.noise = nn.Sequential(nn.Linear(1, dim), nn.SiLU(), nn.Linear(dim, dim))
-            layer = nn.TransformerEncoderLayer(
-                d_model=dim,
-                nhead=heads,
-                dim_feedforward=4 * dim,
-                dropout=dropout,
-                activation="gelu",
-                batch_first=True,
-                norm_first=True,
+            self.blocks = nn.ModuleList(
+                [GraphBlock(dim, dropout) for _ in range(layers)]
             )
-            self.blocks = nn.TransformerEncoder(layer, num_layers=layers, enable_nested_tensor=False)
             self.norm = nn.LayerNorm(dim)
             self.head = nn.Linear(dim, vocab_size)
+            self.view_projection = nn.Sequential(
+                nn.Linear(dim, dim), nn.SiLU(), nn.Linear(dim, max(64, dim // 2))
+            )
 
-        def forward(self, x, noise_level, valid):
-            positions = torch.arange(x.shape[1], device=x.device)[None]
-            hidden = self.token(x) + self.position(positions)
+        def forward(self, x, signatures, edge_types, noise_level, valid):
+            hidden = self.token(x) + self.signature(signatures)
             hidden = hidden + self.noise(noise_level.float()[:, None, None])
-            hidden = self.blocks(hidden, src_key_padding_mask=~valid)
-            return self.head(self.norm(hidden))
+            edge_hidden = self.edge(edge_types)
+            edge_mask = (edge_types != 0) & valid[:, :, None] & valid[:, None, :]
+            hidden = hidden * valid[:, :, None].to(hidden.dtype)
+            for block in self.blocks:
+                hidden = block(hidden, edge_hidden, edge_mask, valid)
+            normalized = self.norm(hidden)
+            logits = self.head(normalized)
+            weights = valid.to(normalized.dtype)
+            pooled = (normalized * weights[:, :, None]).sum(dim=1)
+            pooled = pooled / weights.sum(dim=1, keepdim=True).clamp_min(1.0)
+            return logits, self.view_projection(pooled)
 
-    return MaskedSAFE
+    return MaskedFragmentGraph
 
 
 def corrupt_batch(torch, clean, valid, generator=None):
-    """Absorbing-mask path q(x_t|x_0), with one supervised site per row."""
+    """Absorbing diffusion over complete motif nodes, never syntax tokens."""
     batch = clean.shape[0]
-    probability = 0.12 + 0.76 * torch.rand(batch, device=clean.device, generator=generator)
-    eligible = valid & (clean != BOS_ID) & (clean != EOS_ID)
+    probability = 0.18 + 0.70 * torch.rand(batch, device=clean.device, generator=generator)
+    eligible = valid & (clean >= FIRST_FRAGMENT_ID)
     mask = (torch.rand(clean.shape, device=clean.device, generator=generator) < probability[:, None]) & eligible
     missing = eligible.any(dim=1) & ~mask.any(dim=1)
     if bool(missing.any()):
@@ -429,20 +598,31 @@ def corrupt_batch(torch, clean, valid, generator=None):
     return noisy, mask, probability
 
 
+def unpack_graph_tensor(packed):
+    tokens = packed[:, :MAX_FRAGS].long()
+    signatures = packed[:, MAX_FRAGS : 2 * MAX_FRAGS].long()
+    edge_types = packed[:, 2 * MAX_FRAGS :].long().reshape(-1, MAX_FRAGS, MAX_FRAGS)
+    return tokens, signatures, edge_types
+
+
 def run_prepare(args) -> int:
     started = time.monotonic()
     seed = int(args.seed)
     seed_everything(seed)
     os.makedirs(args.artifact_dir, exist_ok=True)
-    log("prepare: masked SAFE prior on %s" % args.device)
+    log("prepare: multiview whole-fragment graph prior on %s" % args.device)
 
-    vocab_tokens = build_vocab(args.corpus, seed)
-    vocab = Vocab(vocab_tokens)
-    log("prepare: vocabulary=%d" % vocab.size)
+    vocab_tokens, signature_tokens = build_vocab(args.corpus, seed)
+    vocab = Vocab(vocab_tokens, signature_tokens)
+    compatible_groups = sum(len(values) >= 2 for values in vocab.by_signature.values())
+    log(
+        "prepare: motifs=%d signatures=%d mutable_signatures=%d"
+        % (vocab.size - FIRST_FRAGMENT_ID, len(signature_tokens) - 1, compatible_groups)
+    )
 
     with open(args.corpus, "r", encoding="utf-8") as handle:
         lines = [line.strip() for line in handle if line.strip()]
-    maximum = 650000 if args.device == "cuda" else 120000
+    maximum = 520000 if args.device == "cuda" else 100000
     if len(lines) > maximum:
         lines = random.Random(seed + 1).sample(lines, maximum)
 
@@ -458,45 +638,50 @@ def run_prepare(args) -> int:
         import multiprocessing as mp
 
         context = mp.get_context("fork")
-        with context.Pool(cores, initializer=_worker_init, initargs=(vocab_tokens, seed)) as pool:
-            for payload in pool.imap_unordered(_worker_chunk, jobs, chunksize=2):
-                array = np.frombuffer(payload, dtype=np.uint16).reshape(-1, BLOCK)
+        with context.Pool(
+            cores,
+            initializer=_worker_init,
+            initargs=(vocab_tokens, signature_tokens, seed),
+        ) as pool:
+            for payload in pool.imap(_worker_chunk, jobs, chunksize=2):
+                array = np.frombuffer(payload, dtype=np.uint16).reshape(-1, 2, PACK_WIDTH)
                 if array.size:
                     blocks.append(array.copy())
                 if time.monotonic() >= fragment_deadline:
                     pool.terminate()
                     break
     else:
-        _worker_init(vocab_tokens, seed)
+        _worker_init(vocab_tokens, signature_tokens, seed)
         for job in jobs:
-            array = np.frombuffer(_worker_chunk(job), dtype=np.uint16).reshape(-1, BLOCK)
+            array = np.frombuffer(_worker_chunk(job), dtype=np.uint16).reshape(-1, 2, PACK_WIDTH)
             if array.size:
                 blocks.append(array.copy())
             if time.monotonic() >= fragment_deadline:
                 break
-    data = np.concatenate(blocks, axis=0) if blocks else np.zeros((0, BLOCK), dtype=np.uint16)
+    data = (
+        np.concatenate(blocks, axis=0)
+        if blocks else np.zeros((0, 2, PACK_WIDTH), dtype=np.uint16)
+    )
     del blocks, jobs, lines
     if data.shape[0] < 1000:
-        raise RuntimeError("too few valid fragment sequences")
-    lengths = (data != PAD_ID).sum(axis=1)
-    length_hist = np.bincount(lengths, minlength=BLOCK + 1).astype(np.int64)
+        raise RuntimeError("too few valid multiview fragment graphs")
     anchor_rng = np.random.default_rng(seed + 19)
     anchor_indices = anchor_rng.choice(data.shape[0], min(30000, data.shape[0]), replace=False)
-    anchors = data[anchor_indices].copy()
-    log("prepare: sequences=%d elapsed=%.1fs" % (len(data), time.monotonic() - started))
+    anchors = data[anchor_indices].reshape(-1, PACK_WIDTH).copy()
+    log("prepare: graph_pairs=%d elapsed=%.1fs" % (len(data), time.monotonic() - started))
 
     torch = build_torch(args.device)
     seed_everything(seed, torch)
     if args.device == "cuda" and torch.cuda.is_available():
         dev = torch.device("cuda:0")
-        dim, layers, heads, batch_size = 384, 8, 6, 192
+        dim, layers, heads, batch_size = 384, 7, 6, 192
         deadline = started + 3260.0
     else:
         dev = torch.device("cpu")
         dim, layers, heads, batch_size = 192, 4, 4, 48
         deadline = started + 1450.0
     Model = make_model_class(torch)
-    model = Model(vocab.size, dim, layers, heads).to(dev)
+    model = Model(vocab.size, len(signature_tokens), dim, layers, heads).to(dev)
     optimizer = torch.optim.AdamW(model.parameters(), lr=3e-4, betas=(0.9, 0.98), weight_decay=0.01)
     use_amp = dev.type == "cuda"
     amp_dtype = torch.bfloat16 if use_amp else torch.float32
@@ -514,11 +699,9 @@ def run_prepare(args) -> int:
         if step % 20 == 0 and now >= deadline:
             break
         indices = torch.randint(0, len(host_data), (batch_size,), generator=generator)
-        clean = host_data[indices].to(dev)
+        packed = host_data[indices].reshape(-1, PACK_WIDTH).to(dev)
+        clean, signatures, edge_types = unpack_graph_tensor(packed)
         valid = clean != PAD_ID
-        width = max(12, int(valid.sum(dim=1).max().item()))
-        clean = clean[:, :width].contiguous()
-        valid = valid[:, :width].contiguous()
         noisy, masked, probability = corrupt_batch(torch, clean, valid)
         progress = min(1.0, (now - train_started) / training_span)
         cosine = 0.1 + 0.9 * 0.5 * (1.0 + math.cos(math.pi * progress))
@@ -526,7 +709,9 @@ def run_prepare(args) -> int:
         for group in optimizer.param_groups:
             group["lr"] = learning_rate
         with torch.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
-            logits = model(noisy, probability, valid)
+            logits, view_embeddings = model(
+                noisy, signatures, edge_types, probability, valid
+            )
         token_loss = torch.nn.functional.cross_entropy(
             logits.float().transpose(1, 2), clean, reduction="none"
         )
@@ -534,7 +719,16 @@ def run_prepare(args) -> int:
         # Uniform time weighting avoids letting the easy low-noise path dominate.
         weights = (1.0 / probability.clamp_min(0.12))
         weights = weights / weights.mean()
-        loss = (per_row * weights).mean()
+        reconstruction = (per_row * weights).mean()
+        first_view = torch.nn.functional.normalize(view_embeddings[0::2].float(), dim=1)
+        second_view = torch.nn.functional.normalize(view_embeddings[1::2].float(), dim=1)
+        pair_logits = first_view @ second_view.T / 0.12
+        labels = torch.arange(pair_logits.shape[0], device=dev)
+        alignment = 0.5 * (
+            torch.nn.functional.cross_entropy(pair_logits, labels)
+            + torch.nn.functional.cross_entropy(pair_logits.T, labels)
+        )
+        loss = reconstruction + 0.10 * alignment
         optimizer.zero_grad(set_to_none=True)
         loss.backward()
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
@@ -548,15 +742,16 @@ def run_prepare(args) -> int:
     torch.save({name: value.detach().cpu() for name, value in model.state_dict().items()},
                os.path.join(args.artifact_dir, "model.pt"))
     np.save(os.path.join(args.artifact_dir, "anchors.npy"), anchors)
-    np.save(os.path.join(args.artifact_dir, "length_hist.npy"), length_hist)
     with open(os.path.join(args.artifact_dir, "config.json"), "w", encoding="utf-8") as handle:
         json.dump(
             {
                 "vocab": vocab_tokens,
+                "signatures": signature_tokens,
                 "dim": dim,
                 "layers": layers,
                 "heads": heads,
-                "block": BLOCK,
+                "representation": "attachment_typed_whole_brics_fragment_graph_v1",
+                "max_fragments": MAX_FRAGS,
                 "train_rows": int(data.shape[0]),
                 "train_steps": int(step),
                 "seed": seed,
@@ -734,10 +929,11 @@ class HybridOptimizer:
             self.dev = self.torch.device("cpu")
         with open(os.path.join(artifact_dir, "config.json"), "r", encoding="utf-8") as handle:
             config = json.load(handle)
-        self.vocab = Vocab(config["vocab"])
+        self.vocab = Vocab(config["vocab"], config["signatures"])
         Model = make_model_class(self.torch)
         self.model = Model(
             self.vocab.size,
+            len(self.vocab.signature_itos),
             int(config["dim"]),
             int(config["layers"]),
             int(config["heads"]),
@@ -1090,42 +1286,37 @@ class HybridOptimizer:
         distribution = 0.5 * (1.0 + math.erf(z_value / math.sqrt(2.0)))
         return max(0.0, delta * distribution + sigma * density)
 
-    def _mask_encoding(self, encoding: Encoding, spec: RepairSpec) -> Tuple[List[int], List[bool]]:
+    def _mask_encoding(
+        self, encoding: GraphEncoding, spec: RepairSpec
+    ) -> Tuple[List[int], List[bool]]:
+        """Mask complete motifs which have a port-compatible replacement."""
         ids = list(encoding.ids)
         masked = [False] * len(ids)
-        spans = encoding.spans if spec.all_fragments else [self.rng.choice(encoding.spans)]
-        for start, end in spans:
-            eligible = [
-                position for position in range(start, end)
-                if ids[position] not in self.vocab.attachment_ids
-                and ids[position] not in (PAD_ID, MASK_ID, SEP_ID, BOS_ID, EOS_ID)
+        eligible: List[int] = []
+        for position, signature in enumerate(encoding.signatures):
+            alternatives = [
+                value for value in self.vocab.by_signature.get(signature, ())
+                if value != encoding.ids[position]
             ]
-            if not eligible:
-                continue
-            count = max(1, int(math.ceil(len(eligible) * spec.strength)))
-            for position in self.rng.sample(eligible, min(count, len(eligible))):
-                ids[position] = MASK_ID
-                masked[position] = True
-        # Graph edits are represented by all fragments.  Ensuring at least one
-        # masked site in each span makes every edited SAFE fragment pass through
-        # the neural repair policy, rather than merely accepting the raw edit.
+            if alternatives:
+                eligible.append(position)
+        if not eligible:
+            return ids, masked
         if spec.all_fragments:
-            for start, end in encoding.spans:
-                if any(masked[start:end]):
-                    continue
-                eligible = [position for position in range(start, end) if ids[position] not in self.vocab.attachment_ids]
-                if eligible:
-                    position = self.rng.choice(eligible)
-                    ids[position] = MASK_ID
-                    masked[position] = True
+            count = max(1, int(math.ceil(len(eligible) * spec.strength)))
+        else:
+            count = 1
+        for position in self.rng.sample(eligible, min(count, len(eligible))):
+            ids[position] = MASK_ID
+            masked[position] = True
         return ids, masked
 
     def repair_many(self, specs: Sequence[RepairSpec]) -> List[Candidate]:
-        encoded: List[Tuple[Encoding, RepairSpec, List[int], List[bool]]] = []
+        encoded: List[Tuple[GraphEncoding, RepairSpec, List[int], List[bool]]] = []
         for offset, spec in enumerate(specs):
             stable = int(hashlib.sha256((spec.smiles + str(offset)).encode()).hexdigest()[:8], 16)
             encoding = encode_molecule(spec.smiles, self.vocab, random.Random(self.seed + self.round * 100003 + stable))
-            if encoding is None or not encoding.spans:
+            if encoding is None or not encoding.ids:
                 continue
             ids, mask = self._mask_encoding(encoding, spec)
             if any(mask):
@@ -1134,21 +1325,29 @@ class HybridOptimizer:
             return []
 
         torch = self.torch
-        width = max(len(row[2]) for row in encoded)
         batch = len(encoded)
-        values = torch.full((batch, width), PAD_ID, dtype=torch.long, device=self.dev)
+        values = torch.full((batch, MAX_FRAGS), PAD_ID, dtype=torch.long, device=self.dev)
         original = torch.full_like(values, PAD_ID)
-        active = torch.zeros((batch, width), dtype=torch.bool, device=self.dev)
-        valid = torch.zeros((batch, width), dtype=torch.bool, device=self.dev)
+        signatures = torch.zeros_like(values)
+        edge_types = torch.zeros(
+            (batch, MAX_FRAGS, MAX_FRAGS), dtype=torch.long, device=self.dev
+        )
+        active = torch.zeros((batch, MAX_FRAGS), dtype=torch.bool, device=self.dev)
+        valid = torch.zeros((batch, MAX_FRAGS), dtype=torch.bool, device=self.dev)
         for index, (encoding, _spec, ids, mask) in enumerate(encoded):
             length = len(ids)
             values[index, :length] = torch.tensor(ids, dtype=torch.long, device=self.dev)
             original[index, :length] = torch.tensor(encoding.ids, dtype=torch.long, device=self.dev)
+            signatures[index, :length] = torch.tensor(
+                encoding.signature_ids, dtype=torch.long, device=self.dev
+            )
+            edge_types[index, :length, :length] = torch.from_numpy(
+                encoding.edge_types.astype(np.int64)
+            ).to(self.dev)
             active[index, :length] = torch.tensor(mask, dtype=torch.bool, device=self.dev)
             valid[index, :length] = True
-        initial_mask = active.clone()
         total_masked = active.sum(dim=1)
-        steps = 7 if self.elapsed() < 3000 else 4
+        steps = 4 if self.elapsed() < 3000 else 3
         use_amp = self.dev.type == "cuda"
         amp_dtype = torch.bfloat16 if use_amp else torch.float32
         self.model.eval()
@@ -1156,24 +1355,31 @@ class HybridOptimizer:
             for step in range(steps):
                 level = active.sum(dim=1).float() / valid.sum(dim=1).clamp_min(1)
                 with torch.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
-                    logits = self.model(values, level, valid)
+                    logits, _view_embedding = self.model(
+                        values, signatures, edge_types, level, valid
+                    )
                 logits = logits.float()
-                # Fragment boundaries and attachment labels are fixed structural
-                # context; repair samples only molecular content tokens.
-                logits[:, :, PAD_ID] = -float("inf")
-                logits[:, :, MASK_ID] = -float("inf")
-                logits[:, :, SEP_ID] = -float("inf")
-                logits[:, :, BOS_ID] = -float("inf")
-                logits[:, :, EOS_ID] = -float("inf")
                 temperature = 1.04 + 0.12 * min(3, self.stagnation) + 0.04 * (steps - step - 1)
-                scaled = logits / temperature
-                # A mild anti-copy term is enough to turn reconstruction into
-                # optimization-oriented neighborhood generation without
-                # overwhelming learned syntax.
-                scaled.scatter_add_(2, original.unsqueeze(-1), torch.full_like(original.unsqueeze(-1), -0.18, dtype=scaled.dtype))
-                probabilities = torch.softmax(scaled, dim=-1)
-                draws = torch.multinomial(probabilities.view(-1, self.vocab.size), 1).view(batch, width)
-                confidence = probabilities.gather(2, draws.unsqueeze(-1)).squeeze(-1)
+                draws = values.clone()
+                confidence = torch.zeros_like(values, dtype=torch.float32)
+                # Attachment signatures are hard state-space constraints.  The
+                # model can move broadly among complete motifs, but no decode is
+                # allowed to invent, delete, or mistype a connection port.
+                for row_index, (encoding, _spec, _ids, _mask) in enumerate(encoded):
+                    for position in torch.nonzero(active[row_index], as_tuple=False).flatten().tolist():
+                        allowed = [
+                            value
+                            for value in self.vocab.by_signature[encoding.signatures[position]]
+                            if value != int(original[row_index, position])
+                        ]
+                        if not allowed:
+                            continue
+                        allowed_tensor = torch.tensor(allowed, dtype=torch.long, device=self.dev)
+                        local_logits = logits[row_index, position, allowed_tensor] / temperature
+                        probabilities = torch.softmax(local_logits, dim=0)
+                        local_draw = int(torch.multinomial(probabilities, 1).item())
+                        draws[row_index, position] = allowed_tensor[local_draw]
+                        confidence[row_index, position] = probabilities[local_draw]
                 reveal = torch.zeros_like(active)
                 for row in range(batch):
                     positions = torch.nonzero(active[row], as_tuple=False).flatten()
@@ -1190,10 +1396,10 @@ class HybridOptimizer:
                 values = torch.where(active, torch.full_like(values, MASK_ID), values)
         output: List[Candidate] = []
         rows = values.detach().cpu().numpy()
-        for row, (_encoding, spec, _ids, _mask) in zip(rows, encoded):
+        for row, (encoding, spec, _ids, _mask) in zip(rows, encoded):
             output.append(
                 Candidate(
-                    decode_sequence(row, self.vocab),
+                    assemble_graph(encoding, row[: len(encoding.ids)], self.vocab),
                     spec.source,
                     spec.smiles,
                     spec.parents,
@@ -1537,15 +1743,17 @@ class HybridOptimizer:
             for step in range(steps):
                 count = min(REPLAY_ROWS, max(16, len(observations)))
                 indices = self.np_rng.choice(len(observations), size=count, replace=True, p=probabilities)
-                rows: List[List[int]] = []
+                rows: List[np.ndarray] = []
                 row_weights: List[float] = []
                 for offset, index in enumerate(indices):
                     observation = observations[int(index)]
                     stable = int(hashlib.md5((observation.smiles + str(step) + str(offset)).encode()).hexdigest()[:8], 16)
                     encoding = encode_molecule(observation.smiles, self.vocab, random.Random(self.seed + stable))
-                    if encoding is None:
+                    if encoding is None or not any(
+                        value >= FIRST_FRAGMENT_ID for value in encoding.ids
+                    ):
                         continue
-                    rows.append(encoding.ids)
+                    rows.append(pack_encoding(encoding))
                     row_weights.append(weights_by_smiles[observation.smiles])
                     source_rows[observation.source] += 1
                 if not rows:
@@ -1553,23 +1761,24 @@ class HybridOptimizer:
                 anchor_count = min(ANCHOR_ROWS, len(self.anchors))
                 anchor_indices = self.np_rng.integers(0, len(self.anchors), size=anchor_count)
                 anchor_rows = self.anchors[anchor_indices]
-                width = max(max(len(row) for row in rows), int((anchor_rows != PAD_ID).sum(dim=1).max().item()))
-                width = min(BLOCK, width)
-                clean = torch.zeros((len(rows) + anchor_count, width), dtype=torch.long)
-                for row_index, row in enumerate(rows):
-                    values = row[:width]
-                    clean[row_index, : len(values)] = torch.tensor(values, dtype=torch.long)
-                clean[len(rows) :] = anchor_rows[:, :width]
+                packed = torch.zeros(
+                    (len(rows) + anchor_count, PACK_WIDTH), dtype=torch.long
+                )
+                packed[: len(rows)] = torch.from_numpy(np.stack(rows).astype(np.int64))
+                packed[len(rows) :] = anchor_rows
                 normalized = np.asarray(row_weights, dtype=np.float32)
                 normalized /= max(1e-6, float(normalized.mean()))
                 sample_weights = torch.tensor(
                     list(normalized) + [0.45] * anchor_count, dtype=torch.float32, device=self.dev
                 )
-                clean = clean.to(self.dev)
+                packed = packed.to(self.dev)
+                clean, signatures, edge_types = unpack_graph_tensor(packed)
                 valid = clean != PAD_ID
                 noisy, masked, probability = corrupt_batch(torch, clean, valid)
                 with torch.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
-                    logits = self.model(noisy, probability, valid)
+                    logits, _view_embedding = self.model(
+                        noisy, signatures, edge_types, probability, valid
+                    )
                 token_loss = torch.nn.functional.cross_entropy(
                     logits.float().transpose(1, 2), clean, reduction="none"
                 )
@@ -1690,7 +1899,9 @@ def run_loop(args) -> int:
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
-    parser = argparse.ArgumentParser(description="masked SAFE diffusion and Graph-GA optimizer")
+    parser = argparse.ArgumentParser(
+        description="attachment-typed whole-fragment graph diffusion and Graph-GA optimizer"
+    )
     subparsers = parser.add_subparsers(dest="mode", required=True)
     prepare = subparsers.add_parser("prepare")
     prepare.add_argument("--corpus", required=True)
