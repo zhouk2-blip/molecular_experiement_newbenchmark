@@ -19,7 +19,7 @@ import selfies as sf
 import torch
 from rdkit import Chem, RDLogger
 from rdkit.Chem import rdFingerprintGenerator
-from scipy.special import log_ndtr
+from scipy.special import log_ndtr, logsumexp
 from torch import Tensor, nn
 from torch.nn import functional as F
 
@@ -37,10 +37,13 @@ PROPOSAL_BATCH_SIZE = 10
 LATENT_DIM = 64
 PCN_CHAINS = 8
 PCN_STEPS = 28
+PCN_DECODER_DRAWS = 4
+PCN_DECODER_TEMPERATURE = 0.82
+FRESH_POOL_TARGET = 64
+FRESH_POOL_ROUNDS = 12
+INITIAL_BATCH_TRIALS = 8
 MAX_HEAVY_ATOMS = 40
 MAX_VALUE_SAMPLES = 5
-ELITE_BATCH_MEMBERS = 7
-PRIOR_BATCH_MEMBERS = PROPOSAL_BATCH_SIZE - ELITE_BATCH_MEMBERS
 
 MORGAN_GENERATOR = rdFingerprintGenerator.GetMorganGenerator(
     radius=2,
@@ -449,6 +452,24 @@ class LatentScout:
     component: str
     anchor_rank: int = -1
     anchor_similarity: float = 0.0
+
+
+@dataclass(frozen=True)
+class DecoderOutcome:
+    """One canonical, candidate-valid draw from a decoder coordinate."""
+
+    smiles: str
+    features: np.ndarray
+
+
+@dataclass
+class CoordinateBatchState:
+    """A valid molecular batch together with its latent decoder supports."""
+
+    latents: Tensor
+    smiles: list[str]
+    features: np.ndarray
+    decoder_supports: list[list[DecoderOutcome]]
 
 
 def tanimoto_kernel(left: Tensor, right: Tensor) -> Tensor:
@@ -886,9 +907,34 @@ class CowboysGibbonOptimizer:
             exact_reconstructions,
         )
 
-    def generated_initial_pool(
+    @staticmethod
+    def posterior_log_pi(gp: TanimotoGP, features: np.ndarray) -> np.ndarray:
+        """Tail-stable posterior log probability of beating the incumbent."""
+
+        means, variances = gp.predict_marginals(features)
+        deviations = np.sqrt(np.maximum(variances, 1.0e-12))
+        standardized_improvement = (
+            means - gp.best_standardized
+        ) / deviations
+        return np.asarray(log_ndtr(standardized_improvement), dtype=np.float64)
+
+    @classmethod
+    def batch_log_target(
+        cls,
+        gp: TanimotoGP,
+        density: GibbonDensity,
+        features: np.ndarray,
+    ) -> float:
+        """COWBOYS LogPI plus the full GIBBON batch-information term."""
+
+        log_pi = cls.posterior_log_pi(gp, features)
+        return float(log_pi.sum() + density.score(features))
+
+    def generated_fresh_pool(
         self,
     ) -> tuple[list[LatentScout], dict[str, int | float | str]]:
+        """Decode fresh valid latent/output pairs without an elite gate."""
+
         targets = np.asarray(self.history_scores, dtype=np.float64)
         ordering = np.argsort(targets)[::-1]
         elite_smiles = [
@@ -896,280 +942,221 @@ class CowboysGibbonOptimizer:
             for index in ordering[: min(12, len(ordering))]
         ]
         elite_features = [self.feature_cache[item] for item in elite_smiles]
-        (
-            elite_latents,
-            _,
-            _,
-            alignment_similarities,
-            exact_reconstructions,
-        ) = self.reconstruction_aligned_latents(elite_smiles, elite_features)
-        elite_records: dict[str, LatentScout] = {}
-        prior_records: dict[str, LatentScout] = {}
+        elite_latents = self.encode_smiles(elite_smiles).detach()
+        records: dict[str, LatentScout] = {}
         stats: dict[str, int | float | str] = {
-            "elite_decode_attempts": 0,
-            "prior_decode_attempts": 0,
-            "elite_valid_unseen": 0,
-            "prior_valid_unseen": 0,
-            "aligned_elites": len(elite_smiles),
-            "exact_elite_reconstructions": exact_reconstructions,
-            "mean_elite_reconstruction_tanimoto": float(
-                alignment_similarities.mean()
-            ),
+            "fresh_decode_attempts": 0,
+            "fresh_valid_decoder_draws": 0,
+            "fresh_valid_unseen": 0,
+            "fresh_elite_valid_unseen": 0,
+            "fresh_prior_valid_unseen": 0,
+            "fresh_pool_rounds": 0,
         }
 
-        for round_index in range(12):
-            count = 192
-            anchor_indices = (
-                torch.arange(count, device=self.device) % len(elite_latents)
+        for round_index in range(FRESH_POOL_ROUNDS):
+            anchored_count = 128 if len(elite_latents) else 0
+            prior_count = 256 - anchored_count
+            latent_blocks: list[Tensor] = []
+            provenance: list[tuple[str, int]] = []
+            if anchored_count:
+                anchor_indices = (
+                    torch.arange(anchored_count, device=self.device)
+                    + round_index * anchored_count
+                ) % len(elite_latents)
+                anchors = elite_latents[anchor_indices]
+                beta = min(0.10 + 0.045 * round_index, 0.58)
+                anchored = (
+                    math.sqrt(max(1.0 - beta * beta, 0.0)) * anchors
+                    + beta * torch.randn_like(anchors)
+                )
+                latent_blocks.append(anchored)
+                provenance.extend(
+                    ("elite", int(index))
+                    for index in anchor_indices.detach().cpu().tolist()
+                )
+            if prior_count:
+                latent_blocks.append(
+                    torch.randn(
+                        (prior_count, self.model.latent_dim),
+                        device=self.device,
+                    )
+                )
+                provenance.extend(("prior", -1) for _ in range(prior_count))
+
+            latents = torch.cat(latent_blocks, dim=0)
+            smiles_rows, feature_rows = self.decode_latents(
+                latents,
+                stochastic=True,
+                temperature=min(0.72 + 0.025 * round_index, 0.92),
             )
-            anchors = elite_latents[anchor_indices]
-            beta_value = min(0.06 + 0.045 * round_index, 0.56)
-            beta = torch.full(
-                (count, 1), beta_value, dtype=anchors.dtype, device=self.device
-            )
-            latents = torch.sqrt(1.0 - beta.square()) * anchors
-            latents = latents + beta * torch.randn_like(anchors)
-            smiles_rows, feature_rows = self.decode_latents(latents)
-            stats["elite_decode_attempts"] = int(
-                stats["elite_decode_attempts"]
-            ) + count
+            stats["fresh_pool_rounds"] = round_index + 1
+            stats["fresh_decode_attempts"] = int(
+                stats["fresh_decode_attempts"]
+            ) + len(smiles_rows)
             for row, (smiles, values) in enumerate(
                 zip(smiles_rows, feature_rows)
             ):
-                anchor_rank = int(anchor_indices[row].item())
-                if (
-                    smiles is None
-                    or values is None
-                    or smiles in self.attempted
-                ):
+                if smiles is None or values is None:
                     continue
-                similarity = fingerprint_similarity(
-                    values, elite_features[anchor_rank]
+                stats["fresh_valid_decoder_draws"] = int(
+                    stats["fresh_valid_decoder_draws"]
+                ) + 1
+                if smiles in self.attempted:
+                    continue
+                component, anchor_rank = provenance[row]
+                similarity = (
+                    fingerprint_similarity(values, elite_features[anchor_rank])
+                    if anchor_rank >= 0
+                    else 0.0
                 )
-                if similarity < 0.18:
-                    continue
                 scout = LatentScout(
                     latent=latents[row].detach().clone(),
                     smiles=smiles,
                     features=values,
-                    component="elite",
+                    component=component,
                     anchor_rank=anchor_rank,
                     anchor_similarity=similarity,
                 )
-                previous = elite_records.get(smiles)
-                if previous is None or similarity > previous.anchor_similarity:
-                    elite_records[smiles] = scout
-            if len(elite_records) >= 96:
+                previous = records.get(smiles)
+                if previous is None or (
+                    component == "elite"
+                    and (
+                        previous.component != "elite"
+                        or similarity > previous.anchor_similarity
+                    )
+                ):
+                    records[smiles] = scout
+            if len(records) >= FRESH_POOL_TARGET:
                 break
 
-        # Stochastic decoding is used only to discover extra structures; a
-        # molecule is admitted as a state only after re-encoding, fingerprint
-        # refinement, and deterministic reconstruction checking.
-        if len(elite_records) < ELITE_BATCH_MEMBERS:
-            candidates: dict[str, tuple[np.ndarray, int]] = {}
-            for attempt in range(4):
-                count = 192
-                anchor_indices = (
-                    torch.arange(count, device=self.device)
-                    % len(elite_latents)
-                )
-                anchors = elite_latents[anchor_indices]
-                beta_value = 0.10 + 0.08 * attempt
-                latents = (
-                    math.sqrt(1.0 - beta_value * beta_value) * anchors
-                    + beta_value * torch.randn_like(anchors)
-                )
-                smiles_rows, feature_rows = self.decode_latents(
-                    latents,
-                    stochastic=True,
-                    temperature=0.54 + 0.05 * attempt,
-                )
-                stats["elite_decode_attempts"] = int(
-                    stats["elite_decode_attempts"]
-                ) + count
-                for row, (smiles, values) in enumerate(
-                    zip(smiles_rows, feature_rows)
-                ):
-                    anchor_rank = int(anchor_indices[row].item())
-                    if (
-                        smiles is None
-                        or values is None
-                        or smiles in self.attempted
-                        or smiles in elite_records
-                    ):
-                        continue
-                    if (
-                        fingerprint_similarity(
-                            values, elite_features[anchor_rank]
-                        )
-                        < 0.18
-                    ):
-                        continue
-                    candidates.setdefault(smiles, (values, anchor_rank))
-                if len(candidates) >= 64:
-                    break
+        pool = list(records.values())
+        stats["fresh_valid_unseen"] = len(pool)
+        stats["fresh_elite_valid_unseen"] = sum(
+            entry.component == "elite" for entry in pool
+        )
+        stats["fresh_prior_valid_unseen"] = sum(
+            entry.component == "prior" for entry in pool
+        )
+        return pool, stats
 
-            candidate_names = list(candidates)[:96]
-            if candidate_names:
-                aligned = self.reconstruction_aligned_latents(
-                    candidate_names,
-                    [candidates[name][0] for name in candidate_names],
-                )
-                aligned_latents, names, features, _, _ = aligned
-                for row, (smiles, values) in enumerate(zip(names, features)):
-                    anchor_rank = candidates[candidate_names[row]][1]
-                    if (
-                        smiles is None
-                        or values is None
-                        or smiles in self.attempted
-                        or smiles in elite_records
-                    ):
-                        continue
-                    similarity = fingerprint_similarity(
-                        values, elite_features[anchor_rank]
-                    )
-                    if similarity < 0.18:
-                        continue
-                    elite_records[smiles] = LatentScout(
-                        latent=aligned_latents[row].detach().clone(),
-                        smiles=smiles,
-                        features=values,
-                        component="elite",
-                        anchor_rank=anchor_rank,
-                        anchor_similarity=similarity,
-                    )
-
-        # The prior component keeps joint GIBBON exploratory; unlike the old
-        # fallback, these states participate in the same pCN batch as elites.
-        for _ in range(8):
-            count = 192
-            latents = torch.randn(
-                (count, self.model.latent_dim), device=self.device
-            )
-            smiles_rows, feature_rows = self.decode_latents(latents)
-            stats["prior_decode_attempts"] = int(
-                stats["prior_decode_attempts"]
-            ) + count
-            for row, (smiles, values) in enumerate(
-                zip(smiles_rows, feature_rows)
-            ):
-                if (
-                    smiles is None
-                    or values is None
-                    or smiles in self.attempted
-                    or smiles in elite_records
-                    or smiles in prior_records
-                ):
-                    continue
-                prior_records[smiles] = LatentScout(
-                    latent=latents[row].detach().clone(),
-                    smiles=smiles,
-                    features=values,
-                    component="prior",
-                )
-            if len(prior_records) >= 48:
-                break
-
-        # If deterministic prior decoding is still sparse, stochastic decodes
-        # are re-encoded and fingerprint-aligned before becoming pCN states.
-        if len(prior_records) < PRIOR_BATCH_MEMBERS:
-            candidates: dict[str, np.ndarray] = {}
-            for attempt in range(4):
-                latents = torch.randn(
-                    (192, self.model.latent_dim), device=self.device
-                )
-                smiles_rows, feature_rows = self.decode_latents(
-                    latents,
-                    stochastic=True,
-                    temperature=0.72 + 0.04 * attempt,
-                )
-                stats["prior_decode_attempts"] = int(
-                    stats["prior_decode_attempts"]
-                ) + len(smiles_rows)
-                for smiles, values in zip(smiles_rows, feature_rows):
-                    if (
-                        smiles is None
-                        or values is None
-                        or smiles in self.attempted
-                        or smiles in elite_records
-                        or smiles in prior_records
-                    ):
-                        continue
-                    candidates.setdefault(smiles, values)
-                if len(candidates) >= 64:
-                    break
-            candidate_names = list(candidates)[:96]
-            if candidate_names:
-                aligned = self.reconstruction_aligned_latents(
-                    candidate_names,
-                    [candidates[name] for name in candidate_names],
-                )
-                aligned_latents, names, features, _, _ = aligned
-                for row, (smiles, values) in enumerate(zip(names, features)):
-                    if (
-                        smiles is None
-                        or values is None
-                        or smiles in self.attempted
-                        or smiles in elite_records
-                        or smiles in prior_records
-                    ):
-                        continue
-                    prior_records[smiles] = LatentScout(
-                        latent=aligned_latents[row].detach().clone(),
-                        smiles=smiles,
-                        features=values,
-                        component="prior",
-                    )
-
-        stats["elite_valid_unseen"] = len(elite_records)
-        stats["prior_valid_unseen"] = len(prior_records)
-        return [*elite_records.values(), *prior_records.values()], stats
-
-    def score_states(
+    def initial_batch_states(
         self,
-        states: Tensor,
+        pool: Sequence[LatentScout],
+        gp: TanimotoGP,
         density: GibbonDensity,
-        elite_references: np.ndarray,
-    ) -> tuple[list[list[str | None]], np.ndarray]:
-        chain_count = int(states.shape[0])
-        if elite_references.shape != (
-            chain_count,
-            ELITE_BATCH_MEMBERS,
-            FINGERPRINT_SIZE,
+    ) -> list[CoordinateBatchState]:
+        """Construct fresh valid states selected by the same joint target."""
+
+        if len(pool) < PROPOSAL_BATCH_SIZE:
+            return []
+        pool_features = np.stack([entry.features for entry in pool])
+        log_pi = self.posterior_log_pi(gp, pool_features)
+        deterministic = np.argsort(log_pi)[-PROPOSAL_BATCH_SIZE:]
+        states: list[CoordinateBatchState] = []
+        for chain in range(PCN_CHAINS):
+            candidate_rows: list[np.ndarray] = []
+            if chain == 0:
+                candidate_rows.append(deterministic)
+            for _ in range(INITIAL_BATCH_TRIALS):
+                randomized_utility = log_pi + self.rng.gumbel(size=len(pool))
+                candidate_rows.append(
+                    np.argsort(randomized_utility)[-PROPOSAL_BATCH_SIZE:]
+                )
+            selected = max(
+                candidate_rows,
+                key=lambda indices: self.batch_log_target(
+                    gp, density, pool_features[indices]
+                ),
+            )
+            entries = [pool[int(index)] for index in selected]
+            states.append(
+                CoordinateBatchState(
+                    latents=torch.stack([entry.latent for entry in entries]),
+                    smiles=[entry.smiles for entry in entries],
+                    features=np.stack([entry.features for entry in entries]),
+                    decoder_supports=[[] for _ in entries],
+                )
+            )
+        return states
+
+    def complete_initial_decoder_supports(
+        self, states: Sequence[CoordinateBatchState]
+    ) -> tuple[int, int]:
+        """Draw fixed-size MC supports at the target decoder temperature."""
+
+        requests: list[tuple[int, int]] = []
+        latent_rows: list[Tensor] = []
+        for chain, state in enumerate(states):
+            for coordinate in range(PROPOSAL_BATCH_SIZE):
+                for _ in range(PCN_DECODER_DRAWS):
+                    requests.append((chain, coordinate))
+                    latent_rows.append(state.latents[coordinate])
+        if not latent_rows:
+            return 0, 0
+        smiles_rows, feature_rows = self.decode_latents(
+            torch.stack(latent_rows),
+            stochastic=True,
+            temperature=PCN_DECODER_TEMPERATURE,
+        )
+        valid = 0
+        for request, smiles, values in zip(
+            requests, smiles_rows, feature_rows
         ):
-            raise ValueError("elite reference matrix has the wrong shape")
-        flat = states.reshape(-1, states.shape[-1])
-        flat_smiles, flat_features = self.decode_latents(flat)
-        smiles_batches: list[list[str | None]] = []
-        scores = np.full(chain_count, -1.0e6, dtype=np.float64)
-        for chain in range(chain_count):
-            lower = chain * PROPOSAL_BATCH_SIZE
-            upper = lower + PROPOSAL_BATCH_SIZE
-            smiles = flat_smiles[lower:upper]
-            values = flat_features[lower:upper]
-            smiles_batches.append(smiles)
-            if any(item is None for item in smiles) or any(
-                item is None for item in values
+            if (
+                smiles is None
+                or values is None
+                or smiles in self.attempted
             ):
                 continue
-            canonical = [str(item) for item in smiles]
-            if len(set(canonical)) != PROPOSAL_BATCH_SIZE:
-                continue
-            if any(item in self.attempted for item in canonical):
-                continue
-            analog_count = sum(
-                fingerprint_similarity(
-                    values[index], elite_references[chain, index]
-                )
-                >= 0.18
-                for index in range(ELITE_BATCH_MEMBERS)
-                if values[index] is not None
+            chain, coordinate = request
+            states[chain].decoder_supports[coordinate].append(
+                DecoderOutcome(smiles, values)
             )
-            if analog_count < (ELITE_BATCH_MEMBERS + 1) // 2:
-                continue
-            feature_matrix = np.stack([item for item in values if item is not None])
-            scores[chain] = density.score(feature_matrix)
-        return smiles_batches, scores
+            valid += 1
+        return len(requests), valid
+
+    def conditional_decoder_scores(
+        self,
+        state: CoordinateBatchState,
+        coordinate: int,
+        outcomes: Sequence[DecoderOutcome],
+        gp: TanimotoGP,
+        density: GibbonDensity,
+    ) -> tuple[list[DecoderOutcome], np.ndarray]:
+        """Score canonical draws by LogPI plus conditional joint information."""
+
+        context_names = set(state.smiles)
+        context_names.discard(state.smiles[coordinate])
+        eligible = [
+            outcome
+            for outcome in outcomes
+            if outcome.smiles not in self.attempted
+            and outcome.smiles not in context_names
+        ]
+        if not eligible:
+            return [], np.empty(0, dtype=np.float64)
+
+        context_features = np.delete(state.features, coordinate, axis=0)
+        context_gibbon = density.score(context_features)
+        candidate_features = np.stack(
+            [outcome.features for outcome in eligible]
+        )
+        candidate_log_pi = self.posterior_log_pi(gp, candidate_features)
+        scores = np.empty(len(eligible), dtype=np.float64)
+        for row, outcome in enumerate(eligible):
+            replaced = state.features.copy()
+            replaced[coordinate] = outcome.features
+            conditional_gibbon = density.score(replaced) - context_gibbon
+            scores[row] = candidate_log_pi[row] + conditional_gibbon
+        return eligible, scores
+
+    @staticmethod
+    def decoder_log_mean_target(scores: np.ndarray) -> float:
+        """MC log-mean-exp with invalid draws retained as zero target mass."""
+
+        if not len(scores):
+            return -math.inf
+        return float(logsumexp(scores) - math.log(PCN_DECODER_DRAWS))
 
     def emergency_prior_batch(
         self, gp: TanimotoGP
@@ -1212,8 +1199,10 @@ class CowboysGibbonOptimizer:
             shortlist = available[:96]
             best_index = max(
                 shortlist,
-                key=lambda candidate: density.score(
-                    features[[*chosen_indices, candidate]]
+                key=lambda candidate: self.batch_log_target(
+                    gp,
+                    density,
+                    features[[*chosen_indices, candidate]],
                 ),
             )
             chosen_indices.append(best_index)
@@ -1247,19 +1236,15 @@ class CowboysGibbonOptimizer:
         targets = np.asarray(self.history_scores, dtype=np.float64)
         gp = TanimotoGP.fit(training_features, targets, self.device)
 
-        pool, generation_stats = self.generated_initial_pool()
-        elite_pool = [entry for entry in pool if entry.component == "elite"]
-        prior_pool = [entry for entry in pool if entry.component == "prior"]
-        if (
-            len(elite_pool) < ELITE_BATCH_MEMBERS
-            or len(prior_pool) < PRIOR_BATCH_MEMBERS
-        ):
+        pool, generation_stats = self.generated_fresh_pool()
+        if len(pool) < PROPOSAL_BATCH_SIZE:
             chosen = self.emergency_prior_batch(gp)
             self.attempted.update(chosen)
-            generation_stats["path"] = "bounded_prior_fallback"
+            generation_stats["path"] = "fresh_support_fallback"
             self.emit_generation_stats(generation_stats)
             diagnostic(
-                f"gibbon fallback labels={len(targets)} generated={len(chosen)}"
+                f"decoder_marginalized_fallback labels={len(targets)} "
+                f"fresh_support={len(pool)}"
             )
             return chosen
 
@@ -1268,113 +1253,123 @@ class CowboysGibbonOptimizer:
             gp, scout_features, self.rng
         )
         density = GibbonDensity(gp, maximum_samples)
-
-        state_rows: list[Tensor] = []
-        elite_reference_rows: list[np.ndarray] = []
-        elite_anchor_features = [
-            self.feature_cache[self.history_smiles[index]]
-            for index in np.argsort(targets)[::-1][
-                : min(12, len(targets))
-            ]
-        ]
-        for _ in range(PCN_CHAINS):
-            elite_indices = self.rng.choice(
-                len(elite_pool), size=ELITE_BATCH_MEMBERS, replace=False
-            ).tolist()
-            prior_indices = self.rng.choice(
-                len(prior_pool), size=PRIOR_BATCH_MEMBERS, replace=False
-            ).tolist()
-            state_rows.append(
-                torch.stack(
-                    [elite_pool[index].latent for index in elite_indices]
-                    + [prior_pool[index].latent for index in prior_indices]
-                )
-            )
-            elite_reference_rows.append(
-                np.stack(
-                    [
-                        elite_anchor_features[elite_pool[index].anchor_rank]
-                        for index in elite_indices
-                    ]
-                )
-            )
-        current = torch.stack(state_rows)
-        elite_references = np.stack(elite_reference_rows)
-        current_smiles, current_scores = self.score_states(
-            current, density, elite_references
-        )
-        if np.all(current_scores <= -1.0e5):
+        states = self.initial_batch_states(pool, gp, density)
+        if not states:
             chosen = self.emergency_prior_batch(gp)
             self.attempted.update(chosen)
-            generation_stats["path"] = "invalid_mixed_state_fallback"
+            generation_stats["path"] = "fresh_state_fallback"
             self.emit_generation_stats(generation_stats)
             return chosen
 
-        betas = np.linspace(0.07, 0.28, PCN_CHAINS, dtype=np.float64)
+        initial_draws, initial_valid = self.complete_initial_decoder_supports(
+            states
+        )
+        mc_decoder_draws = initial_draws
+        mc_valid_decoder_draws = initial_valid
+        generation_stats["initial_valid_states"] = len(states)
+
         records: dict[tuple[str, ...], float] = {}
-        for chain, smiles in enumerate(current_smiles):
-            if any(item is None for item in smiles):
-                continue
-            canonical = tuple(str(item) for item in smiles)
+
+        def archive(state: CoordinateBatchState) -> None:
+            canonical = tuple(state.smiles)
             if (
-                len(set(canonical)) == PROPOSAL_BATCH_SIZE
-                and not any(item in self.attempted for item in canonical)
+                len(canonical) != PROPOSAL_BATCH_SIZE
+                or len(set(canonical)) != PROPOSAL_BATCH_SIZE
+                or any(item in self.attempted for item in canonical)
             ):
-                records[canonical] = float(current_scores[chain])
+                return
+            score = self.batch_log_target(gp, density, state.features)
+            previous = records.get(canonical)
+            if previous is None or score > previous:
+                records[canonical] = score
+
+        for state in states:
+            archive(state)
+
+        betas = np.linspace(0.07, 0.30, PCN_CHAINS, dtype=np.float64)
         accepted_total = 0
         proposed_total = 0
+        infeasible_coordinate_rejections = 0
+        marginal_log_targets: list[float] = []
 
         for step_index in range(PCN_STEPS):
-            proposal = current.clone()
-            for chain in range(PCN_CHAINS):
-                if step_index % 6 == 0:
-                    elite_members = self.rng.choice(
-                        ELITE_BATCH_MEMBERS, size=2, replace=False
-                    )
-                    members = np.concatenate(
-                        (
-                            elite_members,
-                            np.arange(
-                                ELITE_BATCH_MEMBERS, PROPOSAL_BATCH_SIZE
-                            ),
-                        )
-                    )
-                else:
-                    elite_members = self.rng.choice(
-                        ELITE_BATCH_MEMBERS, size=2, replace=False
-                    )
-                    prior_member = self.rng.integers(
-                        ELITE_BATCH_MEMBERS, PROPOSAL_BATCH_SIZE, size=1
-                    )
-                    members = np.concatenate((elite_members, prior_member))
-                index = torch.as_tensor(
-                    members, dtype=torch.long, device=self.device
-                )
+            coordinates: list[int] = []
+            proposal_latents: list[Tensor] = []
+            decoder_rows: list[Tensor] = []
+            for chain, state in enumerate(states):
+                coordinate = (step_index + chain) % PROPOSAL_BATCH_SIZE
                 beta = float(betas[chain])
-                proposal[chain, index] = (
+                latent = (
                     math.sqrt(max(1.0 - beta * beta, 0.0))
-                    * current[chain, index]
-                    + beta * torch.randn_like(current[chain, index])
+                    * state.latents[coordinate]
+                    + beta * torch.randn_like(state.latents[coordinate])
                 )
+                coordinates.append(coordinate)
+                proposal_latents.append(latent)
+                decoder_rows.extend(latent for _ in range(PCN_DECODER_DRAWS))
 
-            proposal_smiles, proposal_scores = self.score_states(
-                proposal, density, elite_references
+            proposal_smiles, proposal_features = self.decode_latents(
+                torch.stack(decoder_rows),
+                stochastic=True,
+                temperature=PCN_DECODER_TEMPERATURE,
             )
-            log_uniform = np.log(
-                np.maximum(self.rng.random(PCN_CHAINS), 1.0e-300)
-            )
-            log_ratio = 2.0 * (proposal_scores - current_scores)
-            accepted = log_uniform < log_ratio
-            proposed_total += PCN_CHAINS
-            accepted_total += int(accepted.sum())
-            if accepted.any():
-                accepted_tensor = torch.as_tensor(
-                    accepted, dtype=torch.bool, device=self.device
+            mc_decoder_draws += len(decoder_rows)
+            accepted = np.zeros(PCN_CHAINS, dtype=bool)
+            for chain, state in enumerate(states):
+                coordinate = coordinates[chain]
+                lower = chain * PCN_DECODER_DRAWS
+                upper = lower + PCN_DECODER_DRAWS
+                proposal_support: list[DecoderOutcome] = []
+                for smiles, values in zip(
+                    proposal_smiles[lower:upper],
+                    proposal_features[lower:upper],
+                ):
+                    if smiles is None or values is None:
+                        continue
+                    proposal_support.append(DecoderOutcome(smiles, values))
+                mc_valid_decoder_draws += len(proposal_support)
+
+                _, current_scores = self.conditional_decoder_scores(
+                    state,
+                    coordinate,
+                    state.decoder_supports[coordinate],
+                    gp,
+                    density,
                 )
-                current[accepted_tensor] = proposal[accepted_tensor]
-                for chain in np.flatnonzero(accepted):
-                    current_scores[int(chain)] = proposal_scores[int(chain)]
-                    current_smiles[int(chain)] = proposal_smiles[int(chain)]
+                eligible, proposal_scores = self.conditional_decoder_scores(
+                    state,
+                    coordinate,
+                    proposal_support,
+                    gp,
+                    density,
+                )
+                current_target = self.decoder_log_mean_target(current_scores)
+                proposal_target = self.decoder_log_mean_target(proposal_scores)
+                if math.isfinite(current_target):
+                    marginal_log_targets.append(current_target)
+                if math.isfinite(proposal_target):
+                    marginal_log_targets.append(proposal_target)
+                proposed_total += 1
+                if not math.isfinite(proposal_target):
+                    infeasible_coordinate_rejections += 1
+                    continue
+
+                log_uniform = math.log(max(float(self.rng.random()), 1.0e-300))
+                if log_uniform >= proposal_target - current_target:
+                    continue
+
+                log_normalizer = float(logsumexp(proposal_scores))
+                weights = np.exp(proposal_scores - log_normalizer)
+                selected_row = int(
+                    self.rng.choice(len(eligible), p=weights / weights.sum())
+                )
+                selected = eligible[selected_row]
+                state.latents[coordinate] = proposal_latents[chain]
+                state.smiles[coordinate] = selected.smiles
+                state.features[coordinate] = selected.features
+                state.decoder_supports[coordinate] = proposal_support
+                accepted[chain] = True
+                accepted_total += 1
 
             learning_rate = 0.30 * ((step_index + 1) ** -0.6)
             betas = np.clip(
@@ -1383,51 +1378,53 @@ class CowboysGibbonOptimizer:
                 0.025,
                 0.65,
             )
-            if step_index >= 4:
-                for chain, smiles in enumerate(current_smiles):
-                    if any(item is None for item in smiles):
-                        continue
-                    canonical = tuple(str(item) for item in smiles)
-                    if len(set(canonical)) != PROPOSAL_BATCH_SIZE:
-                        continue
-                    if any(item in self.attempted for item in canonical):
-                        continue
-                    score = float(current_scores[chain])
-                    old = records.get(canonical)
-                    if old is None or score > old:
-                        records[canonical] = score
+            for state in states:
+                archive(state)
 
-        if not records:
-            for chain, smiles in enumerate(current_smiles):
-                if any(item is None for item in smiles):
-                    continue
-                canonical = tuple(str(item) for item in smiles)
-                if (
-                    len(set(canonical)) == PROPOSAL_BATCH_SIZE
-                    and not any(item in self.attempted for item in canonical)
-                ):
-                    records[canonical] = float(current_scores[chain])
         if not records:
             chosen = self.emergency_prior_batch(gp)
             generation_stats["path"] = "empty_trace_fallback"
         else:
             chosen = list(max(records.items(), key=lambda item: item[1])[0])
-            generation_stats["path"] = "elite_prior_gibbon_pcn"
+            generation_stats["path"] = (
+                "decoder_marginalized_logpi_gibbon_coordinate_pcn"
+            )
 
         if len(chosen) != PROPOSAL_BATCH_SIZE or len(set(chosen)) != len(chosen):
             raise RuntimeError("GIBBON pCN failed to construct a unique batch of ten")
         self.attempted.update(chosen)
+        selected_features = np.stack([self.feature_cache[item] for item in chosen])
+        selected_log_pi = self.posterior_log_pi(gp, selected_features)
+        generation_stats["mc_decoder_draws"] = mc_decoder_draws
+        generation_stats["mc_valid_decoder_draws"] = mc_valid_decoder_draws
         generation_stats["pcn_state_evaluations"] = (
             PCN_CHAINS * (PCN_STEPS + 1)
         )
-        generation_stats["pcn_accepted_states"] = accepted_total
+        generation_stats["pcn_coordinate_proposals"] = proposed_total
+        generation_stats["pcn_accepted_coordinates"] = accepted_total
+        generation_stats["pcn_infeasible_coordinate_rejections"] = (
+            infeasible_coordinate_rejections
+        )
         generation_stats["pcn_trace_batches"] = len(records)
         generation_stats["pcn_acceptance"] = (
             accepted_total / max(proposed_total, 1)
         )
+        generation_stats["selected_logpi_sum"] = float(selected_log_pi.sum())
+        generation_stats["selected_logpi_min"] = float(selected_log_pi.min())
+        generation_stats["selected_gibbon_score"] = density.score(
+            selected_features
+        )
+        if marginal_log_targets:
+            generation_stats["mc_log_target_min"] = float(
+                min(marginal_log_targets)
+            )
+            generation_stats["mc_log_target_max"] = float(
+                max(marginal_log_targets)
+            )
         self.emit_generation_stats(generation_stats)
         diagnostic(
-            f"gibbon_pcn labels={len(targets)} scouts={len(pool)} "
+            f"decoder_marginalized_gibbon_pcn labels={len(targets)} "
+            f"scouts={len(pool)} "
             f"trace_batches={len(records)} "
             f"acceptance={accepted_total / max(proposed_total, 1):.3f}"
         )
