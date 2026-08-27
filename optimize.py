@@ -406,13 +406,40 @@ def build_tree_bank(
     return bank
 
 
+def brics_tanimoto_kernel(left: torch.Tensor, right: torch.Tensor) -> torch.Tensor:
+    """Tanimoto covariance over the binary hashed BRICS incidence block."""
+    intersection = left @ right.T
+    left_mass = left.sum(dim=1, keepdim=True)
+    right_mass = right.sum(dim=1, keepdim=True).T
+    union = left_mass + right_mass - intersection
+    return torch.where(
+        union > 0.0,
+        intersection / union.clamp_min(1e-12),
+        torch.ones_like(union),
+    )
+
+
+def descriptor_matern_kernel(
+    left: torch.Tensor, right: torch.Tensor, lengthscale: float
+) -> torch.Tensor:
+    """Unit-diagonal Matern-3/2 covariance over standardized descriptors."""
+    # Root-mean-square rather than Euclidean distance keeps a lengthscale
+    # comparable as the fixed descriptor block grows or shrinks.
+    distance = torch.cdist(left, right) / math.sqrt(float(DESCRIPTOR_DIM))
+    scaled = math.sqrt(3.0) * distance / float(lengthscale)
+    return (1.0 + scaled) * torch.exp(-scaled)
+
+
 class BarkPosterior:
-    """MCMC samples of GP kernels induced by shallow tree agreement."""
+    """MCMC samples of multi-resolution BARK and chemical residual kernels."""
 
     def __init__(self) -> None:
         self.trees: list[Tree] = []
         self.train_leaf_ids: np.ndarray | None = None
-        self.samples: list[tuple[np.ndarray, torch.Tensor, torch.Tensor]] = []
+        self.samples: list[tuple[np.ndarray, int, torch.Tensor, torch.Tensor]] = []
+        self.residual_states: list[tuple[float, float]] = []
+        self.train_fragments: torch.Tensor | None = None
+        self.train_descriptors: torch.Tensor | None = None
         self.descriptor_mean = np.zeros(DESCRIPTOR_DIM)
         self.descriptor_scale = np.ones(DESCRIPTOR_DIM)
         self.target_mean = 0.0
@@ -448,6 +475,40 @@ class BarkPosterior:
         )
         leaf_tensor = torch.as_tensor(result.train_leaf_ids, device=device)
         agreements = (leaf_tensor[:, :, None] == leaf_tensor[:, None, :]).to(torch.float64)
+        result.train_fragments = torch.as_tensor(
+            features[:, :FRAGMENT_DIM] > 0.5, dtype=torch.float64, device=device
+        )
+        result.train_descriptors = torch.as_tensor(
+            features[:, FRAGMENT_DIM:], dtype=torch.float64, device=device
+        )
+
+        # The equality-only BARK kernel cannot distinguish two molecules that
+        # share all sampled leaf assignments.  Each forest therefore carries a
+        # jointly sampled, normalized chemical residual.  Its Tanimoto term
+        # preserves the fixed BRICS representation, while the Matern term gives
+        # continuous resolution inside coarse descriptor leaves.  All mixture
+        # states retain both BARK and residual covariance; marginal likelihood
+        # decides their balance separately for each task and accepted batch.
+        residual_weights = (0.15, 0.30, 0.50, 0.70)
+        descriptor_lengthscales = (0.75, 1.50, 3.00)
+        result.residual_states = [
+            (weight, lengthscale)
+            for weight in residual_weights
+            for lengthscale in descriptor_lengthscales
+        ]
+        fragment_gram = brics_tanimoto_kernel(
+            result.train_fragments, result.train_fragments
+        )
+        descriptor_grams = {
+            lengthscale: descriptor_matern_kernel(
+                result.train_descriptors, result.train_descriptors, lengthscale
+            )
+            for lengthscale in descriptor_lengthscales
+        }
+        residual_grams = [
+            0.5 * fragment_gram + 0.5 * descriptor_grams[lengthscale]
+            for _, lengthscale in result.residual_states
+        ]
         y_tensor = torch.as_tensor(standardized_y, dtype=torch.float64, device=device)[:, None]
         identity = torch.eye(len(targets), dtype=torch.float64, device=device)
         noise = 0.03 + 0.20 / max(len(targets), 10)
@@ -470,36 +531,77 @@ class BarkPosterior:
 
         forest_size = 12
         state = rng.integers(0, len(result.trees), size=forest_size, dtype=np.int64)
-        gram = agreements[state].mean(dim=0)
+        tree_gram = agreements[state].mean(dim=0)
+        residual_index = int(rng.integers(0, len(result.residual_states)))
+        residual_weight, _ = result.residual_states[residual_index]
+        gram = (1.0 - residual_weight) * tree_gram
+        gram = gram + residual_weight * residual_grams[residual_index]
         current_lp, current_chol, current_alpha = factor(gram)
         warmup = 20
         num_samples = 5
         steps_per_sample = 5
         total_steps = warmup + num_samples * steps_per_sample
         accepted = 0
+        tree_accepted = 0
+        residual_accepted = 0
         for step in range(total_steps):
-            position = int(rng.integers(0, forest_size))
-            replacement = int(rng.integers(0, len(result.trees)))
             proposal = state.copy()
-            proposal[position] = replacement
-            proposal_gram = gram + (
-                agreements[replacement] - agreements[int(state[position])]
-            ) / forest_size
+            proposal_tree_gram = tree_gram
+            proposal_residual_index = residual_index
+            residual_move = bool(rng.random() < 0.30)
+            if residual_move:
+                offset = int(rng.integers(1, len(result.residual_states)))
+                proposal_residual_index = (
+                    residual_index + offset
+                ) % len(result.residual_states)
+            else:
+                position = int(rng.integers(0, forest_size))
+                replacement = int(rng.integers(0, len(result.trees)))
+                proposal[position] = replacement
+                proposal_tree_gram = tree_gram + (
+                    agreements[replacement] - agreements[int(state[position])]
+                ) / forest_size
+            proposal_weight, _ = result.residual_states[proposal_residual_index]
+            proposal_gram = (1.0 - proposal_weight) * proposal_tree_gram
+            proposal_gram = (
+                proposal_gram
+                + proposal_weight * residual_grams[proposal_residual_index]
+            )
             proposal_lp, proposal_chol, proposal_alpha = factor(proposal_gram)
             if math.log(max(float(rng.random()), 1e-300)) < proposal_lp - current_lp:
                 state = proposal
+                tree_gram = proposal_tree_gram
+                residual_index = proposal_residual_index
                 gram = proposal_gram
                 current_lp = proposal_lp
                 current_chol = proposal_chol
                 current_alpha = proposal_alpha
                 accepted += 1
+                if residual_move:
+                    residual_accepted += 1
+                else:
+                    tree_accepted += 1
             if step >= warmup and (step - warmup + 1) % steps_per_sample == 0:
                 result.samples.append(
-                    (state.copy(), current_chol.clone(), current_alpha.clone())
+                    (
+                        state.copy(),
+                        residual_index,
+                        current_chol.clone(),
+                        current_alpha.clone(),
+                    )
                 )
+        sampled_weights = [
+            result.residual_states[index][0] for _, index, _, _ in result.samples
+        ]
+        sampled_lengthscales = [
+            result.residual_states[index][1] for _, index, _, _ in result.samples
+        ]
         diagnostic(
             f"BARK labels={len(targets)} trees={len(result.trees)} "
-            f"mcmc_acceptance={accepted / total_steps:.3f}"
+            f"mcmc_acceptance={accepted / total_steps:.3f} "
+            f"tree_accepts={tree_accepted} residual_accepts={residual_accepted} "
+            f"residual_weight={np.mean(sampled_weights):.3f} "
+            f"descriptor_lengthscale={np.mean(sampled_lengthscales):.3f}"
         )
         return result
 
@@ -511,14 +613,31 @@ class BarkPosterior:
         return features
 
     def log_probability_of_improvement(self, raw_features: np.ndarray) -> np.ndarray:
-        if self.train_leaf_ids is None or not self.samples:
+        if (
+            self.train_leaf_ids is None
+            or self.train_fragments is None
+            or self.train_descriptors is None
+            or not self.samples
+        ):
             raise RuntimeError("BARK posterior is not fitted")
         features = self.normalize_features(raw_features)
         candidate_leaf_ids = np.stack(
             [leaf_ids(tree, features) for tree in self.trees], axis=0
         )
+        candidate_fragments = torch.as_tensor(
+            features[:, :FRAGMENT_DIM] > 0.5,
+            dtype=torch.float64,
+            device=self.device,
+        )
+        candidate_descriptors = torch.as_tensor(
+            features[:, FRAGMENT_DIM:], dtype=torch.float64, device=self.device
+        )
+        fragment_cross = brics_tanimoto_kernel(
+            candidate_fragments, self.train_fragments
+        )
+        descriptor_cross: dict[float, torch.Tensor] = {}
         probabilities: list[torch.Tensor] = []
-        for forest, chol, alpha in self.samples:
+        for forest, residual_index, chol, alpha in self.samples:
             cross = np.zeros((len(features), self.train_leaf_ids.shape[1]), dtype=np.float64)
             for tree_index in forest:
                 cross += (
@@ -526,7 +645,19 @@ class BarkPosterior:
                     == self.train_leaf_ids[int(tree_index), None, :]
                 )
             cross /= len(forest)
-            kernel = torch.as_tensor(cross, dtype=torch.float64, device=self.device)
+            tree_kernel = torch.as_tensor(
+                cross, dtype=torch.float64, device=self.device
+            )
+            residual_weight, lengthscale = self.residual_states[residual_index]
+            if lengthscale not in descriptor_cross:
+                descriptor_cross[lengthscale] = descriptor_matern_kernel(
+                    candidate_descriptors, self.train_descriptors, lengthscale
+                )
+            chemical_kernel = (
+                0.5 * fragment_cross + 0.5 * descriptor_cross[lengthscale]
+            )
+            kernel = (1.0 - residual_weight) * tree_kernel
+            kernel = kernel + residual_weight * chemical_kernel
             mean = (kernel @ alpha).squeeze(1)
             solved = torch.linalg.solve_triangular(chol, kernel.T, upper=False)
             variance = (1.0 - solved.square().sum(dim=0)).clamp_min(1e-8)
