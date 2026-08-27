@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""De novo SELFIES transformer search with prequential Bayesian PUCT."""
+"""De novo Bayesian SELFIES PUCT with evidence-gated elite-prefix restarts."""
 
 from __future__ import annotations
 
@@ -46,7 +46,7 @@ TRAIN_BATCH_SIZE = 384
 N_TREES = 10
 N_GUIDED_TREES = 8
 SEARCH_CYCLES = 400
-MAX_PREFIX_EXPANSIONS = 4096
+MAX_PREFIX_EXPANSIONS = 4000
 PUCT_C = 0.30
 PW_C = 2.0
 PW_ALPHA = 0.5
@@ -54,6 +54,17 @@ PW_BETA = 1.0
 MIN_TERMINAL_TOKENS = 5
 ROLLOUTS_PER_TREE = 24
 ROLLOUT_TOP_P = 0.995
+
+# Six guided trees initially retain empty roots.  Only realized prequential
+# incumbent improvements from native restarted-tree proposals can unlock the
+# third and fourth restart, so at least four guided empty-root trees remain.
+MIN_RESTART_TREES = 2
+MAX_RESTART_TREES = 4
+MIN_EMPTY_ROOT_GUIDED_TREES = 4
+RESTART_TREE_OFFSET = MIN_EMPTY_ROOT_GUIDED_TREES
+RESTART_PREFIX_MIN_FRACTION = 0.30
+RESTART_PREFIX_MAX_FRACTION = 0.70
+INCUMBENT_EPSILON = 1.0e-12
 
 
 def log(message: str) -> None:
@@ -467,13 +478,17 @@ class ProgressiveWideningTree:
         eos_id: int,
         max_tokens: int,
         seed: int,
+        root_tokens: Sequence[int] = (),
     ) -> None:
         self.tree_index = int(tree_index)
         self.guided = bool(guided)
         self.eos_id = int(eos_id)
         self.max_tokens = int(max_tokens)
         self.rng = np.random.default_rng(seed)
-        self.root = TreeNode(tokens=())
+        initial_tokens = tuple(int(token) for token in root_tokens)
+        if self.eos_id in initial_tokens or len(initial_tokens) >= self.max_tokens:
+            raise ValueError("tree root must be a nonterminal SELFIES prefix")
+        self.root = TreeNode(tokens=initial_tokens)
 
     def _widening_limit(self, node: TreeNode) -> int:
         visits = max(1, node.visits)
@@ -578,6 +593,62 @@ class GeneratedCandidate:
     fingerprint: Any
 
 
+@dataclass(frozen=True)
+class ScoredMolecule:
+    """Task-local scored molecule eligible to seed a guided restart."""
+
+    smiles: str
+    score: float
+    token_ids: tuple[int, ...]
+    fingerprint: Any
+
+
+@dataclass(frozen=True)
+class RestartSpec:
+    """One randomized prefix root and its scored-elite provenance."""
+
+    source: int
+    root_tokens: tuple[int, ...]
+    elite_smiles: str
+    elite_score: float
+    elite_fingerprint: Any
+    prefix_fraction: float
+
+
+@dataclass(frozen=True)
+class PendingProposal:
+    """Proposal provenance retained until its task-local oracle response."""
+
+    source: int
+    restarted: bool
+    elite_smiles: str | None
+
+
+@dataclass
+class RestartEvidence:
+    """Evidence gate driven only by prequential restarted-lane improvements."""
+
+    observed: int = 0
+    improvement_credit: int = 0
+
+    @property
+    def quota(self) -> int:
+        return min(
+            MAX_RESTART_TREES,
+            MIN_RESTART_TREES + self.improvement_credit,
+        )
+
+    def update(self, restarted: bool, improved_incumbent: bool) -> None:
+        if not restarted:
+            return
+        self.observed += 1
+        if improved_incumbent:
+            self.improvement_credit = min(
+                MAX_RESTART_TREES - MIN_RESTART_TREES,
+                self.improvement_credit + 1,
+            )
+
+
 class SelfiesPUCTOptimizer:
     def __init__(self, artifact_dir: Path, seed: int, device_name: str) -> None:
         configure_host_threads()
@@ -608,6 +679,7 @@ class SelfiesPUCTOptimizer:
         self.use_bfloat16 = torch.cuda.is_bf16_supported()
         self.posterior = PrefixValuePosterior(self.model.d_model, self.device)
         self.score_history: list[float] = []
+        self.scored_molecules: list[ScoredMolecule] = []
         self.seen: set[str] = set()
         self.novelty_fingerprints: list[Any] = []
         self.fp_generator = rdFingerprintGenerator.GetMorganGenerator(
@@ -623,6 +695,9 @@ class SelfiesPUCTOptimizer:
         invalid = {self.pad_id, self.bos_id, self.unk_id}
         self.invalid_action_ids = sorted(invalid)
         self.current_draws: torch.Tensor | None = None
+        self.restart_evidence = RestartEvidence()
+        self.pending_proposals: dict[str, PendingProposal] = {}
+        self.restart_proposals = 0
         self.fallback_prior_count = 0
         self.fallback_constructed_count = 0
 
@@ -756,12 +831,97 @@ class SelfiesPUCTOptimizer:
         improvement = float(score > float(np.max(history)) + 1.0e-12)
         return float(rank), improvement
 
+    def _diverse_top_quartile(self, count: int) -> list[ScoredMolecule]:
+        """Randomized farthest-first elites from the task-local upper quartile."""
+
+        if count <= 0:
+            return []
+        ranked = sorted(
+            enumerate(self.scored_molecules),
+            key=lambda item: (-item[1].score, item[0]),
+        )
+        top_count = max(1, int(math.ceil(0.25 * len(ranked))))
+        pool = [item[1] for item in ranked[:top_count]]
+        if len(pool) < count:
+            raise RuntimeError("too few scored upper-quartile elites for restart roots")
+
+        first = int(self.numpy_rng.integers(0, len(pool)))
+        selected = [pool.pop(first)]
+        while len(selected) < count:
+            priorities: list[tuple[float, float, float, int]] = []
+            for index, candidate in enumerate(pool):
+                similarities = DataStructs.BulkTanimotoSimilarity(
+                    candidate.fingerprint,
+                    [elite.fingerprint for elite in selected],
+                )
+                min_distance = 1.0 - max(float(value) for value in similarities)
+                priorities.append(
+                    (
+                        min_distance,
+                        candidate.score,
+                        float(self.numpy_rng.random()),
+                        index,
+                    )
+                )
+            chosen = max(priorities)[-1]
+            selected.append(pool.pop(chosen))
+        return selected
+
+    def _restart_specs(self) -> dict[int, RestartSpec]:
+        """Build two-to-four elite-prefix roots without touching protected lanes."""
+
+        quota = self.restart_evidence.quota
+        if quota > N_GUIDED_TREES - MIN_EMPTY_ROOT_GUIDED_TREES:
+            raise RuntimeError("restart quota violates the empty-root protection")
+        elites = self._diverse_top_quartile(quota)
+        specs: dict[int, RestartSpec] = {}
+        for offset, elite in enumerate(elites):
+            token_count = len(elite.token_ids)
+            minimum = max(
+                1, int(math.ceil(RESTART_PREFIX_MIN_FRACTION * token_count))
+            )
+            maximum = max(
+                minimum,
+                int(math.floor(RESTART_PREFIX_MAX_FRACTION * token_count)),
+            )
+            maximum = min(maximum, token_count - 1)
+            if maximum < minimum:
+                minimum = maximum = max(1, token_count - 1)
+            prefix_length = int(self.numpy_rng.integers(minimum, maximum + 1))
+            source = RESTART_TREE_OFFSET + offset
+            root_tokens = elite.token_ids[:prefix_length]
+            specs[source] = RestartSpec(
+                source=source,
+                root_tokens=root_tokens,
+                elite_smiles=elite.smiles,
+                elite_score=elite.score,
+                elite_fingerprint=elite.fingerprint,
+                prefix_fraction=prefix_length / token_count,
+            )
+        protected_empty = sum(
+            index not in specs for index in range(N_GUIDED_TREES)
+        )
+        if protected_empty < MIN_EMPTY_ROOT_GUIDED_TREES:
+            raise RuntimeError("fewer than four guided empty-root trees were protected")
+        return specs
+
     def observe_scored(self, observations: Sequence[dict[str, Any]]) -> None:
         encoded: list[tuple[int, ...]] = []
         targets: list[tuple[float, float]] = []
         for observation in observations:
             smiles = str(observation.get("canonical_smiles", observation["smiles"]))
             score = float(observation["score"])
+            canonicalized = self._canonicalize_smiles(smiles)
+            canonical = canonicalized[0] if canonicalized is not None else smiles
+            pending = self.pending_proposals.pop(canonical, None)
+            improved_incumbent = bool(
+                self.score_history
+                and score > max(self.score_history) + INCUMBENT_EPSILON
+            )
+            self.restart_evidence.update(
+                restarted=bool(pending is not None and pending.restarted),
+                improved_incumbent=improved_incumbent,
+            )
             target = self._prequential_target(score)
             self.score_history.append(score)
             self._add_seen(smiles)
@@ -769,6 +929,15 @@ class SelfiesPUCTOptimizer:
             if token_ids:
                 encoded.append(token_ids)
                 targets.append(target)
+                if canonicalized is not None:
+                    self.scored_molecules.append(
+                        ScoredMolecule(
+                            smiles=canonical,
+                            score=score,
+                            token_ids=token_ids,
+                            fingerprint=canonicalized[1],
+                        )
+                    )
         hidden_batches = self._all_prefix_hidden(encoded)
         for hidden, target in zip(hidden_batches, targets):
             self.posterior.update(hidden, target)
@@ -792,7 +961,9 @@ class SelfiesPUCTOptimizer:
         return probabilities.cpu().numpy()
 
     def _run_search(
-        self, draws: torch.Tensor
+        self,
+        draws: torch.Tensor,
+        restart_specs: dict[int, RestartSpec],
     ) -> tuple[list[ProgressiveWideningTree], int]:
         trees = [
             ProgressiveWideningTree(
@@ -801,6 +972,11 @@ class SelfiesPUCTOptimizer:
                 eos_id=self.eos_id,
                 max_tokens=self.max_tokens,
                 seed=self.seed + 10_003 * (self.round_index + 1) + 997 * index,
+                root_tokens=(
+                    restart_specs[index].root_tokens
+                    if index in restart_specs
+                    else ()
+                ),
             )
             for index in range(N_TREES)
         ]
@@ -832,6 +1008,8 @@ class SelfiesPUCTOptimizer:
                 expansions += 1
         if expansions > MAX_PREFIX_EXPANSIONS:
             raise RuntimeError("prefix expansion cap exceeded")
+        if expansions != N_TREES * SEARCH_CYCLES:
+            raise RuntimeError("tree search did not use the fixed expansion budget")
         return trees, expansions
 
     @torch.inference_mode()
@@ -1095,9 +1273,11 @@ class SelfiesPUCTOptimizer:
         return result
 
     def suggest(self) -> list[str]:
+        self.pending_proposals.clear()
         draws = self.posterior.draw(N_GUIDED_TREES, self.posterior_rng).to(self.device)
         self.current_draws = draws
-        trees, expansions = self._run_search(draws)
+        restart_specs = self._restart_specs()
+        trees, expansions = self._run_search(draws, restart_specs)
         pools = self._candidate_pools(trees, draws)
         selected_by_source: dict[int, GeneratedCandidate] = {}
         chosen_smiles: set[str] = set()
@@ -1113,6 +1293,7 @@ class SelfiesPUCTOptimizer:
             selected_by_source[source] = candidate
             chosen_smiles.add(candidate.smiles)
             selected_fingerprints.append(candidate.fingerprint)
+        native_tree_sources = set(selected_by_source)
         missing_sources = [source for source in range(N_TREES) if source not in selected_by_source]
         if missing_sources:
             fillers = self._prior_fill(
@@ -1131,14 +1312,57 @@ class SelfiesPUCTOptimizer:
         batch = [selected_by_source[source].smiles for source in range(N_TREES)]
         if len(batch) != 10 or len(set(batch)) != 10:
             raise RuntimeError("internal batch cardinality invariant failed")
-        for smiles in batch:
+        native_restart_proposals = 0
+        for source, smiles in enumerate(batch):
             canonical = self._add_seen(smiles)
             if canonical is None:
                 raise RuntimeError("a locally validated proposal became invalid")
+            restart_spec = restart_specs.get(source)
+            restarted = bool(
+                restart_spec is not None
+                and source in native_tree_sources
+                and selected_by_source[source].source == source
+                and selected_by_source[source].token_ids[
+                    : len(restart_spec.root_tokens)
+                ]
+                == restart_spec.root_tokens
+            )
+            if restarted:
+                native_restart_proposals += 1
+            self.pending_proposals[canonical] = PendingProposal(
+                source=source,
+                restarted=restarted,
+                elite_smiles=(restart_spec.elite_smiles if restarted else None),
+            )
+        self.restart_proposals += native_restart_proposals
         pool_sizes = ",".join(str(len(pool)) for pool in pools)
+        restart_roots = ",".join(
+            f"{source}:{spec.prefix_fraction:.2f}"
+            for source, spec in sorted(restart_specs.items())
+        )
+        restart_spec_list = list(restart_specs.values())
+        elite_distances = [
+            1.0
+            - float(
+                DataStructs.TanimotoSimilarity(
+                    restart_spec_list[left].elite_fingerprint,
+                    restart_spec_list[right].elite_fingerprint,
+                )
+            )
+            for left in range(len(restart_spec_list))
+            for right in range(left + 1, len(restart_spec_list))
+        ]
+        elite_min_distance = min(elite_distances, default=1.0)
         log(
             f"round={self.round_index} expansions={expansions}/{MAX_PREFIX_EXPANSIONS} "
             f"guided_slots=8 prior_slots=2 novelty_reserved_slots=4 "
+            f"guided_empty_roots={N_GUIDED_TREES - len(restart_specs)} "
+            f"restart_quota={len(restart_specs)} restart_roots={restart_roots} "
+            f"restart_elite_min_fp_distance={elite_min_distance:.3f} "
+            f"restart_native_batch={native_restart_proposals} "
+            f"restart_native_total={self.restart_proposals} "
+            f"restart_observed={self.restart_evidence.observed} "
+            f"restart_improvement_credit={self.restart_evidence.improvement_credit} "
             f"posterior_labels={self.posterior.label_count} "
             f"prefix_backups={self.posterior.prefix_count} pools={pool_sizes} "
             f"prior_fill_total={self.fallback_prior_count} "
