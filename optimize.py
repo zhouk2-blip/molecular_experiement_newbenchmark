@@ -48,12 +48,14 @@ Method (InVirtuoGen family, arXiv:2509.26405 / github.com/invirtuolabs/InVirtuoG
   prior-plus-length-diversity.
 * Acquisition ....... every accepted batch also updates predictive-likelihood
   weights over complementary Tanimoto-kernel Gaussian processes (ECFP, FCFP,
-  path, atom-pair, torsion, and MACCS views).  The next round decodes a broad
-  pool from the same de novo flow channels, computes uncertainty-aware expected
-  improvement under the weighted ensemble, and greedily local-penalizes similar
-  choices before selecting the ten molecules that consume oracle calls.  Thus
-  the flow remains the proposal generator while score feedback directly decides
-  which of its generated molecules are evaluated.
+  path, atom-pair, torsion, and MACCS views).  The next round first decodes a
+  broad pool from the same de novo flow channels.  An ephemeral inner flow is
+  reset from the true-oracle-updated model, trained on rank-normalized ensemble
+  posterior means, and used to repeatedly partially re-noise and refine the
+  predicted-best generated molecules while retaining fresh prior particles.
+  The inner weights are then discarded: only true oracle feedback persists in
+  the anchor flow.  Uncertainty-aware expected improvement under the unchanged
+  GP ensemble finally selects a diverse ten from the expanded targeted library.
 * Fallback .......... if the flow cannot fill a batch, the bounded fallback is
   prior sampling from the same flow at a raised temperature; the last resort is
   attachment-typed recombination of fragments taken from the scored molecules,
@@ -124,6 +126,11 @@ PRESCREEN_POOL = 64             # broad flow pool ranked before ten oracle calls
 GP_NOISE = 0.10                 # observation variance in standardized-score space
 GP_JITTER = 1e-6
 GP_FINGERPRINTS = ("ecfp", "fcfp", "rdk", "atom_pair", "torsion", "maccs")
+INNER_ROUNDS = 2                # resettable posterior-mean steering stages
+INNER_TRAIN_STEPS = 3           # flow updates inside each ephemeral stage
+INNER_GENERATION_SIZE = 48      # targeted flow particles per stage
+INNER_LIBRARY_CAP = 144         # seed plus targeted molecules before final EI
+INNER_MAX_PSEUDO = 32           # highest posterior-ranked training molecules
 TOKEN_RE = re.compile(r"(\[[^\]]+\]|Br|Cl|Si|Se|se|As|@@|%\d{2}|.)")
 DUMMY_RE = re.compile(r"\[(\d+)\*\]")
 LAST_RESORT_TAILS = ("O", "N", "OC", "C(=O)O", "C(=O)N", "OCC", "S", "F",
@@ -1318,10 +1325,42 @@ class Optimizer:
             for kind in self.gp_log_weights:
                 self.gp_log_weights[kind] -= offset
 
+    def gp_posterior_mean(self, pool: Sequence[str]) -> Optional[np.ndarray]:
+        """Likelihood-weighted posterior mean used only by the inner flow.
+
+        The GP is always fitted to true task-local oracle observations.  The
+        generated molecules in ``pool`` are prediction targets, never added as
+        observations, so a surrogate-guided stage cannot create fake evidence.
+        """
+        models = self.gp_models or self.fit_gp_models()
+        weights = self.gp_last_weights
+        if not models or not weights or not pool:
+            return None
+        posterior = np.zeros(len(pool), dtype=np.float64)
+        used_weight = 0.0
+        for kind, model in models.items():
+            weight = weights.get(kind, 0.0)
+            if weight <= 0.0:
+                continue
+            predicted = self.gp_predict_model(model, pool)
+            if predicted is None:
+                continue
+            mean, _ = predicted
+            if not bool(np.isfinite(mean).all()):
+                continue
+            posterior += weight * mean
+            used_weight += weight
+        if used_weight <= 0.0:
+            return None
+        return posterior / used_weight
+
     def gp_expected_improvement(self, pool: Sequence[str]
                                 ) -> Tuple[Optional[np.ndarray], Optional[np.ndarray]]:
         """Likelihood-weighted EI and weighted structural similarity for a pool."""
-        models = self.fit_gp_models()
+        # The anchored inner loop already fits this exact pre-batch model.  Reuse
+        # it so the final acquisition and held-out likelihood update share one
+        # immutable view of the true observations.
+        models = self.gp_models or self.fit_gp_models()
         weights = self.gp_last_weights
         if not models or not weights or not pool:
             return None, None
@@ -1384,6 +1423,196 @@ class Optimizer:
             selected.append(chosen)
             available[chosen] = False
         return selected
+
+    # -- anchored surrogate-guided inner flow ----------------------------
+
+    def inner_ranked_rows(
+        self,
+        pool: Sequence[str],
+        posterior: np.ndarray,
+        stage: int,
+    ) -> List[Tuple[List[int], float, str, float]]:
+        """Encode the posterior-best half with scale-free rank advantages."""
+        if self.vocab is None or len(pool) != len(posterior) or not pool:
+            return []
+        values = np.asarray(posterior, dtype=np.float64)
+        if not bool(np.isfinite(values).all()):
+            return []
+
+        # Fractional ranks make the pseudo-reward invariant to the task's score
+        # scale and give exactly tied predictions exactly zero advantage.
+        unique, inverse, counts = np.unique(
+            values, return_inverse=True, return_counts=True
+        )
+        del unique
+        below = np.cumsum(np.r_[0, counts[:-1]])
+        quantiles = (below[inverse] + 0.5 * counts[inverse]) / len(values)
+        advantages = np.maximum(0.0, 2.0 * quantiles - 1.0)
+
+        ranked = sorted(
+            range(len(pool)),
+            key=lambda index: (float(advantages[index]), float(values[index]),
+                               pool[index]),
+            reverse=True,
+        )
+        weighted: List[Tuple[List[int], float, str, float]] = []
+        for index in ranked:
+            advantage = float(advantages[index])
+            if advantage <= 0.0:
+                continue
+            smiles = pool[index]
+            stable_text = "%d|%d|%d|%s" % (
+                self.seed, self.batch_index, stage, smiles
+            )
+            stable = int(hashlib.md5(stable_text.encode("utf-8")).hexdigest()[:8], 16)
+            ids = encode_molecule(smiles, self.vocab, random.Random(stable))
+            if ids is None:
+                continue
+            weighted.append((ids, advantage, smiles, float(values[index])))
+            if len(weighted) >= INNER_MAX_PSEUDO:
+                break
+        if not weighted:
+            return []
+        mean_weight = sum(item[1] for item in weighted) / len(weighted)
+        if mean_weight <= 0.0:
+            return []
+        return [(ids, weight / mean_weight, smiles, value)
+                for ids, weight, smiles, value in weighted]
+
+    def inner_finetune(
+        self,
+        weighted: Sequence[Tuple[List[int], float, str, float]],
+        optimizer,
+    ) -> Tuple[int, float]:
+        """Train only the ephemeral model on GP-ranked generated molecules."""
+        if self.model is None or self.vocab is None or not weighted:
+            return 0, 0.0
+        torch = self.torch
+        dev = self.dev
+        use_amp = dev.type == "cuda"
+        amp_dtype = torch.bfloat16 if use_amp else torch.float32
+        anchor_n = 16 if self.anchor is not None else 0
+        losses = 0.0
+        done = 0
+        self.model.train()
+        try:
+            for _ in range(INNER_TRAIN_STEPS):
+                rows = [item[0] for item in weighted]
+                pseudo_weights = [item[1] for item in weighted]
+                width = max(len(row) for row in rows)
+                anchor_rows = None
+                if anchor_n:
+                    indexes = self.np_rng.integers(
+                        0, self.anchor.shape[0], size=anchor_n
+                    )
+                    anchor_rows = self.anchor[indexes]
+                    anchor_width = int(
+                        (anchor_rows != PAD_ID).sum(dim=1).max().item()
+                    )
+                    width = max(width, anchor_width)
+                width = max(8, min(width, self.block))
+                x1 = torch.zeros((len(rows) + anchor_n, width), dtype=torch.long)
+                for index, row in enumerate(rows):
+                    segment = row[:width]
+                    x1[index, :len(segment)] = torch.tensor(
+                        segment, dtype=torch.long
+                    )
+                if anchor_n:
+                    x1[len(rows):] = anchor_rows[:, :width]
+                weights = torch.tensor(
+                    pseudo_weights + [0.5] * anchor_n, dtype=torch.float32
+                )
+                x1 = x1.to(dev)
+                weights = weights.to(dev)
+                token_mask = x1 != PAD_ID
+                keep_any = token_mask.any(dim=1)
+                if not bool(keep_any.all()):
+                    x1 = x1[keep_any]
+                    weights = weights[keep_any]
+                    token_mask = token_mask[keep_any]
+                count = int(x1.shape[0])
+                if count == 0:
+                    break
+                u0 = torch.rand(1, device=dev)
+                offsets = torch.arange(
+                    1, count + 1, device=dev, dtype=torch.float32
+                ) / count
+                t = ((u0 + offsets) % 1.0) * 0.98
+                x0 = torch.randint(
+                    self.vocab.first_content, self.vocab.size, x1.shape, device=dev
+                )
+                xt, _ = sample_path(torch, t, x0, x1)
+                xt = torch.where(token_mask, xt, torch.full_like(xt, PAD_ID))
+                with torch.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
+                    logits = self.model(xt, t, token_mask)
+                token_loss = torch.nn.functional.cross_entropy(
+                    logits.float().transpose(1, 2), x1, reduction="none"
+                )
+                path_weight = time_weight(torch, t)
+                per_sequence = (
+                    (token_loss * token_mask.float()).sum(dim=1)
+                    / token_mask.float().sum(dim=1).clamp_min(1.0)
+                )
+                loss = (
+                    per_sequence * weights * path_weight
+                ).sum() / weights.sum().clamp_min(1e-6)
+                optimizer.zero_grad(set_to_none=True)
+                loss.backward()
+                torch.nn.utils.clip_grad_norm_(self.model.parameters(), 1.0)
+                optimizer.step()
+                losses += float(loss.detach())
+                done += 1
+        finally:
+            self.model.eval()
+        return done, losses / max(1, done)
+
+    def inner_specs(
+        self,
+        weighted: Sequence[Tuple[List[int], float, str, float]],
+        regime: str,
+        elites: List[Observation],
+        has_core: bool,
+        n: int,
+    ) -> List[Dict[str, Any]]:
+        """Mix pseudo-elite refinement with anchor channels and fresh prior."""
+        if n <= 0:
+            return []
+        prior_n = max(1, n // 5)
+        pseudo_n = min(n - prior_n, (3 * n) // 5) if weighted else 0
+        anchor_n = max(0, n - prior_n - pseudo_n)
+        specs: List[Dict[str, Any]] = []
+        lo, hi = self.t_window()
+
+        if pseudo_n:
+            choices = list(weighted)
+            choice_weights = [item[1] for item in choices]
+            for _ in range(pseudo_n):
+                ids = self.rng.choices(
+                    choices, weights=choice_weights, k=1
+                )[0][0]
+                jitter = self.rng.randint(-6, 6)
+                length = max(12, min(self.block, len(ids) + jitter))
+                specs.append({
+                    "length": length,
+                    "data": ids,
+                    "keep_t": lo + (hi - lo) * self.rng.random(),
+                    "source": "inner_renoise",
+                })
+
+        if anchor_n:
+            anchor_specs = self.make_specs(
+                anchor_n, regime, elites, has_core, regime == "blind"
+            )
+            for spec in anchor_specs:
+                spec = dict(spec)
+                spec["source"] = "inner_" + str(spec.get("source", "prior"))
+                specs.append(spec)
+
+        lengths = self.sample_length(prior_n)
+        specs.extend({"length": int(length), "source": "inner_prior"}
+                     for length in lengths)
+        self.rng.shuffle(specs)
+        return specs
 
     def mol_for(self, smiles: str):
         if smiles not in self.mol_cache:
@@ -1742,10 +1971,11 @@ class Optimizer:
             pool_sources.append(source)
             pool_set.add(smi)
 
-        def consume(rows, specs, fallback: bool, cap: float) -> int:
+        def consume(rows, specs, fallback: bool, cap: float,
+                    limit: int = PRESCREEN_POOL) -> int:
             examined = 0
             for row, spec in zip(rows, specs):
-                if len(pool) >= PRESCREEN_POOL:
+                if len(pool) >= limit:
                     break
                 examined += 1
                 ids = [int(v) for v in row if int(v) != PAD_ID]
@@ -1782,6 +2012,91 @@ class Optimizer:
             st["screened_out"] += max(0, len(rows) - examined)
             if self.elapsed() > 3200:
                 break
+
+        # The successful GP is no longer only a terminal filter.  Fit it once
+        # on true observations, reset a separate optimizer from the current
+        # true-oracle anchor, and let posterior-mean ranks steer two rounds of
+        # de novo flow refinement.  Model parameters are restored in ``finally``
+        # and ``self.opt`` is never touched, so pseudo-rewards cannot persist.
+        inner_rounds = 0
+        inner_updates = 0
+        inner_generated = 0
+        inner_added = 0
+        inner_losses: List[float] = []
+        inner_ranges: List[List[float]] = []
+        inner_anchor_restored = True
+        if (self.model is not None and self.vocab is not None
+                and len(pool) >= BATCH_SIZE and self.pressure() < 2):
+            models = self.fit_gp_models()
+            if models and self.gp_last_weights:
+                anchor_state = None
+                inner_optimizer = None
+                try:
+                    anchor_state = {
+                        name: value.detach().clone()
+                        for name, value in self.model.state_dict().items()
+                    }
+                    inner_optimizer = self.torch.optim.AdamW(
+                        self.model.parameters(), lr=1e-4,
+                        betas=(0.9, 0.98), weight_decay=0.0,
+                    )
+                    inner_anchor_restored = False
+                    frontier = list(pool)
+                    for stage in range(INNER_ROUNDS):
+                        posterior = self.gp_posterior_mean(frontier)
+                        if posterior is None:
+                            break
+                        inner_ranges.append([
+                            float(np.min(posterior)), float(np.max(posterior))
+                        ])
+                        weighted = self.inner_ranked_rows(
+                            frontier, posterior, stage
+                        )
+                        if not weighted:
+                            break
+                        updates, loss = self.inner_finetune(
+                            weighted, inner_optimizer
+                        )
+                        inner_updates += updates
+                        inner_losses.append(float(loss))
+                        if updates == 0:
+                            break
+                        specs = self.inner_specs(
+                            weighted, regime, elites, has_core,
+                            INNER_GENERATION_SIZE,
+                        )
+                        st["core_specs"] += sum(
+                            1 for spec in specs
+                            if spec.get("core_query") is not None
+                        )
+                        rows = self._generate(
+                            specs, noise=noise, temperature=1.0
+                        )
+                        inner_generated += len(rows)
+                        before = len(pool)
+                        examined = consume(
+                            rows, specs, False, SIM_CAP,
+                            limit=INNER_LIBRARY_CAP,
+                        )
+                        st["screened_out"] += max(0, len(rows) - examined)
+                        frontier = list(pool[before:])
+                        inner_added += len(frontier)
+                        inner_rounds += 1
+                        if not frontier or len(pool) >= INNER_LIBRARY_CAP:
+                            break
+                except Exception as exc:     # pragma: no cover - degraded path
+                    log("run: surrogate inner flow failed (%r); using seed pool" % (exc,))
+                finally:
+                    if anchor_state is not None:
+                        self.model.load_state_dict(anchor_state)
+                        for parameter in self.model.parameters():
+                            parameter.grad = None
+                        self.model.eval()
+                    inner_anchor_restored = True
+                    if inner_optimizer is not None:
+                        del inner_optimizer
+                    if anchor_state is not None:
+                        del anchor_state
 
         # core-losing constrained candidates are still valid flow proposals: use
         # them before falling back to the unconditional prior.
@@ -1863,6 +2178,9 @@ class Optimizer:
         }
         for key, value in record.items():
             self.cum[key] += value
+        self.cum["inner_generated"] += int(inner_generated)
+        self.cum["inner_added"] += int(inner_added)
+        self.cum["inner_updates"] += int(inner_updates)
         self.batch_index += 1
         self.dup_rate = (st["previously_seen"] + st["within_batch"]) / max(1, st["raw"])
         self.optimizer_seconds += time.monotonic() - t_begin
@@ -1893,6 +2211,22 @@ class Optimizer:
             "gp_weights": {k: round(v, 6)
                            for k, v in sorted(self.gp_last_weights.items())},
             "gp_ei_range": [round(v, 8) for v in self.gp_last_ei],
+            "inner_rounds": int(inner_rounds),
+            "inner_updates": int(inner_updates),
+            "inner_generated": int(inner_generated),
+            "inner_added": int(inner_added),
+            "inner_anchor_restored": bool(inner_anchor_restored),
+            "inner_mean_loss": round(
+                sum(inner_losses) / max(1, len(inner_losses)), 4
+            ),
+            "inner_posterior_ranges": [
+                [round(lo, 8), round(hi, 8)] for lo, hi in inner_ranges
+            ],
+            "inner_cumulative": {
+                "generated": int(self.cum["inner_generated"]),
+                "added": int(self.cum["inner_added"]),
+                "updates": int(self.cum["inner_updates"]),
+            },
             "optimizer_seconds": round(self.optimizer_seconds, 2),
             "elapsed_s": round(self.elapsed(), 1),
             **record,
