@@ -26,7 +26,13 @@ Method (InVirtuoGen family, arXiv:2509.26405 / github.com/invirtuolabs/InVirtuoG
   already-scored elite back to flow time ``t`` and then re-refining ALL token
   positions simultaneously.  ``t`` is the continuous, scale-free
   exploration-radius dial (small ``t`` -> de novo, large ``t`` -> tight analog);
-  it replaces every absolute score threshold.  A second proposal channel is
+  it replaces every absolute score threshold.  The donor, channel, and actual
+  fraction of re-noisable donor tokens retained by the Bernoulli path draw are
+  carried with every decoded molecule through acquisition and feedback.  A
+  task-local Bayesian-bootstrap posterior assigns child-minus-parent rank gain
+  to crossed (core context, re-noising depth) arms; after initial arm coverage,
+  Thompson sampling chooses the arms used by subsequent flow passes.  A second
+  proposal channel is
   TOPOLOGY-AWARE core-constrained conditioning: the clamp is a *connected*
   subgraph of the labeled top scorers -- the maximum common substructure of the
   distinguished elites when at least two of them exist, otherwise a random
@@ -45,7 +51,10 @@ Method (InVirtuoGen family, arXiv:2509.26405 / github.com/invirtuolabs/InVirtuoG
   drug-like manifold.  A tie-fraction guard zeroes the advantage of every label
   that is bit-identical to the modal label of a tie-saturated batch and, when
   the history carries no above-modal molecule at all, reverts sampling to
-  prior-plus-length-diversity.
+  prior-plus-length-diversity.  Independently, accepted descendants update the
+  context posterior with their tie-aware empirical-CDF rank gain over the exact
+  scored donor that generated them; unconditional/fallback emissions cannot
+  create fictitious lineage credit.
 * Acquisition ....... every accepted batch also updates predictive-likelihood
   weights over complementary Tanimoto-kernel Gaussian processes (ECFP, FCFP,
   path, atom-pair, torsion, and MACCS views).  The next round decodes a broad
@@ -124,6 +133,16 @@ PRESCREEN_POOL = 64             # broad flow pool ranked before ten oracle calls
 GP_NOISE = 0.10                 # observation variance in standardized-score space
 GP_JITTER = 1e-6
 GP_FINGERPRINTS = ("ecfp", "fcfp", "rdk", "atom_pair", "torsion", "maccs")
+# Crossed arms for task-local generation control.  ``deep`` means that most
+# donor tokens are re-noised; core presence is a separate contextual axis.
+CONTEXT_DEPTHS = (
+    ("deep", 0.18, 0.42),
+    ("medium", 0.42, 0.66),
+    ("shallow", 0.66, 0.90),
+)
+CONTEXT_MIN_FEEDBACK = 2        # accepted lineage outcomes before exploitation
+CONTEXT_EXPLORATION = 0.10      # persistent coverage after the bootstrap warmup
+CONTEXT_PRIOR_FRACTION = 0.125  # unconditional-prior coverage, not a gain arm
 TOKEN_RE = re.compile(r"(\[[^\]]+\]|Br|Cl|Si|Se|se|As|@@|%\d{2}|.)")
 DUMMY_RE = re.compile(r"\[(\d+)\*\]")
 LAST_RESORT_TAILS = ("O", "N", "OC", "C(=O)O", "C(=O)N", "OCC", "S", "F",
@@ -1034,6 +1053,19 @@ class Optimizer:
         self.block_cache: Dict[str, Any] = {}
         self._mcs_key: Tuple[str, ...] = ()
         self._mcs_query = None
+        # Proposal lineage is task-local and lives only until the evaluator
+        # returns the emitted batch.  Context rewards deliberately contain only
+        # accepted, scored descendants with a real donor.
+        self.pending_provenance: Dict[str, Dict[str, Any]] = {}
+        self.context_rewards: Dict[str, List[float]] = {
+            "%s:%s" % (channel, depth): []
+            for channel in ("renoise", "core")
+            for depth, _, _ in CONTEXT_DEPTHS
+        }
+        self._batch_context_alloc: collections.Counter = collections.Counter()
+        self._batch_context_modes: collections.Counter = collections.Counter()
+        self._batch_requested_keeps: List[float] = []
+        self._last_context_draws: Dict[str, float] = {}
         self.cum: collections.Counter = collections.Counter()
         self.batch_index = 0
         self.dup_rate = 0.0
@@ -1486,7 +1518,8 @@ class Optimizer:
         tail_tokens = fragments_to_tokens(others) if others else []
         tail = self.vocab.encode(tail_tokens) if tail_tokens else None
         return {"prompt": prompt, "tail": tail, "kind": kind,
-                "query": core_query(mol, core), "core_atoms": len(core)}
+                "query": core_query(mol, core), "core_atoms": len(core),
+                "donor_smiles": parent.smiles, "donor_score": parent.score}
 
     def core_ok(self, smiles: str, query) -> bool:
         """Does a candidate still carry the clamped core?"""
@@ -1516,16 +1549,92 @@ class Optimizer:
                     pool2.append(key)
         return pool1, pool2
 
-    # -- t schedule --------------------------------------------------------
+    # -- lineage-conditioned flow contexts --------------------------------
 
-    def t_window(self) -> Tuple[float, float]:
-        p = min(1.0, self.round / max(1.0, self.total_rounds))
-        lo = 0.35 + 0.15 * p
-        hi = 0.70 + 0.15 * p
-        widen = 0.12 * min(3, self.stagnation)
-        lo = max(0.15, lo - widen)
-        hi = max(lo + 0.10, hi - widen)
-        return lo, hi
+    @staticmethod
+    def depth_name(keep_fraction: float) -> str:
+        """Discretize the *realized* donor-token keep fraction."""
+        keep = min(1.0, max(0.0, float(keep_fraction)))
+        for index, (name, _lo, hi) in enumerate(CONTEXT_DEPTHS):
+            if keep < hi or index == len(CONTEXT_DEPTHS) - 1:
+                return name
+        return CONTEXT_DEPTHS[-1][0]
+
+    @classmethod
+    def context_key(cls, channel: str, keep_fraction: float) -> str:
+        return "%s:%s" % (channel, cls.depth_name(keep_fraction))
+
+    def available_contexts(self, has_core: bool) -> List[str]:
+        channels = ("renoise", "core") if has_core else ("renoise",)
+        return ["%s:%s" % (channel, name)
+                for channel in channels for name, _, _ in CONTEXT_DEPTHS]
+
+    def bayesian_bootstrap_draw(self, key: str) -> float:
+        """One exact Rubin Bayesian-bootstrap draw of an arm's rank gains.
+
+        Independent Exp(1) weights normalized to the simplex are equivalent to
+        a Dirichlet(1, ..., 1) draw.  No labels or posterior state are shared
+        across Objective Sessions.
+        """
+        values = np.asarray(self.context_rewards.get(key, ()), dtype=np.float64)
+        if values.size == 0:
+            return 0.0
+        weights = self.np_rng.exponential(1.0, size=values.size)
+        total = float(weights.sum())
+        if not math.isfinite(total) or total <= 0.0:
+            return float(values.mean())
+        return float(np.dot(weights, values) / total)
+
+    def choose_context(self, has_core: bool) -> Tuple[str, float]:
+        """Coverage-guarded Thompson choice of core state and edit radius."""
+        arms = self.available_contexts(has_core)
+        undercovered = [key for key in arms
+                        if len(self.context_rewards[key]) < CONTEXT_MIN_FEEDBACK]
+        if undercovered:
+            # Repeated flow passes in one proposal round should cover every
+            # sparse arm rather than repeatedly choosing the same zero-count arm.
+            minimum = min((len(self.context_rewards[key]),
+                           self._batch_context_alloc[key])
+                          for key in undercovered)
+            choices = [key for key in undercovered
+                       if (len(self.context_rewards[key]),
+                           self._batch_context_alloc[key]) == minimum]
+            key = self.rng.choice(sorted(choices))
+            mode = "coverage"
+        elif self.rng.random() < CONTEXT_EXPLORATION:
+            key = self.rng.choice(arms)
+            mode = "exploration"
+        else:
+            draws = {arm: self.bayesian_bootstrap_draw(arm) for arm in arms}
+            best = max(draws.values())
+            choices = [arm for arm, value in draws.items()
+                       if abs(value - best) <= 1e-12]
+            key = self.rng.choice(sorted(choices))
+            mode = "thompson"
+            self._last_context_draws = draws
+        self._batch_context_modes[mode] += 1
+
+        depth = key.split(":", 1)[1]
+        _, lo, hi = next(row for row in CONTEXT_DEPTHS if row[0] == depth)
+        requested_keep = lo + (hi - lo) * self.rng.random()
+        self._batch_requested_keeps.append(requested_keep)
+        return key, requested_keep
+
+    def context_summary(self) -> Dict[str, Dict[str, float]]:
+        out: Dict[str, Dict[str, float]] = {}
+        for key in sorted(self.context_rewards):
+            rewards = self.context_rewards[key]
+            if rewards:
+                out[key] = {"n": int(len(rewards)),
+                            "mean_gain": round(float(np.mean(rewards)), 6)}
+            else:
+                out[key] = {"n": 0, "mean_gain": 0.0}
+        return out
+
+    def adaptive_keep_window(self) -> Tuple[float, float]:
+        if not self._batch_requested_keeps:
+            return CONTEXT_DEPTHS[0][1], CONTEXT_DEPTHS[-1][2]
+        return min(self._batch_requested_keeps), max(self._batch_requested_keeps)
 
     def sample_length(self, n: int) -> np.ndarray:
         return self.np_rng.choice(self.length_v, size=n, p=self.length_p)
@@ -1563,13 +1672,18 @@ class Optimizer:
             length = max(12, min(width, int(spec["length"])))
             maskn[i, :length] = True
             n_data = 0
+            n_revisable = 0
+            n_revisable_kept = 0
             data_ids = spec.get("data")
             if data_ids:
                 arr = np.asarray(data_ids[:length], dtype=np.int64)
                 m = int(arr.shape[0])
                 keep = self.np_rng.random(m) < float(spec.get("keep_t", 0.0))
                 xn[i, :m] = np.where(keep, arr, xn[i, :m])
-                n_data += int(keep.sum())
+                kept = int(keep.sum())
+                n_data += kept
+                n_revisable += m
+                n_revisable_kept += kept
             prompt = spec.get("prompt")
             if prompt:
                 arr = np.asarray(prompt[:length], dtype=np.int64)
@@ -1585,8 +1699,20 @@ class Optimizer:
                     if m > 0:
                         keep = self.np_rng.random(m) < float(spec.get("tail_keep", 0.5))
                         xn[i, p:p + m] = np.where(keep, seg, xn[i, p:p + m])
-                        n_data += int(keep.sum())
+                        kept = int(keep.sum())
+                        n_data += kept
+                        n_revisable += m
+                        n_revisable_kept += kept
             tstartn[i] = min(0.92, n_data / float(length))
+            # The edit-radius posterior is conditioned separately on whether a
+            # core was clamped, so its depth coordinate measures only positions
+            # that actually underwent the Bernoulli re-noising draw.  The full
+            # flow start (including a forced core) is retained for auditability.
+            spec["realized_renoise_keep_fraction"] = (
+                n_revisable_kept / float(n_revisable) if n_revisable else 0.0
+            )
+            spec["realized_keep_fraction"] = n_data / float(length)
+            spec["flow_start_fraction"] = float(tstartn[i])
 
         xn = np.where(maskn, xn, PAD_ID)
         has_clamp = bool(clampn.any())
@@ -1631,38 +1757,29 @@ class Optimizer:
 
     # -- proposal construction --------------------------------------------
 
-    def mixture(self, regime: str, has_core: bool) -> Dict[str, float]:
-        if regime == "blind":
-            return {"prior": 1.0}
-        if self.degenerate_last:
-            base = {"prior": 0.6, "constrained": 0.25, "renoise": 0.15}
-        elif regime == "gated":
-            base = {"constrained": 0.55, "renoise": 0.35, "prior": 0.10}
-        else:
-            base = {"renoise": 0.50, "constrained": 0.30, "prior": 0.20}
-        if not has_core:
-            base["renoise"] = base.get("renoise", 0.0) + base.pop("constrained", 0.0)
-        total = sum(base.values())
-        return {k: v / total for k, v in base.items()}
-
     def make_specs(self, n: int, regime: str, elites: List[Observation],
                    has_core: bool, force_prior: bool) -> List[Dict[str, Any]]:
         specs: List[Dict[str, Any]] = []
-        lo, hi = self.t_window()
         lengths = self.sample_length(n)
         if force_prior or regime == "blind" or not elites:
             for i in range(n):
                 specs.append({"length": int(lengths[i]), "source": "prior"})
             return specs
-        weights = self.mixture(regime, has_core)
-        keys = list(weights.keys())
-        probs = [weights[k] for k in keys]
+
+        # The unconditional path remains a coverage safeguard for the pretrained
+        # prior; it has no scored donor and therefore never receives fabricated
+        # child-minus-parent credit.  Every other slot is selected adaptively.
+        prior_n = max(1, int(round(n * CONTEXT_PRIOR_FRACTION)))
+        prior_positions = set(self.rng.sample(range(n), k=min(n, prior_n)))
         for i in range(n):
-            source = self.rng.choices(keys, weights=probs, k=1)[0]
-            if source == "prior":
+            if i in prior_positions:
                 specs.append({"length": int(lengths[i]), "source": "prior"})
                 continue
-            if source == "constrained":
+
+            requested_context, requested_keep = self.choose_context(has_core)
+            self._batch_context_alloc[requested_context] += 1
+            requested_channel = requested_context.split(":", 1)[0]
+            if requested_channel == "core":
                 con = self.core_constraint(elites)
                 if con is not None:
                     prompt = con["prompt"]
@@ -1672,19 +1789,30 @@ class Optimizer:
                     spec: Dict[str, Any] = {"length": length, "prompt": prompt,
                                             "source": "constrained",
                                             "core_query": con["query"],
-                                            "core_kind": con["kind"]}
+                                            "core_kind": con["kind"],
+                                            "donor_smiles": con["donor_smiles"],
+                                            "donor_score": con["donor_score"],
+                                            "requested_context": requested_context,
+                                            "requested_keep_fraction": requested_keep}
                     if tail:
                         spec["tail_data"] = tail
-                        spec["tail_keep"] = lo + (hi - lo) * self.rng.random()
+                        spec["tail_keep"] = requested_keep
                     specs.append(spec)
                     continue
+
+            # A core that cannot be constructed falls back to the same sampled
+            # depth without pretending that a core context was realized.
             parent = self.pick_parent(elites)
             ids = self.rng.choice(parent.encodings)
-            t_keep = lo + (hi - lo) * self.rng.random()
             jitter = self.rng.randint(-6, 6)
             length = max(12, min(self.block, len(ids) + jitter))
-            specs.append({"length": length, "data": ids, "keep_t": t_keep,
-                          "source": "renoise"})
+            actual_context = self.context_key("renoise", requested_keep)
+            specs.append({"length": length, "data": ids,
+                          "keep_t": requested_keep, "source": "renoise",
+                          "donor_smiles": parent.smiles,
+                          "donor_score": parent.score,
+                          "requested_context": actual_context,
+                          "requested_keep_fraction": requested_keep})
         return specs
 
     def prior_specs(self, n: int) -> List[Dict[str, Any]]:
@@ -1698,21 +1826,59 @@ class Optimizer:
         regime, elites = self.regime()
         has_core = bool(elites) and regime in ("gated", "dense") and self.vocab is not None
         force_prior = (regime == "blind")
+        self._batch_context_alloc.clear()
+        self._batch_context_modes.clear()
+        self._batch_requested_keeps = []
+        self._last_context_draws = {}
+        # Protocol operation is strictly request/observe/request.  Resetting here
+        # bounds stale metadata even on a malformed partial evaluator response.
+        self.pending_provenance = {}
 
         st: collections.Counter = collections.Counter()
         pool: List[str] = []
         pool_sources: List[str] = []
+        pool_provenance: List[Dict[str, Any]] = []
         pool_set: set = set()
         pool_fps: List[Any] = []
         kinds: collections.Counter = collections.Counter()
         # candidates from the constrained channel that lost the clamped core are
         # deferred, not thrown away: they enter the funnel only if the broad pool
         # cannot be filled with core-preserving proposals.
-        deferred: List[str] = []
+        deferred: List[Tuple[str, Dict[str, Any]]] = []
         deferred_used = 0
 
+        def provenance(spec: Dict[str, Any], channel: str,
+                       core_preserved: bool = False) -> Dict[str, Any]:
+            renoise_keep = float(spec.get("realized_renoise_keep_fraction", 0.0))
+            credit_channel: Optional[str] = None
+            if channel == "renoise":
+                credit_channel = "renoise"
+            elif channel == "constrained" and core_preserved:
+                credit_channel = "core"
+            return {
+                "donor_smiles": spec.get("donor_smiles"),
+                "donor_score": spec.get("donor_score"),
+                "channel": channel,
+                "core_kind": spec.get("core_kind"),
+                "core_preserved": bool(core_preserved),
+                "requested_context": spec.get("requested_context"),
+                "requested_keep_fraction": float(
+                    spec.get("requested_keep_fraction", 0.0)
+                ),
+                "realized_keep_fraction": float(
+                    spec.get("realized_keep_fraction", 0.0)
+                ),
+                "realized_renoise_keep_fraction": renoise_keep,
+                "flow_start_fraction": float(spec.get("flow_start_fraction", 0.0)),
+                "realized_context": (
+                    self.context_key(credit_channel, renoise_keep)
+                    if credit_channel is not None else None
+                ),
+            }
+
         def offer(smi: Optional[str], source: str, fallback: bool, cap: float,
-                  allow_seen: bool = False) -> None:
+                  allow_seen: bool = False,
+                  trace: Optional[Dict[str, Any]] = None) -> None:
             """Push one raw candidate through the local validation funnel."""
             st["raw"] += 1
             if fallback:
@@ -1740,6 +1906,19 @@ class Optimizer:
                     pool_fps.append(fp)
             pool.append(smi)
             pool_sources.append(source)
+            pool_provenance.append(trace if trace is not None else {
+                "donor_smiles": None,
+                "donor_score": None,
+                "channel": source,
+                "core_kind": None,
+                "core_preserved": False,
+                "requested_context": None,
+                "requested_keep_fraction": 0.0,
+                "realized_keep_fraction": 0.0,
+                "realized_renoise_keep_fraction": 0.0,
+                "flow_start_fraction": 0.0,
+                "realized_context": None,
+            })
             pool_set.add(smi)
 
         def consume(rows, specs, fallback: bool, cap: float) -> int:
@@ -1754,15 +1933,20 @@ class Optimizer:
                 if query is not None and smi is not None and not self.core_ok(smi, query):
                     st["core_rejected"] += 1
                     if len(deferred) < MAX_DEFERRED:
-                        deferred.append(smi)
+                        deferred.append((smi, provenance(
+                            spec, "constrained_offcore", core_preserved=False
+                        )))
                     else:
                         st["screened_out"] += 1
                     continue
                 if query is not None and smi is not None:
                     st["core_kept"] += 1
                     kinds[spec.get("core_kind", "core")] += 1
-                offer(smi, "fallback" if fallback else spec["source"], fallback,
-                      CORE_SIM_CAP if query is not None else cap)
+                source = "fallback" if fallback else spec["source"]
+                core_preserved = bool(not fallback and source == "constrained")
+                offer(smi, source, fallback,
+                      CORE_SIM_CAP if query is not None else cap,
+                      trace=provenance(spec, source, core_preserved))
             return examined
 
         noise = 0.3 + 0.5 * min(1.0, self.dup_rate)
@@ -1786,9 +1970,9 @@ class Optimizer:
         # core-losing constrained candidates are still valid flow proposals: use
         # them before falling back to the unconditional prior.
         while len(pool) < PRESCREEN_POOL and deferred_used < len(deferred):
-            smi = deferred[deferred_used]
+            smi, trace = deferred[deferred_used]
             deferred_used += 1
-            offer(smi, "constrained_offcore", False, SIM_CAP)
+            offer(smi, "constrained_offcore", False, SIM_CAP, trace=trace)
 
         fb_passes = 0
         while len(pool) < PRESCREEN_POOL and fb_passes < MAX_FALLBACK_PASSES:
@@ -1843,8 +2027,20 @@ class Optimizer:
         selected = self.prescreen(pool)
         emitted = [pool[index] for index in selected]
         selected_sources = [pool_sources[index] for index in selected]
+        emitted_provenance = [pool_provenance[index] for index in selected]
+        self.pending_provenance = {
+            smi: dict(trace) for smi, trace in zip(emitted, emitted_provenance)
+        }
         sources = collections.Counter(selected_sources)
         all_sources = collections.Counter(pool_sources)
+        contexts = collections.Counter(
+            trace["realized_context"] for trace in emitted_provenance
+            if trace.get("realized_context") is not None
+        )
+        all_contexts = collections.Counter(
+            trace["realized_context"] for trace in pool_provenance
+            if trace.get("realized_context") is not None
+        )
         st["prescreened_out"] = max(0, len(pool) - len(emitted))
         fb_emitted = sum(count for src, count in sources.items()
                          if src in FALLBACK_SOURCES)
@@ -1870,7 +2066,17 @@ class Optimizer:
             "event": "generation_stats",
             "batch": self.batch_index,
             "regime": regime,
-            "t_window": [round(v, 3) for v in self.t_window()],
+            "t_window": [round(v, 3) for v in self.adaptive_keep_window()],
+            "context_policy": "coverage_bayesian_bootstrap_thompson",
+            "context_allocation": {k: int(v)
+                                   for k, v in sorted(self._batch_context_alloc.items())},
+            "context_modes": {k: int(v)
+                              for k, v in sorted(self._batch_context_modes.items())},
+            "context_posterior": self.context_summary(),
+            "context_last_draws": {k: round(v, 6)
+                                   for k, v in sorted(self._last_context_draws.items())},
+            "pool_contexts": {k: int(v) for k, v in sorted(all_contexts.items())},
+            "contexts": {k: int(v) for k, v in sorted(contexts.items())},
             "flow_steps": self.flow_steps(),
             "primary_passes": passes,
             "fallback_passes": fb_passes,
@@ -1904,6 +2110,65 @@ class Optimizer:
 
     # -- feedback ----------------------------------------------------------
 
+    @staticmethod
+    def tie_aware_rank(value: float, reference: Sequence[float]) -> Optional[float]:
+        """Midrank empirical-CDF position, robust to discrete/tied objectives."""
+        values = np.asarray(reference, dtype=np.float64)
+        if values.size == 0 or not math.isfinite(value) or not np.isfinite(values).all():
+            return None
+        below = int(np.count_nonzero(values < value))
+        equal = int(np.count_nonzero(values == value))
+        if equal <= 0:
+            return None
+        return (below + 0.5 * equal) / float(values.size)
+
+    def update_context_credit(self, labeled: Sequence[Tuple[str, float]]) -> None:
+        """Credit accepted descendants to their realized generation context.
+
+        Parent and child are ranked against the same post-batch task-local score
+        multiset, making the gain scale-free and well-defined under large ties.
+        Only lineage-bearing flow emissions enter the posterior.
+        """
+        reference = self.scores() + [float(score) for _, score in labeled]
+        credits: List[Dict[str, Any]] = []
+        missing = 0
+        for smi, child_score in labeled:
+            trace = self.pending_provenance.get(smi)
+            if trace is None:
+                missing += 1
+                continue
+            key = trace.get("realized_context")
+            donor_smiles = trace.get("donor_smiles")
+            donor = self.by_smiles.get(donor_smiles) if donor_smiles else None
+            if key not in self.context_rewards or donor is None:
+                continue
+            child_rank = self.tie_aware_rank(float(child_score), reference)
+            parent_rank = self.tie_aware_rank(float(donor.score), reference)
+            if child_rank is None or parent_rank is None:
+                continue
+            gain = min(1.0, max(-1.0, child_rank - parent_rank))
+            self.context_rewards[key].append(float(gain))
+            credits.append({
+                "context": key,
+                "channel": trace.get("channel"),
+                "keep": round(float(
+                    trace.get("realized_renoise_keep_fraction", 0.0)
+                ), 6),
+                "flow_keep": round(float(trace.get("realized_keep_fraction", 0.0)), 6),
+                "gain": round(float(gain), 6),
+            })
+        self.pending_provenance = {}
+        gains = [float(row["gain"]) for row in credits]
+        jlog({
+            "event": "context_feedback",
+            "batch": self.batch_index,
+            "credited": len(credits),
+            "missing_provenance": int(missing),
+            "gain_range": ([round(min(gains), 6), round(max(gains), 6)]
+                           if gains else [0.0, 0.0]),
+            "context_posterior": self.context_summary(),
+        })
+
     def observe(self, accepted: List[Dict[str, Any]]) -> None:
         t_begin = time.monotonic()
         batch_scores = [float(a["score"]) for a in accepted]
@@ -1918,6 +2183,7 @@ class Optimizer:
         # The fitted models predate this batch, so this is honest predictive
         # evidence for choosing among complementary molecular representations.
         self.update_gp_likelihood(labeled)
+        self.update_context_credit(labeled)
         for smi, score in labeled:
             self.add_observation(smi, score)
         self.gp_models = {}
