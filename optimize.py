@@ -556,6 +556,7 @@ def load_artifact(
     model.load_state_dict(state)
     model.to(device)
     model.eval()
+    model.decoder.train()
     for parameter in model.parameters():
         parameter.requires_grad_(False)
     max_length = int(config["max_sequence_length"])
