@@ -15,14 +15,15 @@ with an in-batch view-alignment objective, so the denoiser learns both local
 port compatibility and a molecule-level representation stable across BRICS
 factorizations.  During optimization, empirical top-quantile parents still
 undergo graph crossover and mutation and a second channel still directly
-remasks strong observed molecules.  Empirical-rank-weighted graph-denoising
-replay, the lineage gain posterior, adaptive dual-generator allocation, and
-relative-gain expected improvement are retained in their causal roles.  After
-each feedback batch, six complementary Tanimoto-kernel Gaussian processes fit
-the task's absolute score surface.  Their prequential predictive likelihoods
-weight an absolute-score expected-improvement critic, which is fused with the
-lineage critic to prescreen the same whole-fragment candidate pool before ten
-molecules consume oracle calls.
+remasks strong observed molecules.  Generated-molecule replay now compares
+each scored child with its strongest scored parent: source-balanced,
+posterior-shrunk rank advantages reconstruct the winner, impose a bounded
+contrastive/unlikelihood margin on the loser, and retain rank-weighted initial
+molecules plus unlabeled anchors for prior stability.  The lineage gain
+posterior, adaptive dual-generator allocation, relative-gain expected
+improvement, and the prequential likelihood-weighted six-fingerprint Tanimoto
+GP critic otherwise remain unchanged and prescreen the same one-hop pool before
+ten molecules consume oracle calls.
 
 The implementation is inspired by the official GenMol implementation
 (https://github.com/NVIDIA-BioNeMo/genmol) and the official genetic-GFlowNet
@@ -64,8 +65,14 @@ UNK_ID = 2
 SPECIAL = ("<pad>", "<mask>", "<unk>")
 MAX_FRAGS = 6
 BATCH_SIZE = 10
-REPLAY_ROWS = 48
 ANCHOR_ROWS = 24
+INITIAL_REPLAY_ROWS = 12
+PREFERENCE_PAIRS_PER_SOURCE = 8
+PREFERENCE_PRIOR_COUNT = 6.0
+PREFERENCE_ADVANTAGE_SCALE = 0.25
+PREFERENCE_LOSS_WEIGHT = 0.45
+LOSER_UNLIKELIHOOD_WEIGHT = 0.08
+LOSER_PROBABILITY_CAP = 0.90
 MAX_HEAVY = 72
 DUMMY_RE = re.compile(r"\[(\d+)\*\]")
 PORT_TYPES = (
@@ -923,6 +930,19 @@ class LineageRecord:
     edit: str
     strength: float
     all_fragments: bool
+
+
+@dataclass
+class ReplayPreference:
+    """One oracle-ordered child/parent pair used by contrastive replay."""
+
+    winner: str
+    loser: str
+    source: str
+    raw_advantage: float
+    shrunk_advantage: float
+    posterior_confidence: float
+    child_won: bool
 
 
 class HybridOptimizer:
@@ -2126,54 +2146,261 @@ class HybridOptimizer:
             weights[observation.smiles] = 0.10 + 0.90 * quantile ** 3
         return weights
 
+    def _lineage_replay_preferences(
+        self,
+    ) -> Tuple[List[ReplayPreference], Dict[str, Dict[str, float]]]:
+        """Build sign-preserving, source-posterior-shrunk lineage preferences."""
+        ranks = self.empirical_ranks()
+        raw: List[Tuple[str, str, str, float]] = []
+        gains_by_source: Dict[str, List[float]] = collections.defaultdict(list)
+        for record in self.lineage_records:
+            child = self.by_smiles.get(record.child)
+            parent = self._best_parent(record.parents)
+            if child is None or parent is None:
+                continue
+            gain = float(ranks.get(child.smiles, 0.5) - ranks.get(parent.smiles, 0.5))
+            if abs(gain) <= 1e-12:
+                continue
+            raw.append((child.smiles, parent.smiles, record.source, gain))
+            gains_by_source[record.source].append(gain)
+
+        source_posterior: Dict[str, Dict[str, float]] = {}
+        for source, values in sorted(gains_by_source.items()):
+            array = np.asarray(values, dtype=np.float64)
+            count = len(array)
+            confidence = count / (count + PREFERENCE_PRIOR_COUNT)
+            # A zero-mean conjugate prior prevents a handful of early moves
+            # from creating an overconfident replay preference.
+            posterior_mean = float(array.sum() / (count + PREFERENCE_PRIOR_COUNT))
+            source_posterior[source] = {
+                "records": float(count),
+                "posterior_mean": posterior_mean,
+                "confidence": float(confidence),
+                "positive_fraction": float(np.mean(array > 0.0)),
+            }
+
+        preferences: List[ReplayPreference] = []
+        for child, parent, source, gain in raw:
+            posterior = source_posterior[source]
+            sign = 1.0 if gain > 0.0 else -1.0
+            aligned_source_support = max(
+                0.0, sign * float(posterior["posterior_mean"])
+            )
+            confidence = float(posterior["confidence"])
+            magnitude = (
+                confidence * abs(gain)
+                + (1.0 - confidence) * aligned_source_support
+            )
+            # Shrink uncertainty without ever reversing oracle ordering or
+            # making one preference stronger than its observed rank gap.
+            magnitude = min(abs(gain), max(0.0, magnitude))
+            shrunk = math.copysign(magnitude, gain)
+            child_won = gain > 0.0
+            preferences.append(
+                ReplayPreference(
+                    winner=child if child_won else parent,
+                    loser=parent if child_won else child,
+                    source=source,
+                    raw_advantage=gain,
+                    shrunk_advantage=shrunk,
+                    posterior_confidence=confidence,
+                    child_won=child_won,
+                )
+            )
+        return preferences, source_posterior
+
+    def _draw_preferences(
+        self, preferences: Sequence[ReplayPreference]
+    ) -> List[ReplayPreference]:
+        """Draw equal source quotas and protect rare beneficial transitions."""
+        by_source: Dict[str, List[ReplayPreference]] = collections.defaultdict(list)
+        for preference in preferences:
+            by_source[preference.source].append(preference)
+
+        def draw_bucket(
+            bucket: Sequence[ReplayPreference], count: int
+        ) -> List[ReplayPreference]:
+            if not bucket or count <= 0:
+                return []
+            weights = np.asarray(
+                [0.05 + abs(value.shrunk_advantage) for value in bucket],
+                dtype=np.float64,
+            )
+            weights /= max(1e-12, float(weights.sum()))
+            indices = self.np_rng.choice(
+                len(bucket), size=count, replace=True, p=weights
+            )
+            return [bucket[int(index)] for index in indices]
+
+        chosen: List[ReplayPreference] = []
+        for source in sorted(by_source):
+            bucket = by_source[source]
+            winners = [value for value in bucket if value.child_won]
+            losers = [value for value in bucket if not value.child_won]
+            if winners and losers:
+                positive_count = PREFERENCE_PAIRS_PER_SOURCE // 2
+                chosen.extend(draw_bucket(winners, positive_count))
+                chosen.extend(
+                    draw_bucket(
+                        losers, PREFERENCE_PAIRS_PER_SOURCE - positive_count
+                    )
+                )
+            else:
+                chosen.extend(
+                    draw_bucket(bucket, PREFERENCE_PAIRS_PER_SOURCE)
+                )
+        self.rng.shuffle(chosen)
+        return chosen
+
+    def _replay_encoding(
+        self, smiles: str, step: int, offset: int, role: str
+    ) -> Optional[np.ndarray]:
+        stable = int(
+            hashlib.sha256(
+                (smiles + "\0" + role + "\0" + str(self.round) + "\0"
+                 + str(step) + "\0" + str(offset)).encode()
+            ).hexdigest()[:8],
+            16,
+        )
+        encoding = encode_molecule(
+            smiles, self.vocab, random.Random(self.seed + stable)
+        )
+        if encoding is None or not any(
+            value >= FIRST_FRAGMENT_ID for value in encoding.ids
+        ):
+            return None
+        return pack_encoding(encoding)
+
     def replay(self) -> None:
         if not self.observations or self.elapsed() > 3300:
             return
         weights_by_smiles = self.empirical_weights()
-        observations = list(self.observations)
-        probabilities = np.asarray([weights_by_smiles[row.smiles] for row in observations], dtype=float)
-        probabilities /= probabilities.sum()
+        initial_observations = [
+            row for row in self.observations if row.source == "initial"
+        ]
+        preferences, source_posterior = self._lineage_replay_preferences()
         steps = 6 if self.elapsed() < 2800 else 3
         torch = self.torch
         use_amp = self.dev.type == "cuda"
         amp_dtype = torch.bfloat16 if use_amp else torch.float32
         self.model.train()
         total_loss = 0.0
+        total_reconstruction = 0.0
+        total_preference = 0.0
+        total_unlikelihood = 0.0
         completed = 0
-        source_rows: collections.Counter = collections.Counter()
+        selected_pairs: collections.Counter = collections.Counter()
+        pair_outcomes: collections.Counter = collections.Counter()
+        initial_rows_total = 0
+        anchor_rows_total = 0
+        unlikelihood_pairs_total = 0
         try:
             for step in range(steps):
-                count = min(REPLAY_ROWS, max(16, len(observations)))
-                indices = self.np_rng.choice(len(observations), size=count, replace=True, p=probabilities)
+                sampled_preferences = self._draw_preferences(preferences)
                 rows: List[np.ndarray] = []
-                row_weights: List[float] = []
-                for offset, index in enumerate(indices):
-                    observation = observations[int(index)]
-                    stable = int(hashlib.md5((observation.smiles + str(step) + str(offset)).encode()).hexdigest()[:8], 16)
-                    encoding = encode_molecule(observation.smiles, self.vocab, random.Random(self.seed + stable))
-                    if encoding is None or not any(
-                        value >= FIRST_FRAGMENT_ID for value in encoding.ids
-                    ):
+                reconstruction_weights: List[float] = []
+                pair_layout: List[Tuple[int, int, float, bool, np.ndarray]] = []
+                for offset, preference in enumerate(sampled_preferences):
+                    winner_row = self._replay_encoding(
+                        preference.winner, step, offset, "winner"
+                    )
+                    loser_row = self._replay_encoding(
+                        preference.loser, step, offset, "loser"
+                    )
+                    if winner_row is None or loser_row is None:
                         continue
-                    rows.append(pack_encoding(encoding))
-                    row_weights.append(weights_by_smiles[observation.smiles])
-                    source_rows[observation.source] += 1
-                if not rows:
-                    break
+                    strength = min(
+                        1.0,
+                        abs(preference.shrunk_advantage)
+                        / PREFERENCE_ADVANTAGE_SCALE,
+                    )
+                    winner_index = len(rows)
+                    rows.append(winner_row)
+                    reconstruction_weights.append(0.75 + 0.75 * strength)
+                    loser_index = len(rows)
+                    rows.append(loser_row)
+                    reconstruction_weights.append(0.0)
+                    winner_tokens = {
+                        int(value)
+                        for value in winner_row[:MAX_FRAGS]
+                        if int(value) >= FIRST_FRAGMENT_ID
+                    }
+                    loser_unique = np.asarray(
+                        [
+                            int(value) >= FIRST_FRAGMENT_ID
+                            and int(value) not in winner_tokens
+                            for value in loser_row[:MAX_FRAGS]
+                        ],
+                        dtype=np.bool_,
+                    )
+                    pair_layout.append(
+                        (
+                            winner_index,
+                            loser_index,
+                            strength,
+                            preference.child_won,
+                            loser_unique,
+                        )
+                    )
+                    selected_pairs[preference.source] += 1
+                    pair_outcomes[
+                        "beneficial_child" if preference.child_won else "harmful_child"
+                    ] += 1
+
+                if initial_observations:
+                    initial_probabilities = np.asarray(
+                        [weights_by_smiles[row.smiles] for row in initial_observations],
+                        dtype=np.float64,
+                    )
+                    initial_probabilities /= max(
+                        1e-12, float(initial_probabilities.sum())
+                    )
+                    initial_indices = self.np_rng.choice(
+                        len(initial_observations),
+                        size=INITIAL_REPLAY_ROWS,
+                        replace=True,
+                        p=initial_probabilities,
+                    )
+                    chosen_initial_weights: List[float] = []
+                    chosen_initial_rows: List[np.ndarray] = []
+                    for offset, index in enumerate(initial_indices):
+                        observation = initial_observations[int(index)]
+                        packed = self._replay_encoding(
+                            observation.smiles,
+                            step,
+                            offset,
+                            "initial",
+                        )
+                        if packed is None:
+                            continue
+                        chosen_initial_rows.append(packed)
+                        chosen_initial_weights.append(
+                            weights_by_smiles[observation.smiles]
+                        )
+                    normalizer = max(
+                        1e-6,
+                        float(np.mean(chosen_initial_weights))
+                        if chosen_initial_weights else 1.0,
+                    )
+                    for packed, weight in zip(
+                        chosen_initial_rows, chosen_initial_weights
+                    ):
+                        rows.append(packed)
+                        reconstruction_weights.append(0.60 * weight / normalizer)
+                    initial_rows_total += len(chosen_initial_rows)
+
                 anchor_count = min(ANCHOR_ROWS, len(self.anchors))
                 anchor_indices = self.np_rng.integers(0, len(self.anchors), size=anchor_count)
-                anchor_rows = self.anchors[anchor_indices]
-                packed = torch.zeros(
-                    (len(rows) + anchor_count, PACK_WIDTH), dtype=torch.long
-                )
-                packed[: len(rows)] = torch.from_numpy(np.stack(rows).astype(np.int64))
-                packed[len(rows) :] = anchor_rows
-                normalized = np.asarray(row_weights, dtype=np.float32)
-                normalized /= max(1e-6, float(normalized.mean()))
-                sample_weights = torch.tensor(
-                    list(normalized) + [0.45] * anchor_count, dtype=torch.float32, device=self.dev
-                )
-                packed = packed.to(self.dev)
+                for index in anchor_indices.tolist():
+                    rows.append(self.anchors[int(index)].numpy().copy())
+                    reconstruction_weights.append(0.45)
+                anchor_rows_total += anchor_count
+                if not rows:
+                    break
+
+                packed = torch.from_numpy(
+                    np.stack(rows).astype(np.int64)
+                ).to(self.dev)
                 clean, signatures, edge_types = unpack_graph_tensor(packed)
                 valid = clean != PAD_ID
                 noisy, masked, probability = corrupt_batch(torch, clean, valid)
@@ -2185,23 +2412,134 @@ class HybridOptimizer:
                     logits.float().transpose(1, 2), clean, reduction="none"
                 )
                 per_row = (token_loss * masked.float()).sum(dim=1) / masked.sum(dim=1).clamp_min(1)
-                loss = (per_row * sample_weights).sum() / sample_weights.sum().clamp_min(1e-6)
+                sample_weights = torch.tensor(
+                    reconstruction_weights,
+                    dtype=torch.float32,
+                    device=self.dev,
+                )
+                reconstruction_loss = (
+                    (per_row * sample_weights).sum()
+                    / sample_weights.sum().clamp_min(1e-6)
+                )
+
+                preference_loss = torch.zeros((), device=self.dev)
+                unlikelihood_loss = torch.zeros((), device=self.dev)
+                if pair_layout:
+                    winner_indices = torch.tensor(
+                        [value[0] for value in pair_layout],
+                        dtype=torch.long,
+                        device=self.dev,
+                    )
+                    loser_indices = torch.tensor(
+                        [value[1] for value in pair_layout],
+                        dtype=torch.long,
+                        device=self.dev,
+                    )
+                    strengths = torch.tensor(
+                        [value[2] for value in pair_layout],
+                        dtype=torch.float32,
+                        device=self.dev,
+                    )
+                    pair_weights = 0.25 + 0.75 * strengths
+                    margins = 0.04 + 0.26 * strengths
+                    preference_terms = torch.nn.functional.softplus(
+                        per_row.index_select(0, winner_indices)
+                        - per_row.index_select(0, loser_indices)
+                        + margins
+                    )
+                    preference_loss = (
+                        (preference_terms * pair_weights).sum()
+                        / pair_weights.sum().clamp_min(1e-6)
+                    )
+
+                    loser_logits = logits.float().index_select(0, loser_indices)
+                    loser_clean = clean.index_select(0, loser_indices)
+                    loser_probabilities = torch.softmax(loser_logits, dim=-1).gather(
+                        2, loser_clean.unsqueeze(-1)
+                    ).squeeze(-1)
+                    unlikelihood_sum = torch.zeros((), device=self.dev)
+                    unlikelihood_weight = torch.zeros((), device=self.dev)
+                    for layout_index, layout in enumerate(pair_layout):
+                        loser_index = layout[1]
+                        strength = float(layout[2])
+                        child_won = bool(layout[3])
+                        unique = torch.tensor(
+                            layout[4], dtype=torch.bool, device=self.dev
+                        )
+                        active = masked[loser_index] & unique
+                        if not bool(active.any()):
+                            continue
+                        probability_values = loser_probabilities[
+                            layout_index, active
+                        ].clamp(max=LOSER_PROBABILITY_CAP)
+                        term = -torch.log1p(-probability_values).mean()
+                        # Harmful generated children receive the full bounded
+                        # repulsion; a displaced parent receives only a small
+                        # margin so useful incumbent motifs are not erased.
+                        weight = strength * (1.0 if not child_won else 0.25)
+                        unlikelihood_sum = unlikelihood_sum + term * weight
+                        unlikelihood_weight = unlikelihood_weight + weight
+                        unlikelihood_pairs_total += 1
+                    if float(unlikelihood_weight.detach()) > 0.0:
+                        unlikelihood_loss = (
+                            unlikelihood_sum / unlikelihood_weight
+                        )
+
+                loss = (
+                    reconstruction_loss
+                    + PREFERENCE_LOSS_WEIGHT * preference_loss
+                    + LOSER_UNLIKELIHOOD_WEIGHT * unlikelihood_loss
+                )
                 self.online_optimizer.zero_grad(set_to_none=True)
                 loss.backward()
                 torch.nn.utils.clip_grad_norm_(self.model.parameters(), 0.6)
                 self.online_optimizer.step()
                 total_loss += float(loss.detach())
+                total_reconstruction += float(reconstruction_loss.detach())
+                total_preference += float(preference_loss.detach())
+                total_unlikelihood += float(unlikelihood_loss.detach())
                 completed += 1
         except Exception as exc:
             log("run: replay skipped after error %r" % (exc,))
         self.model.eval()
         jlog(
             {
-                "event": "rank_replay",
+                "event": "lineage_advantage_replay",
                 "round": self.round,
                 "steps": completed,
                 "loss": round(total_loss / max(1, completed), 5),
-                "sources": {key: int(value) for key, value in sorted(source_rows.items())},
+                "reconstruction_loss": round(
+                    total_reconstruction / max(1, completed), 5
+                ),
+                "preference_loss": round(
+                    total_preference / max(1, completed), 5
+                ),
+                "unlikelihood_loss": round(
+                    total_unlikelihood / max(1, completed), 5
+                ),
+                "available_pairs": len(preferences),
+                "selected_pairs": int(sum(selected_pairs.values())),
+                "sources": {
+                    key: int(value) for key, value in sorted(selected_pairs.items())
+                },
+                "outcomes": {
+                    key: int(value) for key, value in sorted(pair_outcomes.items())
+                },
+                "source_posterior": {
+                    source: {
+                        "records": int(values["records"]),
+                        "posterior_mean": round(values["posterior_mean"], 6),
+                        "confidence": round(values["confidence"], 6),
+                        "positive_fraction": round(
+                            values["positive_fraction"], 6
+                        ),
+                    }
+                    for source, values in sorted(source_posterior.items())
+                },
+                "initial_rows": int(initial_rows_total),
+                "anchor_rows": int(anchor_rows_total),
+                "unlikelihood_pairs": int(unlikelihood_pairs_total),
+                "unlikelihood_probability_cap": LOSER_PROBABILITY_CAP,
             }
         )
 
