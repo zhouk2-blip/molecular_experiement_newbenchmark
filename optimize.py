@@ -49,11 +49,14 @@ Method (InVirtuoGen family, arXiv:2509.26405 / github.com/invirtuolabs/InVirtuoG
 * Acquisition ....... every accepted batch also updates predictive-likelihood
   weights over complementary Tanimoto-kernel Gaussian processes (ECFP, FCFP,
   path, atom-pair, torsion, and MACCS views).  The next round decodes a broad
-  pool from the same de novo flow channels, computes uncertainty-aware expected
-  improvement under the weighted ensemble, and greedily local-penalizes similar
-  choices before selecting the ten molecules that consume oracle calls.  Thus
-  the flow remains the proposal generator while score feedback directly decides
-  which of its generated molecules are evaluated.
+  pool from the same de novo flow channels and draws correlated finite-pool
+  posterior functions from that likelihood-weighted GP mixture.  A greedy
+  Monte Carlo q-EI maximizer then selects the ten molecules jointly, updating
+  each draw's batch maximum after every choice.  Posterior covariance therefore
+  rewards candidates whose chances of beating the incumbent complement the
+  candidates already in the batch, rather than multiplying marginal EI by a
+  fingerprint-distance heuristic.  The flow remains the proposal generator
+  while score feedback directly decides which generated molecules are evaluated.
 * Fallback .......... if the flow cannot fill a batch, the bounded fallback is
   prior sampling from the same flow at a raised temperature; the last resort is
   attachment-typed recombination of fragments taken from the scored molecules,
@@ -124,6 +127,7 @@ PRESCREEN_POOL = 64             # broad flow pool ranked before ten oracle calls
 GP_NOISE = 0.10                 # observation variance in standardized-score space
 GP_JITTER = 1e-6
 GP_FINGERPRINTS = ("ecfp", "fcfp", "rdk", "atom_pair", "torsion", "maccs")
+QEI_MC_SAMPLES = 512            # joint posterior draws over the finite flow pool
 TOKEN_RE = re.compile(r"(\[[^\]]+\]|Br|Cl|Si|Se|se|As|@@|%\d{2}|.)")
 DUMMY_RE = re.compile(r"\[(\d+)\*\]")
 LAST_RESORT_TAILS = ("O", "N", "OC", "C(=O)O", "C(=O)N", "OCC", "S", "F",
@@ -948,6 +952,12 @@ class Optimizer:
         self.seed = seed
         self.rng = random.Random(seed)
         self.np_rng = np.random.default_rng(seed)
+        # Acquisition randomness is isolated from the generator/flow streams so
+        # replacing the final selector cannot perturb channel allocation, length
+        # sampling, fine-tuning batches, or the inherited flow-time schedule.
+        self.qei_rng = np.random.default_rng(
+            np.random.SeedSequence([seed, 0x514549])
+        )
 
         self.vocab: Optional[Vocab] = None
         self.block = BLOCK
@@ -1028,7 +1038,10 @@ class Optimizer:
         # out-of-sample predictive-likelihood weight updates, then invalidates it.
         self.gp_models: Dict[str, Dict[str, Any]] = {}
         self.gp_last_weights: Dict[str, float] = {}
-        self.gp_last_ei: Tuple[float, float] = (0.0, 0.0)
+        self.gp_last_qei: float = 0.0
+        self.gp_last_qei_marginals: List[float] = []
+        self.gp_last_qei_samples = 0
+        self.gp_last_qei_components: Dict[str, int] = {}
         self.mol_cache: Dict[str, Any] = {}
         self.bond_cache: Dict[str, List[Any]] = {}
         self.block_cache: Dict[str, Any] = {}
@@ -1294,6 +1307,62 @@ class Optimizer:
         variance = (model["scale"] ** 2) * var_z
         return mean, variance
 
+    def gp_predict_joint(self, model: Dict[str, Any], smiles: Sequence[str]
+                         ) -> Optional[Tuple[np.ndarray, np.ndarray]]:
+        """Return the latent joint posterior over one finite proposal pool.
+
+        The old selector retained only ``diag(K_pool|history)`` and then tried
+        to recover batch diversity from fingerprint distance.  q-EI needs the
+        off-diagonal posterior terms: they determine whether two candidates can
+        beat the incumbent in the same fantasies or in complementary ones.
+        """
+        vectors = [self.gp_fingerprint(smi, model["kind"]) for smi in smiles]
+        if any(vec is None for vec in vectors):
+            return None
+        test = np.stack(vectors, axis=0)
+        cross = self.tanimoto_matrix(model["train"], test)
+        mean_z = cross.T @ model["alpha"]
+        try:
+            solved = solve_triangular(model["chol"], cross, lower=True,
+                                      check_finite=False)
+        except (ValueError, np.linalg.LinAlgError):
+            return None
+        prior = self.tanimoto_matrix(test, test)
+        covariance_z = prior - solved.T @ solved
+        covariance_z = 0.5 * (covariance_z + covariance_z.T)
+        diagonal = np.diag_indices_from(covariance_z)
+        covariance_z[diagonal] = np.maximum(covariance_z[diagonal], 1e-12)
+        mean = model["centre"] + model["scale"] * mean_z
+        covariance = (model["scale"] ** 2) * covariance_z
+        return mean, covariance
+
+    @staticmethod
+    def covariance_factor(covariance: np.ndarray) -> Optional[np.ndarray]:
+        """A bounded numerical factor for correlated posterior sampling."""
+        matrix = np.asarray(covariance, dtype=np.float64)
+        if matrix.ndim != 2 or matrix.shape[0] != matrix.shape[1] \
+                or matrix.shape[0] == 0 or not bool(np.isfinite(matrix).all()):
+            return None
+        matrix = 0.5 * (matrix + matrix.T)
+        diagonal_scale = max(float(np.max(np.diag(matrix))), 1e-12)
+        eye = np.eye(matrix.shape[0], dtype=np.float64)
+        for relative_jitter in (1e-12, 1e-10, 1e-8, 1e-6):
+            try:
+                return np.linalg.cholesky(
+                    matrix + eye * (diagonal_scale * relative_jitter)
+                )
+            except np.linalg.LinAlgError:
+                continue
+        # Tanimoto posteriors are positive semidefinite in exact arithmetic.
+        # Eigenvalue clipping is a final bounded repair for round-off in nearly
+        # duplicate finite pools; it preserves the full covariance eigenvectors.
+        try:
+            values, vectors = np.linalg.eigh(matrix)
+        except np.linalg.LinAlgError:
+            return None
+        values = np.maximum(values, diagonal_scale * 1e-10)
+        return vectors * np.sqrt(values)[None, :]
+
     def update_gp_likelihood(self, labeled: Sequence[Tuple[str, float]]) -> None:
         """Update critic weights using only genuinely held-out batch labels."""
         if not labeled or not self.gp_models:
@@ -1318,71 +1387,117 @@ class Optimizer:
             for kind in self.gp_log_weights:
                 self.gp_log_weights[kind] -= offset
 
-    def gp_expected_improvement(self, pool: Sequence[str]
-                                ) -> Tuple[Optional[np.ndarray], Optional[np.ndarray]]:
-        """Likelihood-weighted EI and weighted structural similarity for a pool."""
+    def gp_qei_draws(self, pool: Sequence[str]
+                     ) -> Tuple[Optional[np.ndarray], Optional[np.ndarray]]:
+        """Draw joint finite-pool functions from the weighted GP mixture.
+
+        One GP component is drawn for each Monte Carlo fantasy according to the
+        inherited held-out predictive-likelihood weights, then the entire pool
+        is sampled jointly from that component.  This is a mixture distribution,
+        not a covariance-destroying average of marginal predictions.
+        """
+        self.gp_last_qei = 0.0
+        self.gp_last_qei_marginals = []
+        self.gp_last_qei_samples = 0
+        self.gp_last_qei_components = {}
         models = self.fit_gp_models()
         weights = self.gp_last_weights
         if not models or not weights or not pool:
             return None, None
         best = max(self.scores())
-        acquisition = np.zeros(len(pool), dtype=np.float64)
-        similarity = np.zeros((len(pool), len(pool)), dtype=np.float64)
-        used_weight = 0.0
+        components: List[Tuple[str, float, np.ndarray, np.ndarray, np.ndarray]] = []
         for kind, model in models.items():
             weight = weights.get(kind, 0.0)
             if weight <= 0.0:
                 continue
-            predicted = self.gp_predict_model(model, pool)
-            vectors = [self.gp_fingerprint(smi, kind) for smi in pool]
-            if predicted is None or any(vec is None for vec in vectors):
+            predicted = self.gp_predict_joint(model, pool)
+            if predicted is None:
                 continue
-            mean, variance = predicted
-            sigma = np.sqrt(np.maximum(variance, 1e-12))
+            mean, covariance = predicted
+            factor = self.covariance_factor(covariance)
+            if factor is None:
+                continue
+            variance = np.maximum(np.diag(covariance), 1e-12)
+            sigma = np.sqrt(variance)
             gain = mean - best
             z = gain / sigma
-            # Standard-normal CDF/PDF; pool sizes are small enough that the
-            # scalar erf is deterministic and avoids another runtime dependency.
             cdf = np.asarray([0.5 * (1.0 + math.erf(float(v) / math.sqrt(2.0)))
                               for v in z], dtype=np.float64)
             pdf = np.exp(-0.5 * z * z) / math.sqrt(2.0 * math.pi)
-            acquisition += weight * (gain * cdf + sigma * pdf)
-            matrix = np.stack(vectors, axis=0)
-            similarity += weight * self.tanimoto_matrix(matrix, matrix)
-            used_weight += weight
-        if used_weight <= 0.0:
+            singleton_ei = np.maximum(gain * cdf + sigma * pdf, 0.0)
+            components.append((kind, weight, mean, factor, singleton_ei))
+        used_weight = sum(component[1] for component in components)
+        if used_weight <= 0.0 or not components:
             return None, None
-        acquisition /= used_weight
-        similarity /= used_weight
-        acquisition = np.maximum(acquisition, 1e-15)
-        self.gp_last_ei = (float(acquisition.min()), float(acquisition.max()))
-        return acquisition, similarity
+
+        probabilities = np.asarray(
+            [component[1] / used_weight for component in components],
+            dtype=np.float64,
+        )
+        singleton_ei = sum(
+            probability * component[4]
+            for probability, component in zip(probabilities, components)
+        )
+        assignments = self.qei_rng.choice(
+            len(components), size=QEI_MC_SAMPLES, p=probabilities
+        )
+        draws = np.empty((QEI_MC_SAMPLES, len(pool)), dtype=np.float64)
+        counts: Dict[str, int] = {}
+        for index, (kind, _weight, mean, factor, _ei) in enumerate(components):
+            rows = np.flatnonzero(assignments == index)
+            count = int(rows.size)
+            if count == 0:
+                continue
+            normal = self.qei_rng.standard_normal((count, len(pool)))
+            draws[rows] = mean[None, :] + normal @ factor.T
+            counts[kind] = count
+        self.gp_last_qei_samples = QEI_MC_SAMPLES
+        self.gp_last_qei_components = counts
+        return draws, np.asarray(singleton_ei, dtype=np.float64)
 
     def prescreen(self, pool: Sequence[str]) -> List[int]:
-        """Select a quality-seeking, locally penalized ten from de novo proposals."""
+        """Greedily maximize finite-pool Monte Carlo q-EI for a ten-wide batch.
+
+        For each posterior fantasy, ``running`` is the best improvement supplied
+        by the partial batch.  A candidate is valuable only in fantasies where
+        it raises that maximum, so posterior covariance directly controls which
+        candidates are complementary.  Analytic singleton EI is used solely as
+        a deterministic tie-break when the finite Monte Carlo sample gives equal
+        marginal q-EI; fingerprint distance no longer participates.
+        """
         if len(pool) <= BATCH_SIZE:
             # Still fit: its state supplies held-out likelihood evidence when the
             # evaluator returns this batch, even if there is nothing to rank.
+            self.gp_last_qei = 0.0
+            self.gp_last_qei_marginals = []
+            self.gp_last_qei_samples = 0
+            self.gp_last_qei_components = {}
             self.fit_gp_models()
             return list(range(len(pool)))
-        acquisition, similarity = self.gp_expected_improvement(pool)
-        if acquisition is None or similarity is None:
+        draws, singleton_ei = self.gp_qei_draws(pool)
+        if draws is None or singleton_ei is None:
             return list(range(BATCH_SIZE))
+        improvement = np.maximum(draws - max(self.scores()), 0.0)
         selected: List[int] = []
         available = np.ones(len(pool), dtype=bool)
+        running = np.zeros(draws.shape[0], dtype=np.float64)
+        qei = 0.0
         while len(selected) < BATCH_SIZE and bool(available.any()):
-            if selected:
-                nearest = np.max(similarity[:, selected], axis=1)
-                # Greedy local penalization is batch-aware: a second candidate
-                # must offer EI not already covered by the selected structures.
-                novelty = np.maximum(0.05, 1.0 - nearest)
-                utility = acquisition * novelty
-            else:
-                utility = acquisition.copy()
-            utility[~available] = -np.inf
-            chosen = int(np.argmax(utility))
+            joint_qei = np.maximum(running[:, None], improvement).mean(axis=0)
+            marginal = joint_qei - qei
+            marginal[~available] = -np.inf
+            largest = float(np.max(marginal))
+            tolerance = max(1e-15, abs(largest) * 1e-12)
+            tied = available & (marginal >= largest - tolerance)
+            tie_utility = np.where(tied, singleton_ei, -np.inf)
+            chosen = int(np.argmax(tie_utility))
             selected.append(chosen)
             available[chosen] = False
+            previous_qei = qei
+            running = np.maximum(running, improvement[:, chosen])
+            qei = float(running.mean())
+            self.gp_last_qei_marginals.append(max(0.0, qei - previous_qei))
+        self.gp_last_qei = qei
         return selected
 
     def mol_for(self, smiles: str):
@@ -1892,7 +2007,13 @@ class Optimizer:
             "gp_models": sorted(self.gp_models),
             "gp_weights": {k: round(v, 6)
                            for k, v in sorted(self.gp_last_weights.items())},
-            "gp_ei_range": [round(v, 8) for v in self.gp_last_ei],
+            "gp_qei": round(self.gp_last_qei, 8),
+            "gp_qei_marginals": [round(v, 8)
+                                  for v in self.gp_last_qei_marginals],
+            "gp_qei_samples": int(self.gp_last_qei_samples),
+            "gp_qei_components": {k: int(v) for k, v in sorted(
+                self.gp_last_qei_components.items()
+            )},
             "optimizer_seconds": round(self.optimizer_seconds, 2),
             "elapsed_s": round(self.elapsed(), 1),
             **record,
