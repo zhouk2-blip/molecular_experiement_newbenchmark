@@ -410,7 +410,9 @@ class TanimotoGP:
         )
         return result
 
-    def predict(self, features: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    def posterior(self, features: np.ndarray) -> tuple[Tensor, Tensor]:
+        """Return the joint latent posterior on the GP's leased device."""
+
         query = torch.as_tensor(features, dtype=torch.float64, device=self.device)
         cross = tanimoto_kernel(query, self.train_x)
         mean = (cross @ self.alpha).squeeze(1)
@@ -424,65 +426,56 @@ class TanimotoGP:
         covariance = covariance - torch.diag(old_diagonal) + torch.diag(
             safe_diagonal
         )
+        return mean, covariance
+
+    def predict(self, features: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        mean, covariance = self.posterior(features)
         return mean.detach().cpu().numpy(), covariance.detach().cpu().numpy()
 
-    def predict_marginals(
-        self, features: np.ndarray
-    ) -> tuple[np.ndarray, np.ndarray]:
-        query = torch.as_tensor(features, dtype=torch.float64, device=self.device)
-        cross = tanimoto_kernel(query, self.train_x)
-        mean = (cross @ self.alpha).squeeze(1)
-        solved = torch.linalg.solve_triangular(
-            self.cholesky, cross.T, upper=False
-        )
-        variance = (1.0 - solved.square().sum(dim=0)).clamp_min(1.0e-9)
-        return mean.detach().cpu().numpy(), variance.detach().cpu().numpy()
 
-
-def gumbel_quantile(probability: float) -> float:
-    return -math.log(-math.log(probability))
-
-
-def sample_gumbel_maxima(
+def sample_correlated_posterior_maxima(
     gp: TanimotoGP,
     scout_features: np.ndarray,
     rng: np.random.Generator,
 ) -> np.ndarray:
-    """Draw exactly five maxima from the MES/GIBBON Gumbel approximation."""
+    """Draw five finite-set GP maxima while preserving scout correlation."""
 
-    means, variances = gp.predict_marginals(scout_features)
-    deviations = np.sqrt(np.maximum(variances, 1.0e-9))
+    features = np.asarray(scout_features, dtype=np.float64)
+    if features.ndim != 2 or len(features) == 0:
+        raise ValueError("posterior maximum sampling requires a nonempty scout set")
 
-    def log_max_cdf(value: float) -> float:
-        standardized = (value - means) / deviations
-        return float(np.sum(log_ndtr(standardized)))
+    means, covariance = gp.posterior(features)
+    covariance = 0.5 * (covariance + covariance.T)
+    if not bool(torch.isfinite(means).all()) or not bool(
+        torch.isfinite(covariance).all()
+    ):
+        raise RuntimeError("Tanimoto GP returned a non-finite scout posterior")
 
-    def solve_quantile(probability: float) -> float:
-        target = math.log(probability)
-        lower = min(
-            float(np.min(means - 8.0 * deviations)),
-            gp.best_standardized - 8.0,
-        )
-        upper = max(
-            float(np.max(means + 8.0 * deviations)),
-            gp.best_standardized + 8.0,
-        )
-        for _ in range(80):
-            midpoint = 0.5 * (lower + upper)
-            if log_max_cdf(midpoint) < target:
-                lower = midpoint
-            else:
-                upper = midpoint
-        return 0.5 * (lower + upper)
+    # Distinct decoded molecules can still share fingerprints, making the
+    # exact finite-set posterior singular.  An eigensystem square root retains
+    # every nonnegative covariance mode and clips only numerical negative
+    # modes, rather than adding independent jitter that would inflate maxima.
+    eigenvalues, eigenvectors = torch.linalg.eigh(covariance)
+    eigenvalues = eigenvalues.clamp_min(0.0)
+    covariance_root = eigenvectors * torch.sqrt(eigenvalues)[None, :]
+    innovations = torch.as_tensor(
+        rng.standard_normal((len(features), MAX_VALUE_SAMPLES)),
+        dtype=means.dtype,
+        device=gp.device,
+    )
+    function_draws = means[:, None] + covariance_root @ innovations
+    scout_maxima = torch.max(function_draws, dim=0).values
 
-    q25 = solve_quantile(0.25)
-    q75 = solve_quantile(0.75)
-    denominator = gumbel_quantile(0.75) - gumbel_quantile(0.25)
-    scale = max((q75 - q25) / denominator, 0.02)
-    location = q25 - scale * gumbel_quantile(0.25)
-    uniforms = np.clip(rng.random(MAX_VALUE_SAMPLES), 1.0e-9, 1.0 - 1.0e-9)
-    samples = location - scale * np.log(-np.log(uniforms))
-    return np.maximum(samples, gp.best_standardized + 1.0e-4)
+    # The observed incumbent is already a reachable value.  Including it as a
+    # deterministic member of every finite search draw keeps maximum-value
+    # samples feasible without the old independent-CDF extrapolation.
+    maxima = torch.maximum(
+        scout_maxima,
+        torch.full_like(scout_maxima, gp.best_standardized),
+    )
+    if not bool(torch.isfinite(maxima).all()):
+        raise RuntimeError("joint posterior maximum sampling was non-finite")
+    return maxima.detach().cpu().numpy()
 
 
 class GibbonDensity:
@@ -775,7 +768,7 @@ class CowboysGibbonOptimizer:
 
         names = list(records)
         features = np.stack([records[name] for name in names])
-        maxima = sample_gumbel_maxima(gp, features, self.rng)
+        maxima = sample_correlated_posterior_maxima(gp, features, self.rng)
         density = GibbonDensity(gp, maxima)
         chosen_indices: list[int] = []
         available = list(range(len(names)))
@@ -808,7 +801,7 @@ class CowboysGibbonOptimizer:
             return chosen
 
         scout_features = np.stack([entry[2] for entry in pool])
-        maximum_samples = sample_gumbel_maxima(
+        maximum_samples = sample_correlated_posterior_maxima(
             gp, scout_features, self.rng
         )
         density = GibbonDensity(gp, maximum_samples)
