@@ -27,17 +27,18 @@ Method (InVirtuoGen family, arXiv:2509.26405 / github.com/invirtuolabs/InVirtuoG
   positions simultaneously.  ``t`` is the continuous, scale-free
   exploration-radius dial (small ``t`` -> de novo, large ``t`` -> tight analog);
   it replaces every absolute score threshold.  A second proposal channel is
-  TOPOLOGY-AWARE core-constrained conditioning: the clamp is a *connected*
-  subgraph of the labeled top scorers -- the maximum common substructure of the
-  distinguished elites when at least two of them exist, otherwise a random
-  connected block of the single distinguished molecule's BRICS fragment graph --
-  and the donor is re-fragmented so that NO bond internal to that core is ever
-  broken, so the whole core (including the small connector fragments that a
-  size-filtered fragment selection would discard) is clamped as one unit while
-  the decorations around it are partially re-noised and re-refined.  Each such
+  TOPOLOGY-AWARE core-constrained conditioning.  A task-local credit memory
+  contrasts which connected motifs occur in randomized BRICS decompositions of
+  high- versus low-ranked observations.  Every round it builds a bank of
+  attachment-compatible connected clamps from credited BRICS motifs, elite
+  maximum common substructures, and connected blocks of elite fragment graphs;
+  rank tournaments prefer the clamps carrying positive contrastive evidence.
+  The donor is re-fragmented so that NO bond internal to the selected core is
+  ever broken, so the whole core (including connector fragments) is clamped as
+  one unit while decorations are partially re-noised and re-refined.  Each such
   candidate is verified against the core substructure derived from the same
-  labeled observations before it enters the batch, and candidates that lost the
-  core are deferred rather than discarded.  A third channel draws
+  task's labeled observations before it enters the batch, and candidates that
+  lost the core are deferred rather than discarded.  A third channel draws
   unconditionally from the prior with corpus length diversity.
 * Feedback .......... after every accepted batch the flow denoiser is fine-tuned
   with scale-free quantile-rank advantages (no raw score magnitude, no absolute
@@ -111,6 +112,14 @@ MCS_MIN_ATOMS = 3
 CORE_FRAC_LO = 0.40             # connected-block clamp: heavy-atom fraction held
 CORE_FRAC_HI = 0.85
 CORE_MAX_FRAC = 0.85            # never clamp (almost) the whole donor
+CREDIT_AUG = 10                 # randomized BRICS decompositions per observation
+CREDIT_MIN_ATOMS = 3
+CREDIT_DONORS = 8
+CREDIT_BLOCK_DRAWS = 8
+CREDIT_MATCHES_PER_DONOR = 6
+CREDIT_QUERY_LIMIT = 128
+CORE_BANK_MAX = 64
+CORE_TOURNAMENT = 4
 MAX_DEFERRED = 64
 MAX_PRIMARY_PASSES = 6
 MAX_FALLBACK_PASSES = 4
@@ -285,6 +294,91 @@ def block_core_atoms(mol, rng: random.Random, graph=None) -> Optional[set]:
     if not core or len(core) > CORE_MAX_FRAC * mol.GetNumAtoms():
         return None
     return core
+
+
+def fragment_signature(frag: str) -> Optional[Tuple[str, int]]:
+    """Canonical connected motif plus its number of BRICS attachment sites.
+
+    Credit is attached to the chemically connected part rather than to arbitrary
+    isotope labels, while the attachment count remains part of the identity.  It
+    therefore transfers across randomized decompositions only when the motif can
+    play the same topological role in a clamp.
+    """
+    try:
+        mol = Chem.MolFromSmiles(frag)
+        if mol is None:
+            return None
+        attachments = sum(1 for atom in mol.GetAtoms() if atom.GetAtomicNum() == 0)
+        em = Chem.RWMol(mol)
+        for idx in sorted(
+                (atom.GetIdx() for atom in mol.GetAtoms()
+                 if atom.GetAtomicNum() == 0), reverse=True):
+            em.RemoveAtom(idx)
+        core = em.GetMol()
+        Chem.SanitizeMol(core)
+        if (core.GetNumHeavyAtoms() < CREDIT_MIN_ATOMS
+                or len(Chem.GetMolFrags(core)) != 1):
+            return None
+        smiles = Chem.MolToSmiles(core, canonical=True, isomericSmiles=True)
+    except Exception:
+        return None
+    return smiles, attachments
+
+
+def randomized_brics_motifs(smiles: str, rng: random.Random
+                             ) -> List[Tuple[str, int]]:
+    """Motifs from one randomized partial BRICS decomposition.
+
+    Unlike the generator codec, which cuts as many bonds as its sequence limit
+    permits, this deliberately randomizes both cut depth and cut identity.  A
+    connected union of elementary BRICS blocks can consequently receive credit,
+    not only the smallest fragments of a molecule.
+    """
+    try:
+        mol = Chem.MolFromSmiles(smiles)
+        if mol is None:
+            return []
+        bonds = brics_bonds(mol)
+        if not bonds:
+            return []
+        rng.shuffle(bonds)
+        n_cut = rng.randint(1, min(MAX_FRAGS - 1, len(bonds)))
+        broken = _break_bonds(mol, bonds[:n_cut])
+        pieces = Chem.GetMolFrags(broken, asMols=True, sanitizeFrags=True)
+    except Exception:
+        return []
+    motifs = set()
+    for piece in pieces:
+        try:
+            signature = fragment_signature(
+                Chem.MolToSmiles(piece, canonical=True, isomericSmiles=True)
+            )
+        except Exception:
+            signature = None
+        if signature is not None:
+            motifs.add(signature)
+    return sorted(motifs)
+
+
+def connected_block_candidates(mol, rng: random.Random, graph=None,
+                               draws: int = CREDIT_BLOCK_DRAWS) -> List[set]:
+    """Diverse connected BRICS-block unions suitable for clamp construction."""
+    graph = brics_blocks(mol) if graph is None else graph
+    if graph is None:
+        return []
+    out: List[set] = []
+    seen = set()
+    attempts = max(draws * 3, draws)
+    for _ in range(attempts):
+        core = block_core_atoms(mol, rng, graph)
+        key = frozenset(core or ())
+        if not key or key in seen:
+            continue
+        seen.add(key)
+        out.append(set(key))
+        if len(out) >= draws:
+            break
+    return out
 
 
 def fragment_with_core(mol, core_atoms: set, rng: random.Random,
@@ -923,13 +1017,14 @@ def run_prepare(args) -> int:
 
 
 class Observation:
-    __slots__ = ("smiles", "score", "encodings", "frag_keys")
+    __slots__ = ("smiles", "score", "encodings", "frag_keys", "credit_motifs")
 
     def __init__(self, smiles: str, score: float):
         self.smiles = smiles
         self.score = score
         self.encodings: List[List[int]] = []
         self.frag_keys: List[Tuple[str, int, int]] = []
+        self.credit_motifs: Dict[Tuple[str, int], float] = {}
 
 
 class Optimizer:
@@ -1015,6 +1110,10 @@ class Optimizer:
         self.block_cache: Dict[str, Any] = {}
         self._mcs_key: Tuple[str, ...] = ()
         self._mcs_query = None
+        self._credit_version = -1
+        self.fragment_credit: Dict[Tuple[str, int], float] = {}
+        self.fragment_support: Dict[Tuple[str, int], float] = {}
+        self._credit_queries: List[Tuple[float, float, Tuple[str, int], Any]] = []
         self.cum: collections.Counter = collections.Counter()
         self.batch_index = 0
         self.dup_rate = 0.0
@@ -1051,6 +1150,22 @@ class Optimizer:
         frags = fragment_smiles(smiles, det)
         if frags:
             obs.frag_keys = frags
+        motif_counts: collections.Counter = collections.Counter()
+        decompositions = 0
+        for k in range(CREDIT_AUG):
+            aug = random.Random(
+                self.seed * 1000003 + stable * 9176 + k * 104729 + 53
+            )
+            motifs = randomized_brics_motifs(smiles, aug)
+            if not motifs:
+                continue
+            decompositions += 1
+            motif_counts.update(set(motifs))
+        if decompositions:
+            obs.credit_motifs = {
+                key: count / float(decompositions)
+                for key, count in motif_counts.items()
+            }
         if self.vocab is not None:
             for k in range(N_AUG):
                 aug = random.Random(self.seed * 7919 + k * 104729 + stable)
@@ -1060,6 +1175,7 @@ class Optimizer:
         self.observations.append(obs)
         self.by_smiles[smiles] = obs
         self.seen.add(smiles)
+        self._credit_version = -1
         return obs
 
     def scores(self) -> List[float]:
@@ -1107,6 +1223,125 @@ class Optimizer:
         if frag not in self.generic_cache:
             self.generic_cache[frag] = strip_labels(frag)
         return self.generic_cache[frag]
+
+    def rebuild_fragment_credit(self) -> None:
+        """Recompute task-local high-vs-low fragment evidence from all labels.
+
+        Each observation contributes at most one unit per motif, spread over its
+        randomized decompositions.  The prevalence contrast is combined with a
+        centered mid-rank signal and shrunk by independent molecular support, so
+        repeated cuts of one molecule cannot masquerade as repeated evidence.
+        """
+        version = len(self.observations)
+        if self._credit_version == version:
+            return
+        self._credit_version = version
+        self.fragment_credit = {}
+        self.fragment_support = {}
+        self._credit_queries = []
+        if version < 2:
+            return
+
+        score_counts = collections.Counter(o.score for o in self.observations)
+        if len(score_counts) < 2:
+            return
+        below: Dict[float, int] = {}
+        acc = 0
+        for value in sorted(score_counts):
+            below[value] = acc
+            acc += score_counts[value]
+        quantile = {
+            id(obs): (below[obs.score] + 0.5 * score_counts[obs.score]) / version
+            for obs in self.observations
+        }
+
+        modal_v, modal_n = score_counts.most_common(1)[0]
+        if modal_n / float(version) >= 0.5:
+            high = [o for o in self.observations if o.score > modal_v]
+            low = [o for o in self.observations if o.score == modal_v]
+        else:
+            high = [o for o in self.observations if quantile[id(o)] >= (2.0 / 3.0)]
+            low = [o for o in self.observations if quantile[id(o)] <= (1.0 / 3.0)]
+        if not high or not low:
+            lo_score, hi_score = min(score_counts), max(score_counts)
+            high = [o for o in self.observations if o.score == hi_score]
+            low = [o for o in self.observations if o.score == lo_score]
+        if not high or not low or high[0].score == low[0].score:
+            return
+
+        keys = set()
+        for obs in self.observations:
+            keys.update(obs.credit_motifs)
+        for key in sorted(keys):
+            high_mass = sum(o.credit_motifs.get(key, 0.0) for o in high)
+            low_mass = sum(o.credit_motifs.get(key, 0.0) for o in low)
+            # Symmetric Jeffreys smoothing makes the contrast well-defined from
+            # the ten-label initialization without assigning absent motifs credit.
+            high_rate = (high_mass + 0.5) / (len(high) + 1.0)
+            low_rate = (low_mass + 0.5) / (len(low) + 1.0)
+            contrast = high_rate - low_rate
+            support = sum(o.credit_motifs.get(key, 0.0)
+                          for o in self.observations)
+            if support <= 0.0:
+                continue
+            rank_signal = sum(
+                o.credit_motifs.get(key, 0.0) * (2.0 * quantile[id(o)] - 1.0)
+                for o in self.observations
+            ) / support
+            shrink = support / (support + 1.0)
+            credit = 0.5 * (contrast + rank_signal) * shrink
+            if abs(credit) <= 1e-12:
+                continue
+            self.fragment_credit[key] = credit
+            self.fragment_support[key] = support
+
+        ordered = sorted(
+            self.fragment_credit,
+            key=lambda key: (-abs(self.fragment_credit[key]), key),
+        )[:CREDIT_QUERY_LIMIT]
+        for key in ordered:
+            try:
+                query = Chem.MolFromSmiles(key[0])
+            except Exception:
+                query = None
+            if query is not None:
+                self._credit_queries.append(
+                    (self.fragment_credit[key], self.fragment_support[key], key, query)
+                )
+
+    def clamp_credit(self, signature: Optional[Tuple[str, int]]) -> Tuple[float, float]:
+        """Contrastive score/support for an attachment-compatible clamp motif."""
+        self.rebuild_fragment_credit()
+        if signature is None:
+            return 0.0, 0.0
+        exact = self.fragment_credit.get(signature, 0.0)
+        support = self.fragment_support.get(signature, 0.0)
+        try:
+            core = Chem.MolFromSmiles(signature[0])
+        except Exception:
+            core = None
+        if core is None:
+            return exact, support
+        n_core = max(1, core.GetNumHeavyAtoms())
+        strongest_positive = 0.0
+        strongest_negative = 0.0
+        for credit, evidence, key, query in self._credit_queries:
+            if key == signature or key[1] != signature[1]:
+                continue
+            try:
+                carries = core.HasSubstructMatch(query)
+            except Exception:
+                carries = False
+            if not carries:
+                continue
+            transferred = credit * min(1.0, query.GetNumHeavyAtoms() / float(n_core))
+            if transferred > strongest_positive:
+                strongest_positive = transferred
+                support = max(support, evidence)
+            elif transferred < strongest_negative:
+                strongest_negative = transferred
+                support = max(support, evidence)
+        return exact + strongest_positive + strongest_negative, support
 
     def fingerprint(self, smiles: str):
         if smiles in self.fp_cache:
@@ -1163,47 +1398,18 @@ class Optimizer:
             self._mcs_query = None
         return self._mcs_query
 
-    def core_constraint(self, elites: List[Observation]) -> Optional[Dict[str, Any]]:
-        """One topology-aware clamp: a connected core of a labeled top scorer.
-
-        The core is the elites' maximum common substructure when several are
-        distinguished, otherwise a random connected block of the single
-        distinguished molecule.  The donor is then re-fragmented without ever
-        cutting inside the core, so the core -- connectors included -- becomes
-        one clamped fragment while its decorations are re-noised and re-refined.
-        """
-        if self.vocab is None or not elites:
-            return None
-        for _ in range(3):                  # a tiny donor carries no clampable core
-            spec = self._core_from_donor(elites, self.pick_parent(elites))
-            if spec is not None:
-                return spec
-        return None
-
-    def _core_from_donor(self, elites: List[Observation],
-                         parent: Observation) -> Optional[Dict[str, Any]]:
-        mol = self.mol_for(parent.smiles)
+    def attachment_compatible_core(self, parent: Observation, mol, core: set,
+                                   kind: str, donor_rank: int
+                                   ) -> Optional[Dict[str, Any]]:
+        """Materialize one connected clamp and score the motif actually held."""
         if mol is None or mol.GetNumAtoms() < 6:
             return None
-        core: Optional[set] = None
-        kind = "block"
-        query = self.elite_mcs(elites)
-        if query is not None and self.rng.random() < 0.7:
-            try:
-                match = mol.GetSubstructMatch(query)
-            except Exception:
-                match = ()
-            if (match and len(match) >= MCS_MIN_ATOMS
-                    and len(match) <= CORE_MAX_FRAC * mol.GetNumAtoms()):
-                core = set(match)
-                kind = "mcs"
+        core = set(core)
+        if (len(core) < MCS_MIN_ATOMS
+                or len(core) > CORE_MAX_FRAC * mol.GetNumAtoms()):
+            return None
         bonds = self.bonds_for(parent.smiles, mol)
         if not bonds:
-            return None
-        if core is None:
-            core = block_core_atoms(mol, self.rng,
-                                    self.blocks_for(parent.smiles, mol, bonds))
-        if not core:
             return None
         pieces = fragment_with_core(mol, core, self.rng, bonds=bonds)
         if pieces is None:
@@ -1217,8 +1423,110 @@ class Optimizer:
             return None
         tail_tokens = fragments_to_tokens(others) if others else []
         tail = self.vocab.encode(tail_tokens) if tail_tokens else None
+        query = core_query(mol, core)
+        if query is None:
+            return None
+        signature = fragment_signature(core_frag)
+        credit, support = self.clamp_credit(signature)
         return {"prompt": prompt, "tail": tail, "kind": kind,
-                "query": core_query(mol, core), "core_atoms": len(core)}
+                "query": query, "core_atoms": len(core),
+                "core_credit": credit, "core_support": support,
+                "core_signature": signature, "donor_rank": donor_rank}
+
+    def core_bank(self, elites: List[Observation]) -> List[Dict[str, Any]]:
+        """Build compatible connected clamps, then rank them by learned credit.
+
+        The candidates are not a molecule library: each is only a task-local
+        conditioning motif, and every submitted molecule is still synthesized by
+        partial re-noising and flow refinement.  Positive-credit motifs seed the
+        bank directly, while MCS and randomized block candidates let credit
+        transfer to larger connected clamps and preserve discovery capacity.
+        """
+        if self.vocab is None or not elites:
+            return []
+        self.rebuild_fragment_credit()
+        ranked = elites[:min(len(elites), max(CREDIT_DONORS, MCS_TOP))]
+        donors: List[Observation] = []
+        for obs in ranked[:min(4, len(ranked))]:
+            if obs not in donors:
+                donors.append(obs)
+        attempts = 0
+        while len(donors) < min(CREDIT_DONORS, len(ranked)) and attempts < 32:
+            attempts += 1
+            obs = self.pick_parent(ranked)
+            if obs not in donors:
+                donors.append(obs)
+
+        mcs = self.elite_mcs(elites)
+        positive_queries = [entry for entry in self._credit_queries if entry[0] > 0.0]
+        bank: List[Dict[str, Any]] = []
+        for donor_rank, parent in enumerate(donors):
+            mol = self.mol_for(parent.smiles)
+            if mol is None or mol.GetNumAtoms() < 6:
+                continue
+            bonds = self.bonds_for(parent.smiles, mol)
+            graph = self.blocks_for(parent.smiles, mol, bonds)
+            candidates: List[Tuple[str, set]] = []
+            if mcs is not None:
+                try:
+                    match = mol.GetSubstructMatch(mcs)
+                except Exception:
+                    match = ()
+                if match:
+                    candidates.append(("mcs", set(match)))
+
+            credited = 0
+            for _, _, _, query in positive_queries:
+                if credited >= CREDIT_MATCHES_PER_DONOR:
+                    break
+                try:
+                    matches = mol.GetSubstructMatches(query, uniquify=True,
+                                                       maxMatches=8)
+                except Exception:
+                    matches = ()
+                if not matches:
+                    continue
+                match = self.rng.choice(matches)
+                if (len(match) >= CREDIT_MIN_ATOMS
+                        and len(match) <= CORE_MAX_FRAC * mol.GetNumAtoms()):
+                    candidates.append(("credited_block", set(match)))
+                    credited += 1
+            candidates.extend(
+                ("block", core) for core in connected_block_candidates(
+                    mol, self.rng, graph=graph, draws=CREDIT_BLOCK_DRAWS
+                )
+            )
+
+            seen_cores = set()
+            for kind, core in candidates:
+                key = frozenset(core)
+                if not key or key in seen_cores:
+                    continue
+                seen_cores.add(key)
+                spec = self.attachment_compatible_core(
+                    parent, mol, set(core), kind, donor_rank
+                )
+                if spec is not None:
+                    bank.append(spec)
+
+        bank.sort(key=lambda spec: (
+            -float(spec["core_credit"]), -float(spec["core_support"]),
+            int(spec["donor_rank"]), tuple(spec["prompt"]),
+        ))
+        return bank[:CORE_BANK_MAX]
+
+    def select_core(self, bank: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+        """Scale-free rank tournament over compatible task-local clamps."""
+        if not bank:
+            return None
+        if not self.fragment_credit:
+            return dict(self.rng.choice(bank))
+        contenders = self.rng.sample(bank, min(CORE_TOURNAMENT, len(bank)))
+        selected = min(contenders, key=lambda spec: (
+            -float(spec["core_credit"]), -float(spec["core_support"]),
+            int(spec["donor_rank"]), tuple(spec["prompt"]),
+        ))
+        return dict(selected)
 
     def core_ok(self, smiles: str, query) -> bool:
         """Does a candidate still carry the clamped core?"""
@@ -1378,7 +1686,8 @@ class Optimizer:
         return {k: v / total for k, v in base.items()}
 
     def make_specs(self, n: int, regime: str, elites: List[Observation],
-                   has_core: bool, force_prior: bool) -> List[Dict[str, Any]]:
+                   core_bank: List[Dict[str, Any]],
+                   force_prior: bool) -> List[Dict[str, Any]]:
         specs: List[Dict[str, Any]] = []
         lo, hi = self.t_window()
         lengths = self.sample_length(n)
@@ -1386,7 +1695,7 @@ class Optimizer:
             for i in range(n):
                 specs.append({"length": int(lengths[i]), "source": "prior"})
             return specs
-        weights = self.mixture(regime, has_core)
+        weights = self.mixture(regime, bool(core_bank))
         keys = list(weights.keys())
         probs = [weights[k] for k in keys]
         for i in range(n):
@@ -1395,7 +1704,7 @@ class Optimizer:
                 specs.append({"length": int(lengths[i]), "source": "prior"})
                 continue
             if source == "constrained":
-                con = self.core_constraint(elites)
+                con = self.select_core(core_bank)
                 if con is not None:
                     prompt = con["prompt"]
                     tail = con["tail"] or []
@@ -1404,7 +1713,9 @@ class Optimizer:
                     spec: Dict[str, Any] = {"length": length, "prompt": prompt,
                                             "source": "constrained",
                                             "core_query": con["query"],
-                                            "core_kind": con["kind"]}
+                                            "core_kind": con["kind"],
+                                            "core_credit": con["core_credit"],
+                                            "core_support": con["core_support"]}
                     if tail:
                         spec["tail_data"] = tail
                         spec["tail_keep"] = lo + (hi - lo) * self.rng.random()
@@ -1428,8 +1739,9 @@ class Optimizer:
     def propose(self) -> List[str]:
         t_begin = time.monotonic()
         regime, elites = self.regime()
-        has_core = bool(elites) and regime in ("gated", "dense") and self.vocab is not None
         force_prior = (regime == "blind")
+        core_bank = self.core_bank(elites) \
+            if (not force_prior and regime in ("gated", "dense")) else []
 
         st: collections.Counter = collections.Counter()
         batch: List[str] = []
@@ -1493,6 +1805,9 @@ class Optimizer:
                 if query is not None and smi is not None:
                     st["core_kept"] += 1
                     kinds[spec.get("core_kind", "core")] += 1
+                    credit = float(spec.get("core_credit", 0.0))
+                    st["core_credit_kept_sum"] += credit
+                    st["core_credit_kept_positive"] += int(credit > 0.0)
                 offer(smi, "fallback" if fallback else spec["source"], fallback,
                       CORE_SIM_CAP if query is not None else cap)
             return examined
@@ -1502,9 +1817,17 @@ class Optimizer:
         for _ in range(MAX_PRIMARY_PASSES):
             if len(batch) >= BATCH_SIZE:
                 break
-            specs = self.make_specs(self.pool_size(), regime, elites, has_core,
-                                    force_prior)
+            specs = self.make_specs(self.pool_size(), regime, elites,
+                                    core_bank, force_prior)
             st["core_specs"] += sum(1 for s in specs if s.get("core_query") is not None)
+            st["core_credit_sum"] += sum(
+                float(s.get("core_credit", 0.0))
+                for s in specs if s.get("core_query") is not None
+            )
+            st["core_credit_positive"] += sum(
+                int(float(s.get("core_credit", 0.0)) > 0.0)
+                for s in specs if s.get("core_query") is not None
+            )
             rows = self.generate(specs, noise=1.0 if force_prior else noise,
                                  temperature=1.0)
             passes += 1
@@ -1606,6 +1929,19 @@ class Optimizer:
             "core_rejected": int(st["core_rejected"]),
             "core_deferred_used": int(deferred_used),
             "core_kinds": {k: int(v) for k, v in sorted(kinds.items())},
+            "core_bank_size": len(core_bank),
+            "fragment_credit_motifs": len(self.fragment_credit),
+            "fragment_credit_positive": sum(
+                int(value > 0.0) for value in self.fragment_credit.values()
+            ),
+            "core_credit_mean": round(
+                float(st["core_credit_sum"]) / max(1, int(st["core_specs"])), 6
+            ),
+            "core_credit_positive": int(st["core_credit_positive"]),
+            "core_credit_kept_mean": round(
+                float(st["core_credit_kept_sum"]) / max(1, int(st["core_kept"])), 6
+            ),
+            "core_credit_kept_positive": int(st["core_credit_kept_positive"]),
             "mcs_available": bool(self._mcs_query is not None),
             "n_elites": len(elites),
             "degenerate_previous": bool(self.degenerate_last),
