@@ -29,6 +29,7 @@ EOS = "<eos>"
 UNK = "<unk>"
 FRAGMENT_DIM = 256
 DESCRIPTOR_DIM = 12
+INELIGIBLE_LOG_TARGET = -math.inf
 
 
 def diagnostic(message: str) -> None:
@@ -53,6 +54,35 @@ def cuda_device(public_device: str) -> torch.device:
     if not torch.cuda.is_available():
         raise RuntimeError("CUDA was requested but is unavailable")
     return torch.device("cuda:0")
+
+
+def metropolis_accept(
+    log_uniform: np.ndarray,
+    proposal_log_target: np.ndarray,
+    current_log_target: np.ndarray,
+    proposal_eligible: np.ndarray,
+) -> np.ndarray:
+    """Apply an MH test without imposing a finite floor on the log target.
+
+    Invalid or already-attempted states use negative infinity, while every
+    eligible state keeps its full finite LogPI.  This distinction makes a
+    finite eligible proposal an automatic replacement for an ineligible
+    current state without allowing an ineligible proposal into a chain.
+    """
+    if not (
+        log_uniform.shape
+        == proposal_log_target.shape
+        == current_log_target.shape
+        == proposal_eligible.shape
+    ):
+        raise ValueError("MH arrays must have identical shapes")
+    proposal_valid = proposal_eligible & np.isfinite(proposal_log_target)
+    accepted = proposal_valid & np.isneginf(current_log_target)
+    comparable = proposal_valid & np.isfinite(current_log_target)
+    accepted[comparable] = log_uniform[comparable] < (
+        proposal_log_target[comparable] - current_log_target[comparable]
+    )
+    return accepted
 
 
 class SelfiesVAE(nn.Module):
@@ -417,7 +447,7 @@ class BarkPosterior:
         self.descriptor_scale = np.ones(DESCRIPTOR_DIM)
         self.target_mean = 0.0
         self.target_scale = 1.0
-        self.best_standardized = 0.0
+        self.best_target = 0.0
         self.device = torch.device("cpu")
 
     @classmethod
@@ -440,7 +470,7 @@ class BarkPosterior:
         result.target_mean = float(targets.mean())
         result.target_scale = max(float(targets.std()), 0.05)
         standardized_y = (targets - result.target_mean) / result.target_scale
-        result.best_standardized = float(standardized_y.max())
+        result.best_target = float(targets.max())
 
         result.trees = build_tree_bank(features, standardized_y, rng)
         result.train_leaf_ids = np.stack(
@@ -517,7 +547,7 @@ class BarkPosterior:
         candidate_leaf_ids = np.stack(
             [leaf_ids(tree, features) for tree in self.trees], axis=0
         )
-        probabilities: list[torch.Tensor] = []
+        log_probabilities: list[torch.Tensor] = []
         for forest, chol, alpha in self.samples:
             cross = np.zeros((len(features), self.train_leaf_ids.shape[1]), dtype=np.float64)
             for tree_index in forest:
@@ -527,14 +557,21 @@ class BarkPosterior:
                 )
             cross /= len(forest)
             kernel = torch.as_tensor(cross, dtype=torch.float64, device=self.device)
-            mean = (kernel @ alpha).squeeze(1)
+            standardized_mean = (kernel @ alpha).squeeze(1)
             solved = torch.linalg.solve_triangular(chol, kernel.T, upper=False)
-            variance = (1.0 - solved.square().sum(dim=0)).clamp_min(1e-8)
-            z_value = (mean - self.best_standardized - 0.01) / variance.sqrt()
-            probability = 0.5 * (1.0 + torch.erf(z_value / math.sqrt(2.0)))
-            probabilities.append(probability.clamp(1e-12, 1.0))
-        averaged = torch.stack(probabilities).mean(dim=0)
-        return averaged.log().cpu().numpy()
+            standardized_variance = (1.0 - solved.square().sum(dim=0)).clamp_min(1e-8)
+            # Evaluate PI in the oracle's raw target units.  log_ndtr remains
+            # ordered deep into the Gaussian tail where 0.5 * (1 + erf(.))
+            # cancels to zero, and log-sum-exp averages posterior samples
+            # without introducing a shared probability floor.
+            raw_mean = self.target_mean + self.target_scale * standardized_mean
+            raw_stddev = self.target_scale * standardized_variance.sqrt()
+            z_value = (raw_mean - self.best_target - 0.01) / raw_stddev
+            log_probabilities.append(torch.special.log_ndtr(z_value))
+        posterior_log_pi = torch.logsumexp(
+            torch.stack(log_probabilities), dim=0
+        ) - math.log(len(log_probabilities))
+        return posterior_log_pi.cpu().numpy()
 
 
 class CowboysOptimizer:
@@ -662,7 +699,7 @@ class CowboysOptimizer:
         if self.posterior is None:
             raise RuntimeError("surrogate is not fitted")
         smiles, features = self.decode_latents(latents, stochastic, temperature)
-        scores = np.full(len(smiles), -32.0, dtype=np.float64)
+        scores = np.full(len(smiles), INELIGIBLE_LOG_TARGET, dtype=np.float64)
         valid_indices = [index for index, value in enumerate(features) if value is not None]
         if valid_indices:
             feature_matrix = np.stack([features[index] for index in valid_indices])
@@ -674,7 +711,7 @@ class CowboysOptimizer:
         """Re-score persistent decoded states after the BARK posterior changes."""
         if self.posterior is None:
             raise RuntimeError("surrogate is not fitted")
-        scores = np.full(len(smiles), -32.0, dtype=np.float64)
+        scores = np.full(len(smiles), INELIGIBLE_LOG_TARGET, dtype=np.float64)
         valid_indices: list[int] = []
         valid_features: list[np.ndarray] = []
         for index, molecule in enumerate(smiles):
@@ -700,7 +737,7 @@ class CowboysOptimizer:
         scores = acquisition_scores.copy()
         for index, molecule in enumerate(smiles):
             if molecule is None or molecule in self.attempted:
-                scores[index] = -32.0
+                scores[index] = INELIGIBLE_LOG_TARGET
         return scores
 
     def initialize_chains(self, elite_latents: torch.Tensor, num_chains: int) -> None:
@@ -755,14 +792,19 @@ class CowboysOptimizer:
         )
         proposal_scores = self.unseen_target_scores(proposal_smiles, proposal_scores)
         log_uniform = np.log(np.maximum(self.rng.random(len(selected)), 1e-300))
-        accepted = np.asarray(
+        proposal_eligible = np.asarray(
             [
                 molecule is not None and molecule not in self.attempted
                 for molecule in proposal_smiles
             ],
             dtype=bool,
         )
-        accepted &= log_uniform < (proposal_scores - self.chain_scores[selected])
+        accepted = metropolis_accept(
+            log_uniform,
+            proposal_scores,
+            self.chain_scores[selected],
+            proposal_eligible,
+        )
         for local_index in np.flatnonzero(accepted):
             chain = int(selected[int(local_index)])
             self.chain_latents[chain] = proposals[int(local_index)]
@@ -796,14 +838,19 @@ class CowboysOptimizer:
             )
             proposal_scores = self.unseen_target_scores(proposal_smiles, proposal_scores)
             log_uniform = np.log(np.maximum(self.rng.random(num_chains), 1e-300))
-            accepted = np.asarray(
+            proposal_eligible = np.asarray(
                 [
                     molecule is not None and molecule not in self.attempted
                     for molecule in proposal_smiles
                 ],
                 dtype=bool,
             )
-            accepted &= log_uniform < (proposal_scores - self.chain_scores)
+            accepted = metropolis_accept(
+                log_uniform,
+                proposal_scores,
+                self.chain_scores,
+                proposal_eligible,
+            )
             if accepted.any():
                 accepted_tensor = torch.as_tensor(accepted, device=self.device)
                 self.chain_latents[accepted_tensor] = proposal[accepted_tensor]
