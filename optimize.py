@@ -21,8 +21,12 @@ relative-gain expected improvement are retained in their causal roles.  After
 each feedback batch, six complementary Tanimoto-kernel Gaussian processes fit
 the task's absolute score surface.  Their prequential predictive likelihoods
 weight an absolute-score expected-improvement critic, which is fused with the
-lineage critic to prescreen the same whole-fragment candidate pool before ten
-molecules consume oracle calls.
+lineage critic to prescreen whole-fragment candidates before ten molecules
+consume oracle calls.  A task-local depth posterior learns from prequential,
+upper-tail root-relative gains.  Its posterior samples decide whether critic-
+promoted first-generation candidates receive one further bounded Graph-GA/
+GenMol expansion, while an explicit one-hop reserve prevents exploratory
+second-generation descendants from displacing the parent method's batch.
 
 The implementation is inspired by the official GenMol implementation
 (https://github.com/NVIDIA-BioNeMo/genmol) and the official genetic-GFlowNet
@@ -86,6 +90,11 @@ GP_NOISE = 0.10
 GP_JITTER = 1e-6
 GP_FINGERPRINTS = ("ecfp", "fcfp", "rdk", "atom_pair", "torsion", "maccs")
 ABSOLUTE_EI_FUSION_WEIGHT = 0.70
+DEPTH_PRIOR_ALPHA = 1.0
+DEPTH_PRIOR_BETA = 4.0
+DEPTH_TWO_WARMUP_TRIALS = 6
+DEPTH_TWO_MAX_ORACLE_SHARE = 3
+VIRTUAL_EDIT_PREFIX = "posterior_gated_second_hop:"
 
 
 def log(message: str) -> None:
@@ -901,6 +910,7 @@ class RepairSpec:
     all_fragments: bool
     parents: Tuple[str, ...] = ()
     edit: str = "unspecified"
+    depth: int = 1
 
 
 @dataclass
@@ -912,6 +922,7 @@ class Candidate:
     edit: str
     strength: float
     all_fragments: bool
+    depth: int = 1
 
 
 @dataclass
@@ -923,6 +934,31 @@ class LineageRecord:
     edit: str
     strength: float
     all_fragments: bool
+
+
+@dataclass(frozen=True)
+class AcquisitionState:
+    lineage_values: np.ndarray
+    absolute_values: Optional[np.ndarray]
+    fused_values: np.ndarray
+    lineage_active: bool
+    absolute_active: bool
+
+
+@dataclass(frozen=True)
+class DepthDecision:
+    sampled_one_hop: float
+    sampled_two_hop: float
+    mean_one_hop: float
+    mean_two_hop: float
+    trials_one_hop: int
+    trials_two_hop: int
+    scout_two_hop: bool
+    supported_two_hop: bool
+    oracle_cap: int
+    oracle_floor: int
+    beam_width: int
+    spec_count: int
 
 
 class HybridOptimizer:
@@ -987,7 +1023,22 @@ class HybridOptimizer:
         self.gain_models: List[np.ndarray] = []
         self.gain_noise = 0.08
         self.posterior_rng = np.random.default_rng(self.seed + 710221)
+        # Keep depth-arm posterior sampling isolated from the inherited
+        # generator-allocation posterior.  When the depth gate is closed, the
+        # one-hop parent's random stream and proposal behavior stay unchanged.
+        self.depth_rng = np.random.default_rng(self.seed + 1900813)
+        self.depth_alpha: Dict[int, float] = {
+            1: DEPTH_PRIOR_ALPHA,
+            2: DEPTH_PRIOR_ALPHA,
+        }
+        self.depth_beta: Dict[int, float] = {
+            1: DEPTH_PRIOR_BETA,
+            2: DEPTH_PRIOR_BETA,
+        }
+        self.depth_trials: collections.Counter = collections.Counter()
+        self.depth_utility: collections.Counter = collections.Counter()
         self.last_spec_allocation: Dict[str, int] = {}
+        self.last_depth_spec_allocation: Dict[int, int] = {}
         self.round = 0
         self.stagnation = 0
         self.last_best = -float("inf")
@@ -1616,6 +1667,170 @@ class HybridOptimizer:
         distribution = 0.5 * (1.0 + math.erf(z_value / math.sqrt(2.0)))
         return max(0.0, delta * distribution + sigma * density)
 
+    def _depth_posterior_mean(self, depth: int) -> float:
+        alpha = float(self.depth_alpha[depth])
+        beta = float(self.depth_beta[depth])
+        return alpha / max(1e-12, alpha + beta)
+
+    def _depth_decision(self) -> DepthDecision:
+        """Thompson decision for bounded second-hop scouting and emission.
+
+        The initial six second-hop labels are deliberately small scouts: one
+        oracle slot is exposed while nine remain protected for the inherited
+        one-hop path.  Afterwards a posterior draw can reopen a one-slot scout,
+        but a larger allocation requires observed upper-tail utility as well as
+        a posterior mean advantage over one-hop proposals.
+        """
+
+        sampled_one = float(
+            self.depth_rng.beta(self.depth_alpha[1], self.depth_beta[1])
+        )
+        sampled_two = float(
+            self.depth_rng.beta(self.depth_alpha[2], self.depth_beta[2])
+        )
+        mean_one = self._depth_posterior_mean(1)
+        mean_two = self._depth_posterior_mean(2)
+        trials_one = int(self.depth_trials[1])
+        trials_two = int(self.depth_trials[2])
+        warmup = trials_two < DEPTH_TWO_WARMUP_TRIALS
+        sampled_winner = sampled_two > sampled_one
+        supported = (
+            not warmup
+            and float(self.depth_utility[2]) > 0.0
+            and mean_two > mean_one
+        )
+        scout = warmup or sampled_winner
+        if not scout:
+            oracle_cap = 0
+        elif supported:
+            oracle_cap = DEPTH_TWO_MAX_ORACLE_SHARE
+        else:
+            oracle_cap = 1
+        oracle_floor = 1 if warmup and scout else 0
+        beam_width = 0 if oracle_cap == 0 else 2 * oracle_cap
+        spec_count = 0 if oracle_cap == 0 else 16 * (oracle_cap + 1)
+        return DepthDecision(
+            sampled_one,
+            sampled_two,
+            mean_one,
+            mean_two,
+            trials_one,
+            trials_two,
+            scout,
+            supported,
+            oracle_cap,
+            oracle_floor,
+            beam_width,
+            spec_count,
+        )
+
+    @staticmethod
+    def _prequential_rank(score: float, history_scores: Sequence[float]) -> float:
+        if not history_scores:
+            return 0.5
+        below = sum(float(value) < float(score) for value in history_scores)
+        tied = sum(float(value) == float(score) for value in history_scores)
+        return min(
+            1.0,
+            max(0.0, (below + 0.5 * tied) / len(history_scores)),
+        )
+
+    def _depth_tail_utility(
+        self,
+        candidate: Candidate,
+        score: float,
+        ranks: Dict[str, float],
+        history_scores: Sequence[float],
+        previous_best: float,
+    ) -> Tuple[float, float, float]:
+        """Bounded elite utility from an unseen child versus its labeled root."""
+
+        parent = self._best_parent(candidate.parents)
+        if parent is None:
+            return 0.0, 0.0, self._prequential_rank(score, history_scores)
+        candidate_rank = self._prequential_rank(score, history_scores)
+        parent_rank = float(ranks.get(parent.smiles, 0.5))
+        rank_gain = max(0.0, candidate_rank - parent_rank)
+        if score <= parent.score or candidate_rank < 0.75:
+            return 0.0, rank_gain, candidate_rank
+        # Incumbent improvements are the terminal-value events the controller
+        # is meant to preserve.  Other positive root-relative moves earn
+        # fractional credit only when they land in the task's observed tail.
+        if score > previous_best:
+            utility = 1.0
+        else:
+            tail_weight = candidate_rank * candidate_rank
+            utility = tail_weight * min(1.0, 0.20 + 4.0 * rank_gain)
+        return min(1.0, max(0.0, utility)), rank_gain, candidate_rank
+
+    def _update_depth_posterior(
+        self,
+        labeled: Sequence[Tuple[str, float]],
+        previous_best: float,
+    ) -> None:
+        """Update depth arms only from the next, task-local labeled batch."""
+
+        if not labeled:
+            return
+        ranks = self.empirical_ranks()
+        history_scores = [row.score for row in self.observations]
+        batch_trials: collections.Counter = collections.Counter()
+        batch_utility: collections.Counter = collections.Counter()
+        batch_rank_gain: Dict[int, List[float]] = {1: [], 2: []}
+        for canonical, score in labeled:
+            candidate = self.emitted_lineage.get(canonical)
+            if candidate is None or candidate.depth not in (1, 2):
+                continue
+            if self._best_parent(candidate.parents) is None:
+                continue
+            utility, rank_gain, _candidate_rank = self._depth_tail_utility(
+                candidate,
+                score,
+                ranks,
+                history_scores,
+                previous_best,
+            )
+            depth = int(candidate.depth)
+            self.depth_alpha[depth] += utility
+            self.depth_beta[depth] += 1.0 - utility
+            self.depth_trials[depth] += 1
+            self.depth_utility[depth] += utility
+            batch_trials[depth] += 1
+            batch_utility[depth] += utility
+            batch_rank_gain[depth].append(rank_gain)
+        if not batch_trials:
+            return
+        jlog(
+            {
+                "event": "depth_arm_prequential",
+                "round": self.round + 1,
+                "batch_trials": {
+                    str(depth): int(batch_trials[depth]) for depth in (1, 2)
+                },
+                "batch_tail_utility": {
+                    str(depth): round(float(batch_utility[depth]), 6)
+                    for depth in (1, 2)
+                },
+                "batch_positive_rank_gain_mean": {
+                    str(depth): round(float(np.mean(batch_rank_gain[depth])), 6)
+                    if batch_rank_gain[depth] else 0.0
+                    for depth in (1, 2)
+                },
+                "posterior": {
+                    str(depth): {
+                        "alpha": round(float(self.depth_alpha[depth]), 6),
+                        "beta": round(float(self.depth_beta[depth]), 6),
+                        "mean": round(self._depth_posterior_mean(depth), 6),
+                        "trials": int(self.depth_trials[depth]),
+                        "tail_utility": round(
+                            float(self.depth_utility[depth]), 6
+                        ),
+                    }
+                    for depth in (1, 2)
+                },
+            }
+        )
+
     def _mask_encoding(
         self, encoding: GraphEncoding, spec: RepairSpec
     ) -> Tuple[List[int], List[bool]]:
@@ -1736,6 +1951,7 @@ class HybridOptimizer:
                     spec.edit,
                     spec.strength,
                     spec.all_fragments,
+                    spec.depth,
                 )
             )
         return output
@@ -1804,6 +2020,7 @@ class HybridOptimizer:
                     spec.edit,
                     spec.strength,
                     spec.all_fragments,
+                    spec.depth,
                 )
                 predictions = self._gain_predictions(context, ranks)
                 sampled_gain = float(predictions[model_index]) if len(predictions) else -1.0
@@ -1828,6 +2045,203 @@ class HybridOptimizer:
         running = collections.Counter(self.last_spec_allocation)
         running.update(allocation)
         self.last_spec_allocation = dict(running)
+        depth_running = collections.Counter(self.last_depth_spec_allocation)
+        depth_running.update(spec.depth for spec in specs)
+        self.last_depth_spec_allocation = dict(depth_running)
+        return specs
+
+    def _pool_acquisition(self, pool: Sequence[Candidate]) -> AcquisitionState:
+        """Evaluate the confirmed absolute/lineage critic without alteration."""
+
+        ranks = self.empirical_ranks()
+        pool_smiles = [str(candidate.smiles) for candidate in pool]
+        lineage_active = bool(self.gain_models)
+        lineage_values = np.asarray(
+            [
+                self._candidate_expected_improvement(candidate, ranks)
+                if lineage_active else 0.0
+                for candidate in pool
+            ],
+            dtype=np.float64,
+        )
+        absolute_values = self._absolute_gp_expected_improvement(pool_smiles)
+        absolute_active = absolute_values is not None
+        lineage_quantiles = (
+            self._acquisition_quantiles(lineage_values)
+            if lineage_active else np.zeros(len(pool), dtype=np.float64)
+        )
+        absolute_quantiles = (
+            self._acquisition_quantiles(absolute_values)
+            if absolute_values is not None
+            else np.zeros(len(pool), dtype=np.float64)
+        )
+        if absolute_active and lineage_active:
+            fused_values = (
+                ABSOLUTE_EI_FUSION_WEIGHT * absolute_quantiles
+                + (1.0 - ABSOLUTE_EI_FUSION_WEIGHT) * lineage_quantiles
+            )
+        elif absolute_active:
+            fused_values = absolute_quantiles
+        elif lineage_active:
+            fused_values = lineage_quantiles
+        else:
+            fused_values = np.zeros(len(pool), dtype=np.float64)
+        return AcquisitionState(
+            lineage_values,
+            absolute_values,
+            fused_values,
+            lineage_active,
+            absolute_active,
+        )
+
+    def _evaluated_roots(self, candidate: Candidate) -> Tuple[str, ...]:
+        """Attach second-hop credit only to oracle-labeled task-local roots."""
+
+        roots = [value for value in candidate.parents if value in self.by_smiles]
+        if not roots and candidate.seed_smiles in self.by_smiles:
+            roots.append(candidate.seed_smiles)
+        return tuple(dict.fromkeys(roots))
+
+    def _virtual_lineage_beam(
+        self, pool: Sequence[Candidate], width: int
+    ) -> List[Candidate]:
+        """Promote a posterior-approved beam with the unchanged fused critic."""
+
+        if width <= 0:
+            return []
+        eligible = [
+            index for index, candidate in enumerate(pool)
+            if candidate.smiles is not None
+            and candidate.depth == 1
+            and candidate.source in ("graph_ga_repair", "direct_diffusion")
+            and bool(self._evaluated_roots(candidate))
+        ]
+        if not eligible:
+            return []
+        acquisition = self._pool_acquisition(pool)
+        order = sorted(
+            eligible,
+            key=lambda index: (
+                -float(acquisition.fused_values[index]),
+                str(pool[index].smiles),
+            ),
+        )
+        width = min(int(width), len(order))
+        selected_indices: List[int] = []
+        # Keep both fixed generators represented whenever the beam can hold
+        # them; all remaining anchors follow the confirmed critic order.
+        for source in ("graph_ga_repair", "direct_diffusion"):
+            source_index = next(
+                (index for index in order if pool[index].source == source), None
+            )
+            if source_index is not None and len(selected_indices) < width:
+                selected_indices.append(source_index)
+        for index in order:
+            if len(selected_indices) >= width:
+                break
+            if index not in selected_indices:
+                selected_indices.append(index)
+        return [pool[index] for index in selected_indices]
+
+    def _virtual_graph_offspring(
+        self, first: Candidate, second: Candidate
+    ) -> Optional[Tuple[str, str]]:
+        """Apply the inherited Graph-GA operators between virtual anchors."""
+
+        if first.smiles is None or second.smiles is None:
+            return None
+        first_smiles = str(first.smiles)
+        second_smiles = str(second.smiles)
+        for _ in range(6):
+            child: Optional[str] = None
+            crossed = False
+            mutated = False
+            if first_smiles != second_smiles and self.rng.random() < 0.82:
+                child = graph_crossover(first_smiles, second_smiles, self.rng)
+                crossed = child is not None
+            if child is None:
+                child = first_smiles
+            if self.rng.random() < 0.88 or child == first_smiles:
+                mutation = graph_mutation(child, self.rng)
+                if mutation is not None:
+                    child = mutation
+                    mutated = True
+            canonical = canonicalize(child)
+            if (
+                canonical is None
+                or canonical in self.seen
+                or canonical in (first_smiles, second_smiles)
+            ):
+                continue
+            if crossed and mutated:
+                edit = "crossover+mutation"
+            elif crossed:
+                edit = "crossover"
+            elif mutated:
+                edit = "mutation"
+            else:
+                continue
+            return canonical, edit
+        return None
+
+    def _virtual_lineage_specs(
+        self, beam: Sequence[Candidate], count: int
+    ) -> List[RepairSpec]:
+        """Expand approved anchors once without inventing intermediate labels."""
+
+        if not beam or count <= 0:
+            return []
+        specs: List[RepairSpec] = []
+        beam_size = len(beam)
+        for index in range(int(count)):
+            anchor_index = (index // 2) % beam_size
+            anchor = beam[anchor_index]
+            anchor_roots = self._evaluated_roots(anchor)
+            if anchor.smiles is None or not anchor_roots:
+                continue
+            if index % 2 == 0:
+                cycle = index // max(1, 2 * beam_size)
+                mate_index = (anchor_index + 1 + cycle) % beam_size
+                mate = beam[mate_index]
+                offspring = self._virtual_graph_offspring(anchor, mate)
+                if offspring is not None:
+                    child, edit = offspring
+                    roots = tuple(
+                        dict.fromkeys(
+                            anchor_roots + self._evaluated_roots(mate)
+                        )
+                    )
+                    specs.append(
+                        RepairSpec(
+                            child,
+                            "graph_ga_repair",
+                            0.32 + 0.12 * self.rng.random(),
+                            True,
+                            roots,
+                            VIRTUAL_EDIT_PREFIX + edit,
+                            2,
+                        )
+                    )
+                    continue
+            # Failed Graph-GA attempts remain genuine second hops through the
+            # unchanged attachment-typed direct GenMol repair channel.
+            specs.append(
+                RepairSpec(
+                    str(anchor.smiles),
+                    "direct_diffusion",
+                    0.42 + 0.28 * self.rng.random(),
+                    False,
+                    anchor_roots,
+                    VIRTUAL_EDIT_PREFIX + "fragment_remask",
+                    2,
+                )
+            )
+        source_running = collections.Counter(self.last_spec_allocation)
+        source_running.update(spec.source for spec in specs)
+        self.last_spec_allocation = dict(source_running)
+        depth_running = collections.Counter(self.last_depth_spec_allocation)
+        depth_running.update(spec.depth for spec in specs)
+        self.last_depth_spec_allocation = dict(depth_running)
         return specs
 
     def _offer(self, pool: List[Candidate], candidate: Candidate) -> None:
@@ -1851,49 +2265,28 @@ class HybridOptimizer:
                 candidate.edit,
                 candidate.strength,
                 candidate.all_fragments,
+                candidate.depth,
             )
         )
 
-    def _diverse_batch(self, pool: Sequence[Candidate]) -> List[Candidate]:
+    def _diverse_batch(
+        self,
+        pool: Sequence[Candidate],
+        max_depth_two: int = 0,
+        min_depth_two: int = 0,
+    ) -> List[Candidate]:
         remaining = list(pool)
         selected: List[Candidate] = []
         selected_fps: List[Any] = []
         source_count: collections.Counter = collections.Counter()
-        ranks = self.empirical_ranks()
         pool_smiles = [str(candidate.smiles) for candidate in remaining]
-        lineage_active = bool(self.gain_models)
-        lineage_values = np.asarray(
-            [
-                self._candidate_expected_improvement(candidate, ranks)
-                if lineage_active else 0.0
-                for candidate in remaining
-            ],
-            dtype=np.float64,
-        )
-        absolute_values = self._absolute_gp_expected_improvement(pool_smiles)
-        absolute_active = absolute_values is not None
+        acquisition = self._pool_acquisition(remaining)
+        lineage_values = acquisition.lineage_values
+        absolute_values = acquisition.absolute_values
+        fused_values = acquisition.fused_values
+        lineage_active = acquisition.lineage_active
+        absolute_active = acquisition.absolute_active
         acquisition_active = lineage_active or absolute_active
-
-        lineage_quantiles = (
-            self._acquisition_quantiles(lineage_values)
-            if lineage_active else np.zeros(len(remaining), dtype=np.float64)
-        )
-        absolute_quantiles = (
-            self._acquisition_quantiles(absolute_values)
-            if absolute_values is not None
-            else np.zeros(len(remaining), dtype=np.float64)
-        )
-        if absolute_active and lineage_active:
-            fused_values = (
-                ABSOLUTE_EI_FUSION_WEIGHT * absolute_quantiles
-                + (1.0 - ABSOLUTE_EI_FUSION_WEIGHT) * lineage_quantiles
-            )
-        elif absolute_active:
-            fused_values = absolute_quantiles
-        elif lineage_active:
-            fused_values = lineage_quantiles
-        else:
-            fused_values = np.zeros(len(remaining), dtype=np.float64)
         lineage_ei = {
             smiles: float(value) for smiles, value in zip(pool_smiles, lineage_values)
         }
@@ -1913,17 +2306,50 @@ class HybridOptimizer:
             candidate.source for candidate in remaining
             if candidate.source in ("graph_ga_repair", "direct_diffusion")
         }
+        max_depth_two = max(0, min(BATCH_SIZE, int(max_depth_two)))
+        min_depth_two = max(0, min(max_depth_two, int(min_depth_two)))
+        protected_one_hop = BATCH_SIZE - max_depth_two
         while remaining and len(selected) < BATCH_SIZE:
-            best_index = 0
-            best_value = -float("inf")
+            selected_two = sum(candidate.depth == 2 for candidate in selected)
+            selected_one = len(selected) - selected_two
+            slots_left = BATCH_SIZE - len(selected)
+            available_two = any(candidate.depth == 2 for candidate in remaining)
+            available_one = any(candidate.depth != 2 for candidate in remaining)
+            required_two = max(0, min_depth_two - selected_two)
+            required_one = max(0, protected_one_hop - selected_one)
+            force_two = available_two and required_two >= slots_left
+            force_one = available_one and required_one >= slots_left
+
+            eligible_indices: List[int] = []
+            for index, candidate in enumerate(remaining):
+                if candidate.depth == 2 and selected_two >= max_depth_two:
+                    continue
+                if force_two and candidate.depth != 2:
+                    continue
+                if force_one and candidate.depth == 2:
+                    continue
+                eligible_indices.append(index)
+            if not eligible_indices:
+                break
+
             missing_sources = {
                 source for source in primary_sources if source_count[source] == 0
             }
-            slots_left = BATCH_SIZE - len(selected)
-            must_cover_source = bool(missing_sources) and slots_left <= len(missing_sources)
-            for index, candidate in enumerate(remaining):
-                if must_cover_source and candidate.source not in missing_sources:
-                    continue
+            must_cover_source = (
+                bool(missing_sources) and slots_left <= len(missing_sources)
+            )
+            if must_cover_source:
+                source_eligible = [
+                    index for index in eligible_indices
+                    if remaining[index].source in missing_sources
+                ]
+                if source_eligible:
+                    eligible_indices = source_eligible
+
+            best_index = eligible_indices[0]
+            best_value = -float("inf")
+            for index in eligible_indices:
+                candidate = remaining[index]
                 fp = self.fingerprint(str(candidate.smiles))
                 similarity = (
                     max(DataStructs.BulkTanimotoSimilarity(fp, selected_fps))
@@ -1970,6 +2396,9 @@ class HybridOptimizer:
                     "selected_log_ei_mean": round(float(np.mean(selected_log_values)), 5)
                     if selected_log_values else -690.0,
                     "sources": dict(source_count),
+                    "depths": dict(
+                        collections.Counter(candidate.depth for candidate in selected)
+                    ),
                 }
             )
         if absolute_active and absolute_values is not None:
@@ -2000,6 +2429,9 @@ class HybridOptimizer:
                     ) if selected_fused else 0.0,
                     "lineage_active": bool(lineage_active),
                     "sources": dict(source_count),
+                    "depths": dict(
+                        collections.Counter(candidate.depth for candidate in selected)
+                    ),
                 }
             )
         return selected
@@ -2033,7 +2465,9 @@ class HybridOptimizer:
         began = time.monotonic()
         pool: List[Candidate] = []
         self.last_spec_allocation = {}
-        passes = 0
+        self.last_depth_spec_allocation = {}
+        depth_decision = self._depth_decision()
+        one_hop_passes = 0
         for _ in range(10):
             if len(pool) >= 32:
                 break
@@ -2041,7 +2475,7 @@ class HybridOptimizer:
             if not specs:
                 break
             repaired = self.repair_many(specs)
-            passes += 1
+            one_hop_passes += 1
             for candidate in repaired:
                 self._offer(pool, candidate)
             if self.elapsed() > 3300:
@@ -2053,8 +2487,35 @@ class HybridOptimizer:
                     self._offer(pool, candidate)
                 if len(pool) >= BATCH_SIZE:
                     break
+        one_hop_pool = len(pool)
 
-        chosen = self._diverse_batch(pool)
+        beam: List[Candidate] = []
+        virtual_specs: List[RepairSpec] = []
+        virtual_repaired: List[Candidate] = []
+        virtual_passes = 0
+        if (
+            depth_decision.scout_two_hop
+            and one_hop_pool >= BATCH_SIZE
+            and self.elapsed() <= 3300
+        ):
+            beam = self._virtual_lineage_beam(
+                pool, depth_decision.beam_width
+            )
+            virtual_specs = self._virtual_lineage_specs(
+                beam, depth_decision.spec_count
+            )
+            if virtual_specs:
+                virtual_repaired = self.repair_many(virtual_specs)
+                virtual_passes = 1
+                for candidate in virtual_repaired:
+                    self._offer(pool, candidate)
+        depth_two_pool_added = len(pool) - one_hop_pool
+
+        chosen = self._diverse_batch(
+            pool,
+            max_depth_two=depth_decision.oracle_cap,
+            min_depth_two=depth_decision.oracle_floor,
+        )
         # A protocol-safe final guard.  These molecules are newly constructed
         # graphs, never corpus selections; it is reached only if the trained
         # repair policy failed to return ten valid strings after bounded retries.
@@ -2090,19 +2551,78 @@ class HybridOptimizer:
             self.seen.add(smiles)
             self.emitted_source[smiles] = candidate.source
             self.emitted_lineage[smiles] = candidate
+        selected_depths = collections.Counter(candidate.depth for candidate in chosen)
         self.generation_counter["emitted"] += len(chosen)
+        self.generation_counter["depth_two_promoted"] += len(beam)
+        self.generation_counter["depth_two_specs"] += len(virtual_specs)
+        self.generation_counter["depth_two_repaired"] += len(virtual_repaired)
+        self.generation_counter["depth_two_pool_added"] += depth_two_pool_added
+        self.generation_counter["depth_two_emitted"] += selected_depths[2]
+        jlog(
+            {
+                "event": "depth_arm_decision",
+                "round": self.round + 1,
+                "sampled": {
+                    "1": round(depth_decision.sampled_one_hop, 6),
+                    "2": round(depth_decision.sampled_two_hop, 6),
+                },
+                "posterior_mean": {
+                    "1": round(depth_decision.mean_one_hop, 6),
+                    "2": round(depth_decision.mean_two_hop, 6),
+                },
+                "trials": {
+                    "1": depth_decision.trials_one_hop,
+                    "2": depth_decision.trials_two_hop,
+                },
+                "scout_two_hop": depth_decision.scout_two_hop,
+                "supported_two_hop": depth_decision.supported_two_hop,
+                "oracle_cap": depth_decision.oracle_cap,
+                "oracle_floor": depth_decision.oracle_floor,
+                "beam_width": depth_decision.beam_width,
+                "spec_count": depth_decision.spec_count,
+                "promoted": len(beam),
+                "pool_added": depth_two_pool_added,
+                "emitted": int(selected_depths[2]),
+            }
+        )
         jlog(
             {
                 "event": "generation",
                 "round": self.round + 1,
-                "passes": passes,
+                "passes": one_hop_passes + virtual_passes,
+                "one_hop_passes": one_hop_passes,
+                "depth_two_passes": virtual_passes,
+                "one_hop_pool": one_hop_pool,
+                "depth_two_beam": len(beam),
+                "depth_two_specs": len(virtual_specs),
+                "depth_two_repaired": len(virtual_repaired),
+                "depth_two_pool_added": depth_two_pool_added,
+                "depth_two_oracle_cap": depth_decision.oracle_cap,
+                "depth_two_selected": int(selected_depths[2]),
                 "pool": len(pool),
                 "sources": dict(collections.Counter(value.source for value in chosen)),
+                "depths": dict(selected_depths),
                 "spec_sources": dict(self.last_spec_allocation),
+                "spec_depths": dict(self.last_depth_spec_allocation),
                 "lineage_records": len(self.lineage_records),
                 "raw": int(self.generation_counter["raw"]),
                 "invalid": int(self.generation_counter["invalid"]),
                 "duplicate": int(self.generation_counter["duplicate"]),
+                "cumulative_depth_two_promoted": int(
+                    self.generation_counter["depth_two_promoted"]
+                ),
+                "cumulative_depth_two_specs": int(
+                    self.generation_counter["depth_two_specs"]
+                ),
+                "cumulative_depth_two_repaired": int(
+                    self.generation_counter["depth_two_repaired"]
+                ),
+                "cumulative_depth_two_pool_added": int(
+                    self.generation_counter["depth_two_pool_added"]
+                ),
+                "cumulative_depth_two_emitted": int(
+                    self.generation_counter["depth_two_emitted"]
+                ),
                 "elapsed_s": round(self.elapsed(), 2),
                 "batch_s": round(time.monotonic() - began, 2),
             }
@@ -2219,6 +2739,7 @@ class HybridOptimizer:
         # predictive likelihood is out-of-sample evidence about fingerprint
         # competence rather than an in-sample fit statistic.
         self._update_absolute_gp_likelihood(labeled)
+        self._update_depth_posterior(labeled, previous_best)
         for canonical, score in labeled:
             was_known = canonical in self.by_smiles
             source = self.emitted_source.get(canonical, "feedback")
