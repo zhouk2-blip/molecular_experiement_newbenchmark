@@ -8,7 +8,10 @@ through masked neural repair before it can be proposed.  A second channel
 directly remasks fragments of strong observed molecules.  Following every
 feedback batch, empirical-rank-weighted masked-denoising replay distils useful
 outputs of both channels into the task-local denoiser, while an unlabeled anchor
-loss conservatively retains the pretrained chemical prior.
+loss conservatively retains the pretrained chemical prior.  Repair lineage is
+retained through feedback so a Bayesian-bootstrap posterior over child-minus-
+best-parent rank gain can allocate the two repair contexts and select a diverse
+incumbent-expected-improvement batch from the valid decoded pool.
 
 The implementation is inspired by the official GenMol implementation
 (https://github.com/NVIDIA-BioNeMo/genmol) and the official genetic-GFlowNet
@@ -690,6 +693,30 @@ class RepairSpec:
     source: str
     strength: float
     all_fragments: bool
+    parents: Tuple[str, ...] = ()
+    edit: str = "unspecified"
+
+
+@dataclass
+class Candidate:
+    smiles: Optional[str]
+    source: str
+    seed_smiles: str
+    parents: Tuple[str, ...]
+    edit: str
+    strength: float
+    all_fragments: bool
+
+
+@dataclass
+class LineageRecord:
+    child: str
+    source: str
+    seed_smiles: str
+    parents: Tuple[str, ...]
+    edit: str
+    strength: float
+    all_fragments: bool
 
 
 class HybridOptimizer:
@@ -728,7 +755,20 @@ class HybridOptimizer:
         self.by_smiles: Dict[str, Observation] = {}
         self.seen: set = set()
         self.emitted_source: Dict[str, str] = {}
+        self.emitted_lineage: Dict[str, Candidate] = {}
+        self.lineage_records: List[LineageRecord] = []
         self.fp_cache: Dict[str, Any] = {}
+        self.embedding_cache: Dict[str, np.ndarray] = {}
+        feature_rng = np.random.default_rng(self.seed + 880301)
+        self.feature_projection = feature_rng.choice(
+            np.asarray((-1.0, 1.0), dtype=np.float32), size=(1024, 24)
+        ) / math.sqrt(24.0)
+        self.gain_feature_mean: Optional[np.ndarray] = None
+        self.gain_feature_scale: Optional[np.ndarray] = None
+        self.gain_models: List[np.ndarray] = []
+        self.gain_noise = 0.08
+        self.posterior_rng = np.random.default_rng(self.seed + 710221)
+        self.last_spec_allocation: Dict[str, int] = {}
         self.round = 0
         self.stagnation = 0
         self.last_best = -float("inf")
@@ -767,21 +807,37 @@ class HybridOptimizer:
         weights /= weights.sum()
         return elite[int(self.np_rng.choice(len(elite), p=weights))]
 
-    def make_graph_offspring(self, elite: Sequence[Observation]) -> Optional[str]:
+    def make_graph_offspring(
+        self, elite: Sequence[Observation]
+    ) -> Optional[Tuple[str, Tuple[str, ...], str]]:
         if not elite:
             return None
         first = self.select_parent(elite)
         second = self.select_parent(elite)
         child: Optional[str] = None
+        crossed = False
+        mutated = False
         if len(elite) >= 2 and self.rng.random() < 0.82:
             child = graph_crossover(first.smiles, second.smiles, self.rng)
+            crossed = child is not None
         if child is None:
             child = first.smiles
         if self.rng.random() < 0.88 or child == first.smiles:
-            mutated = graph_mutation(child, self.rng)
-            if mutated is not None:
-                child = mutated
-        return child if child not in self.seen else None
+            mutation = graph_mutation(child, self.rng)
+            if mutation is not None:
+                child = mutation
+                mutated = True
+        if child in self.seen:
+            return None
+        parents = (first.smiles, second.smiles) if crossed else (first.smiles,)
+        parents = tuple(dict.fromkeys(parents))
+        if crossed and mutated:
+            edit = "crossover+mutation"
+        elif crossed:
+            edit = "crossover"
+        else:
+            edit = "mutation"
+        return child, parents, edit
 
     def fingerprint(self, smiles: str):
         if smiles not in self.fp_cache:
@@ -790,6 +846,249 @@ class HybridOptimizer:
                 AllChem.GetMorganFingerprintAsBitVect(mol, 2, nBits=1024) if mol is not None else None
             )
         return self.fp_cache[smiles]
+
+    def empirical_ranks(self) -> Dict[str, float]:
+        """Return tie-aware task-local ranks on a stable [0, 1] scale."""
+        if not self.observations:
+            return {}
+        counts = collections.Counter(row.score for row in self.observations)
+        below: Dict[float, int] = {}
+        running = 0
+        for score in sorted(counts):
+            below[score] = running
+            running += counts[score]
+        total = len(self.observations)
+        return {
+            row.smiles: (below[row.score] + 0.5 * counts[row.score]) / total
+            for row in self.observations
+        }
+
+    def _chemical_embedding(self, smiles: str) -> np.ndarray:
+        cached = self.embedding_cache.get(smiles)
+        if cached is not None:
+            return cached
+        fp = self.fingerprint(smiles)
+        bits = np.zeros(1024, dtype=np.float32)
+        if fp is not None:
+            DataStructs.ConvertToNumpyArray(fp, bits)
+        scale = max(1.0, math.sqrt(float(bits.sum())))
+        embedded = (bits @ self.feature_projection / scale).astype(np.float64)
+        self.embedding_cache[smiles] = embedded
+        return embedded
+
+    def _best_parent(
+        self, parents: Sequence[str]
+    ) -> Optional[Observation]:
+        available = [self.by_smiles[value] for value in parents if value in self.by_smiles]
+        return max(available, key=lambda row: (row.score, row.smiles)) if available else None
+
+    def _similarity(self, first: str, second: str) -> float:
+        first_fp = self.fingerprint(first)
+        second_fp = self.fingerprint(second)
+        if first_fp is None or second_fp is None:
+            return 0.0
+        return float(DataStructs.TanimotoSimilarity(first_fp, second_fp))
+
+    def _lineage_feature(
+        self,
+        smiles: str,
+        source: str,
+        seed_smiles: str,
+        parents: Sequence[str],
+        edit: str,
+        strength: float,
+        all_fragments: bool,
+        ranks: Dict[str, float],
+    ) -> Optional[np.ndarray]:
+        parent = self._best_parent(parents)
+        if parent is None:
+            return None
+        child_embedding = self._chemical_embedding(smiles)
+        parent_embedding = self._chemical_embedding(parent.smiles)
+        seed_embedding = self._chemical_embedding(seed_smiles)
+        child_parent = child_embedding - parent_embedding
+        seed_parent = seed_embedding - parent_embedding
+        child_seed = child_embedding - seed_embedding
+        parent_similarities = [self._similarity(smiles, value) for value in parents]
+        edit_lower = edit.lower()
+        scalars = np.asarray(
+            [
+                ranks.get(parent.smiles, 0.5),
+                max(parent_similarities, default=0.0),
+                min(parent_similarities, default=0.0),
+                self._similarity(smiles, seed_smiles),
+                min(1.0, len(parents) / 2.0),
+                float(strength),
+                float(bool(all_fragments)),
+                float(source == "graph_ga_repair"),
+                float(source == "direct_diffusion"),
+                float(source not in ("graph_ga_repair", "direct_diffusion")),
+                float("crossover" in edit_lower),
+                float("mutation" in edit_lower),
+                float("remask" in edit_lower),
+            ],
+            dtype=np.float64,
+        )
+        return np.concatenate(
+            (
+                child_embedding,
+                parent_embedding,
+                child_parent,
+                seed_parent,
+                child_seed,
+                scalars,
+            )
+        )
+
+    def _record_feature(
+        self, record: LineageRecord, ranks: Dict[str, float]
+    ) -> Optional[np.ndarray]:
+        return self._lineage_feature(
+            record.child,
+            record.source,
+            record.seed_smiles,
+            record.parents,
+            record.edit,
+            record.strength,
+            record.all_fragments,
+            ranks,
+        )
+
+    def _candidate_feature(
+        self, candidate: Candidate, ranks: Dict[str, float]
+    ) -> Optional[np.ndarray]:
+        if candidate.smiles is None:
+            return None
+        return self._lineage_feature(
+            candidate.smiles,
+            candidate.source,
+            candidate.seed_smiles,
+            candidate.parents,
+            candidate.edit,
+            candidate.strength,
+            candidate.all_fragments,
+            ranks,
+        )
+
+    def _fit_gain_posterior(self) -> None:
+        """Bayesian-bootstrap ridge posterior for child-minus-parent rank gain."""
+        ranks = self.empirical_ranks()
+        rows: List[np.ndarray] = []
+        targets: List[float] = []
+        sources: List[str] = []
+        for record in self.lineage_records:
+            if record.child not in ranks:
+                continue
+            parent_ranks = [ranks[value] for value in record.parents if value in ranks]
+            feature = self._record_feature(record, ranks)
+            if feature is None or not parent_ranks:
+                continue
+            rows.append(feature)
+            targets.append(ranks[record.child] - max(parent_ranks))
+            sources.append(record.source)
+        if len(rows) < 6:
+            self.gain_models = []
+            self.gain_feature_mean = None
+            self.gain_feature_scale = None
+            return
+
+        matrix = np.vstack(rows).astype(np.float64)
+        target = np.asarray(targets, dtype=np.float64)
+        self.gain_feature_mean = matrix.mean(axis=0)
+        self.gain_feature_scale = matrix.std(axis=0)
+        self.gain_feature_scale[self.gain_feature_scale < 1e-3] = 1.0
+        standardized = (matrix - self.gain_feature_mean) / self.gain_feature_scale
+        design = np.concatenate((np.ones((len(matrix), 1)), standardized), axis=1)
+        ridge = np.eye(design.shape[1], dtype=np.float64) * 1.5
+        ridge[0, 0] = 0.05
+        fit_rng = np.random.default_rng(self.seed + 1000003 * (self.round + 1))
+        models: List[np.ndarray] = []
+        residual_scales: List[float] = []
+        for _ in range(10):
+            bootstrap = fit_rng.exponential(1.0, size=len(design))
+            bootstrap /= max(1e-9, float(bootstrap.mean()))
+            weighted = design * bootstrap[:, None]
+            system = design.T @ weighted + ridge
+            rhs = design.T @ (bootstrap * target)
+            try:
+                coefficients = np.linalg.solve(system, rhs)
+            except np.linalg.LinAlgError:
+                coefficients = np.linalg.lstsq(system, rhs, rcond=None)[0]
+            models.append(coefficients)
+            residual = target - design @ coefficients
+            residual_scales.append(
+                math.sqrt(float(np.average(residual * residual, weights=bootstrap)))
+            )
+        self.gain_models = models
+        self.gain_noise = max(0.04, float(np.median(residual_scales)))
+        source_gain: Dict[str, float] = {}
+        for source in sorted(set(sources)):
+            values = [targets[index] for index, value in enumerate(sources) if value == source]
+            source_gain[source] = round(float(np.mean(values)), 5)
+        jlog(
+            {
+                "event": "lineage_gain_posterior",
+                "round": self.round,
+                "records": len(rows),
+                "models": len(models),
+                "noise": round(self.gain_noise, 5),
+                "source_gain": source_gain,
+            }
+        )
+
+    def _gain_predictions(
+        self, candidate: Candidate, ranks: Dict[str, float]
+    ) -> np.ndarray:
+        if (
+            not self.gain_models
+            or self.gain_feature_mean is None
+            or self.gain_feature_scale is None
+        ):
+            return np.zeros(0, dtype=np.float64)
+        feature = self._candidate_feature(candidate, ranks)
+        if feature is None:
+            return np.zeros(0, dtype=np.float64)
+        standardized = (feature - self.gain_feature_mean) / self.gain_feature_scale
+        design = np.concatenate((np.ones(1), standardized))
+        return np.clip(
+            np.asarray([float(design @ model) for model in self.gain_models]),
+            -1.0,
+            1.0,
+        )
+
+    def _candidate_expected_improvement(
+        self, candidate: Candidate, ranks: Dict[str, float]
+    ) -> float:
+        predictions = self._gain_predictions(candidate, ranks)
+        parent = self._best_parent(candidate.parents)
+        if not len(predictions) or parent is None:
+            return 0.0
+        baseline = ranks.get(parent.smiles, 0.5)
+        mean = baseline + float(predictions.mean())
+        sigma = math.sqrt(float(predictions.var()) + self.gain_noise * self.gain_noise)
+        incumbent = max(ranks.values(), default=1.0)
+        delta = mean - incumbent
+        if sigma <= 1e-9:
+            return max(0.0, delta)
+        z_value = delta / sigma
+        if z_value < -6.0:
+            # Direct evaluation of z*Phi(z)+phi(z) catastrophically cancels in
+            # the tail.  Its Mills-ratio expansion keeps EI ordered even when
+            # every candidate is currently predicted below the incumbent.
+            inverse_square = 1.0 / (z_value * z_value)
+            correction = inverse_square * (
+                1.0 - 3.0 * inverse_square + 15.0 * inverse_square * inverse_square
+            )
+            log_ei = (
+                math.log(sigma)
+                - 0.5 * z_value * z_value
+                - 0.5 * math.log(2.0 * math.pi)
+                + math.log(max(1e-12, correction))
+            )
+            return math.exp(max(-700.0, log_ei))
+        density = math.exp(-0.5 * z_value * z_value) / math.sqrt(2.0 * math.pi)
+        distribution = 0.5 * (1.0 + math.erf(z_value / math.sqrt(2.0)))
+        return max(0.0, delta * distribution + sigma * density)
 
     def _mask_encoding(self, encoding: Encoding, spec: RepairSpec) -> Tuple[List[int], List[bool]]:
         ids = list(encoding.ids)
@@ -821,7 +1120,7 @@ class HybridOptimizer:
                     masked[position] = True
         return ids, masked
 
-    def repair_many(self, specs: Sequence[RepairSpec]) -> List[Tuple[Optional[str], str]]:
+    def repair_many(self, specs: Sequence[RepairSpec]) -> List[Candidate]:
         encoded: List[Tuple[Encoding, RepairSpec, List[int], List[bool]]] = []
         for offset, spec in enumerate(specs):
             stable = int(hashlib.sha256((spec.smiles + str(offset)).encode()).hexdigest()[:8], 16)
@@ -889,64 +1188,212 @@ class HybridOptimizer:
                 values = torch.where(reveal, draws, values)
                 active &= ~reveal
                 values = torch.where(active, torch.full_like(values, MASK_ID), values)
-        output: List[Tuple[Optional[str], str]] = []
+        output: List[Candidate] = []
         rows = values.detach().cpu().numpy()
         for row, (_encoding, spec, _ids, _mask) in zip(rows, encoded):
-            output.append((decode_sequence(row, self.vocab), spec.source))
+            output.append(
+                Candidate(
+                    decode_sequence(row, self.vocab),
+                    spec.source,
+                    spec.smiles,
+                    spec.parents,
+                    spec.edit,
+                    spec.strength,
+                    spec.all_fragments,
+                )
+            )
         return output
 
     def _proposal_specs(self, count: int) -> List[RepairSpec]:
         elite = self.top_quantile()
-        specs: List[RepairSpec] = []
         if not elite:
-            return specs
-        for index in range(count):
-            if index % 2 == 0:
-                child = self.make_graph_offspring(elite)
-                if child is not None:
-                    specs.append(RepairSpec(child, "graph_ga_repair", 0.32 + 0.12 * self.rng.random(), True))
-            else:
-                parent = self.select_parent(elite)
-                strength = 0.42 + 0.28 * self.rng.random()
-                specs.append(RepairSpec(parent.smiles, "direct_diffusion", strength, False))
+            return []
+
+        graph_specs: List[RepairSpec] = []
+        direct_specs: List[RepairSpec] = []
+        for _ in range(count):
+            offspring = self.make_graph_offspring(elite)
+            if offspring is not None:
+                child, parents, edit = offspring
+                graph_specs.append(
+                    RepairSpec(
+                        child,
+                        "graph_ga_repair",
+                        0.32 + 0.12 * self.rng.random(),
+                        True,
+                        parents,
+                        edit,
+                    )
+                )
+            parent = self.select_parent(elite)
+            direct_specs.append(
+                RepairSpec(
+                    parent.smiles,
+                    "direct_diffusion",
+                    0.42 + 0.28 * self.rng.random(),
+                    False,
+                    (parent.smiles,),
+                    "fragment_remask",
+                )
+            )
+
+        # The first feedback batch retains the parent's equal interleaving.  As
+        # soon as paired offspring evidence exists, one Bayesian-bootstrap
+        # coefficient draw allocates this entire repair pass contextually.
+        ranks = self.empirical_ranks()
+        if not self.gain_models:
+            specs: List[RepairSpec] = []
+            graph_index = 0
+            direct_index = 0
+            for index in range(count):
+                if index % 2 == 0 and graph_index < len(graph_specs):
+                    specs.append(graph_specs[graph_index])
+                    graph_index += 1
+                elif direct_index < len(direct_specs):
+                    specs.append(direct_specs[direct_index])
+                    direct_index += 1
+                elif graph_index < len(graph_specs):
+                    specs.append(graph_specs[graph_index])
+                    graph_index += 1
+        else:
+            model_index = int(self.posterior_rng.integers(0, len(self.gain_models)))
+            candidates = graph_specs + direct_specs
+            scored: List[Tuple[float, float, int, RepairSpec]] = []
+            for index, spec in enumerate(candidates):
+                context = Candidate(
+                    spec.smiles,
+                    spec.source,
+                    spec.smiles,
+                    spec.parents,
+                    spec.edit,
+                    spec.strength,
+                    spec.all_fragments,
+                )
+                predictions = self._gain_predictions(context, ranks)
+                sampled_gain = float(predictions[model_index]) if len(predictions) else -1.0
+                scored.append(
+                    (sampled_gain, float(self.posterior_rng.random()), index, spec)
+                )
+            scored.sort(key=lambda row: (row[0], row[1]), reverse=True)
+            selected_indices: set = set()
+            minimum = max(1, count // 5)
+            for source in ("graph_ga_repair", "direct_diffusion"):
+                source_rows = [row for row in scored if row[3].source == source]
+                for row in source_rows[:minimum]:
+                    selected_indices.add(row[2])
+            for row in scored:
+                if len(selected_indices) >= count:
+                    break
+                selected_indices.add(row[2])
+            specs = [row[3] for row in scored if row[2] in selected_indices][:count]
+            self.rng.shuffle(specs)
+
+        allocation = collections.Counter(spec.source for spec in specs)
+        running = collections.Counter(self.last_spec_allocation)
+        running.update(allocation)
+        self.last_spec_allocation = dict(running)
         return specs
 
-    def _offer(self, pool: List[Tuple[str, str]], candidate: Optional[str], source: str) -> None:
+    def _offer(self, pool: List[Candidate], candidate: Candidate) -> None:
         self.generation_counter["raw"] += 1
-        if candidate is None:
+        if candidate.smiles is None:
             self.generation_counter["invalid"] += 1
             return
-        canonical = canonicalize(candidate)
+        canonical = canonicalize(candidate.smiles)
         if canonical is None:
             self.generation_counter["invalid"] += 1
             return
-        if canonical in self.seen or any(canonical == previous for previous, _ in pool):
+        if canonical in self.seen or any(canonical == previous.smiles for previous in pool):
             self.generation_counter["duplicate"] += 1
             return
-        pool.append((canonical, source))
+        pool.append(
+            Candidate(
+                canonical,
+                candidate.source,
+                candidate.seed_smiles,
+                candidate.parents,
+                candidate.edit,
+                candidate.strength,
+                candidate.all_fragments,
+            )
+        )
 
-    def _diverse_batch(self, pool: Sequence[Tuple[str, str]]) -> List[Tuple[str, str]]:
+    def _diverse_batch(self, pool: Sequence[Candidate]) -> List[Candidate]:
         remaining = list(pool)
-        selected: List[Tuple[str, str]] = []
+        selected: List[Candidate] = []
         selected_fps: List[Any] = []
         source_count: collections.Counter = collections.Counter()
+        ranks = self.empirical_ranks()
+        acquisition_active = bool(self.gain_models)
+        expected_improvement = {
+            candidate.smiles: self._candidate_expected_improvement(candidate, ranks)
+            if acquisition_active else 0.0
+            for candidate in remaining
+            if candidate.smiles is not None
+        }
+        primary_sources = {
+            candidate.source for candidate in remaining
+            if candidate.source in ("graph_ga_repair", "direct_diffusion")
+        }
         while remaining and len(selected) < BATCH_SIZE:
             best_index = 0
             best_value = -float("inf")
-            for index, (smiles, source) in enumerate(remaining):
-                fp = self.fingerprint(smiles)
-                similarity = max(DataStructs.BulkTanimotoSimilarity(fp, selected_fps)) if fp is not None and selected_fps else 0.0
-                balance = 0.12 if source_count[source] < (len(selected) + 1) / 2 else 0.0
-                value = (1.0 - similarity) + balance + self.rng.random() * 1e-5
+            missing_sources = {
+                source for source in primary_sources if source_count[source] == 0
+            }
+            slots_left = BATCH_SIZE - len(selected)
+            must_cover_source = bool(missing_sources) and slots_left <= len(missing_sources)
+            for index, candidate in enumerate(remaining):
+                if must_cover_source and candidate.source not in missing_sources:
+                    continue
+                fp = self.fingerprint(str(candidate.smiles))
+                similarity = (
+                    max(DataStructs.BulkTanimotoSimilarity(fp, selected_fps))
+                    if fp is not None and selected_fps else 0.0
+                )
+                if acquisition_active:
+                    novelty = max(0.05, 1.0 - similarity * similarity)
+                    value = math.log(
+                        max(1e-300, expected_improvement.get(candidate.smiles, 0.0))
+                    ) + math.log(novelty)
+                else:
+                    balance = (
+                        0.12
+                        if source_count[candidate.source] < (len(selected) + 1) / 2
+                        else 0.0
+                    )
+                    value = (1.0 - similarity) + balance
+                value += self.rng.random() * 1e-12
                 if value > best_value:
                     best_value = value
                     best_index = index
-            smiles, source = remaining.pop(best_index)
-            selected.append((smiles, source))
-            fp = self.fingerprint(smiles)
+            candidate = remaining.pop(best_index)
+            selected.append(candidate)
+            fp = self.fingerprint(str(candidate.smiles))
             if fp is not None:
                 selected_fps.append(fp)
-            source_count[source] += 1
+            source_count[candidate.source] += 1
+        if acquisition_active:
+            pool_values = list(expected_improvement.values())
+            selected_values = [
+                expected_improvement.get(candidate.smiles, 0.0) for candidate in selected
+            ]
+            pool_log_values = [math.log(max(1e-300, value)) for value in pool_values]
+            selected_log_values = [
+                math.log(max(1e-300, value)) for value in selected_values
+            ]
+            jlog(
+                {
+                    "event": "lineage_batch_acquisition",
+                    "round": self.round + 1,
+                    "records": len(self.lineage_records),
+                    "pool_log_ei_max": round(max(pool_log_values), 5)
+                    if pool_log_values else -690.0,
+                    "selected_log_ei_mean": round(float(np.mean(selected_log_values)), 5)
+                    if selected_log_values else -690.0,
+                    "sources": dict(source_count),
+                }
+            )
         return selected
 
     def _emergency_scaffolds(self, count: int) -> List[RepairSpec]:
@@ -962,12 +1409,22 @@ class HybridOptimizer:
             index += 1
             if canonical is None or canonical in self.seen:
                 continue
-            specs.append(RepairSpec(canonical, "constructed_repair", 0.12, True))
+            specs.append(
+                RepairSpec(
+                    canonical,
+                    "constructed_repair",
+                    0.12,
+                    True,
+                    (),
+                    "constructed_repair",
+                )
+            )
         return specs
 
     def propose(self) -> List[str]:
         began = time.monotonic()
-        pool: List[Tuple[str, str]] = []
+        pool: List[Candidate] = []
+        self.last_spec_allocation = {}
         passes = 0
         for _ in range(10):
             if len(pool) >= 32:
@@ -977,15 +1434,15 @@ class HybridOptimizer:
                 break
             repaired = self.repair_many(specs)
             passes += 1
-            for candidate, source in repaired:
-                self._offer(pool, candidate, source)
+            for candidate in repaired:
+                self._offer(pool, candidate)
             if self.elapsed() > 3300:
                 break
         if len(pool) < BATCH_SIZE:
             for _ in range(5):
                 repaired = self.repair_many(self._emergency_scaffolds(80))
-                for candidate, source in repaired:
-                    self._offer(pool, candidate, source)
+                for candidate in repaired:
+                    self._offer(pool, candidate)
                 if len(pool) >= BATCH_SIZE:
                     break
 
@@ -1000,15 +1457,31 @@ class HybridOptimizer:
             raw = ("C" * chain) + tail
             fallback_index += 1
             candidate = canonicalize(raw)
-            if candidate is None or candidate in self.seen or any(candidate == value for value, _ in chosen):
+            if (
+                candidate is None
+                or candidate in self.seen
+                or any(candidate == value.smiles for value in chosen)
+            ):
                 continue
-            chosen.append((candidate, "protocol_guard"))
+            chosen.append(
+                Candidate(
+                    candidate,
+                    "protocol_guard",
+                    candidate,
+                    (),
+                    "protocol_guard",
+                    0.0,
+                    True,
+                )
+            )
         if len(chosen) != BATCH_SIZE:
             raise RuntimeError("could not construct a complete valid batch")
 
-        for smiles, source in chosen:
+        for candidate in chosen:
+            smiles = str(candidate.smiles)
             self.seen.add(smiles)
-            self.emitted_source[smiles] = source
+            self.emitted_source[smiles] = candidate.source
+            self.emitted_lineage[smiles] = candidate
         self.generation_counter["emitted"] += len(chosen)
         jlog(
             {
@@ -1016,7 +1489,9 @@ class HybridOptimizer:
                 "round": self.round + 1,
                 "passes": passes,
                 "pool": len(pool),
-                "sources": dict(collections.Counter(source for _, source in chosen)),
+                "sources": dict(collections.Counter(value.source for value in chosen)),
+                "spec_sources": dict(self.last_spec_allocation),
+                "lineage_records": len(self.lineage_records),
                 "raw": int(self.generation_counter["raw"]),
                 "invalid": int(self.generation_counter["invalid"]),
                 "duplicate": int(self.generation_counter["duplicate"]),
@@ -1024,7 +1499,7 @@ class HybridOptimizer:
                 "batch_s": round(time.monotonic() - began, 2),
             }
         )
-        return [smiles for smiles, _ in chosen]
+        return [str(candidate.smiles) for candidate in chosen]
 
     def empirical_weights(self) -> Dict[str, float]:
         if not self.observations:
@@ -1126,12 +1601,31 @@ class HybridOptimizer:
             canonical = canonicalize(smiles)
             if canonical is None:
                 continue
+            was_known = canonical in self.by_smiles
             source = self.emitted_source.get(canonical, "feedback")
             self.add_observation(canonical, float(entry["score"]), source)
+            lineage = self.emitted_lineage.get(canonical)
+            if not was_known and lineage is not None:
+                parents = tuple(
+                    value for value in lineage.parents if value in self.by_smiles
+                )
+                if parents:
+                    self.lineage_records.append(
+                        LineageRecord(
+                            canonical,
+                            lineage.source,
+                            lineage.seed_smiles,
+                            parents,
+                            lineage.edit,
+                            lineage.strength,
+                            lineage.all_fragments,
+                        )
+                    )
         current_best = max((row.score for row in self.observations), default=previous_best)
         self.stagnation = self.stagnation + 1 if current_best <= previous_best else 0
         self.last_best = current_best
         self.round += 1
+        self._fit_gain_posterior()
         self.replay()
 
 
