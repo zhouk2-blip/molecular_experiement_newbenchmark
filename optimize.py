@@ -10,6 +10,7 @@ import random
 import sys
 from collections import Counter
 from pathlib import Path
+from statistics import NormalDist
 from typing import Any, Iterable
 
 import numpy as np
@@ -343,6 +344,48 @@ def feature_relevance(features: np.ndarray, targets: np.ndarray) -> np.ndarray:
     return relevance
 
 
+def rank_gaussian_warp(targets: np.ndarray) -> np.ndarray:
+    """Map scores to a Gaussian latent utility while preserving their order.
+
+    Average ranks make the transform deterministic and keep equal oracle scores
+    equal.  Mid-rank empirical probabilities remain strictly inside (0, 1), so
+    the probit is finite even for the incumbent in a small initial design.
+    """
+    values = np.asarray(targets, dtype=np.float64)
+    if values.ndim != 1 or len(values) == 0:
+        raise ValueError("BARK targets must be a non-empty vector")
+    if not np.isfinite(values).all():
+        raise ValueError("BARK targets must be finite")
+
+    order = np.argsort(values, kind="mergesort")
+    ranks = np.empty(len(values), dtype=np.float64)
+    start = 0
+    while start < len(values):
+        end = start + 1
+        value = values[int(order[start])]
+        while end < len(values) and values[int(order[end])] == value:
+            end += 1
+        # Sorted positions are zero based; this is the average one-based rank.
+        average_rank = 0.5 * ((start + 1) + end)
+        ranks[order[start:end]] = average_rank
+        start = end
+
+    probabilities = (ranks - 0.5) / len(values)
+    normal = NormalDist()
+    warped = np.fromiter(
+        (normal.inv_cdf(float(probability)) for probability in probabilities),
+        dtype=np.float64,
+        count=len(values),
+    )
+    # Average ranks are symmetric in the no-tie case, but explicit centering
+    # and scaling keep the BARK likelihood calibrated when scores are tied.
+    warped -= warped.mean()
+    scale = float(warped.std())
+    if scale > 1e-12:
+        warped /= scale
+    return warped
+
+
 def build_tree_bank(
     features: np.ndarray, targets: np.ndarray, rng: np.random.Generator, size: int = 48
 ) -> list[Tree]:
@@ -437,9 +480,12 @@ class BarkPosterior:
         features[:, FRAGMENT_DIM:] = (
             features[:, FRAGMENT_DIM:] - result.descriptor_mean
         ) / result.descriptor_scale
-        result.target_mean = float(targets.mean())
-        result.target_scale = max(float(targets.std()), 0.05)
-        standardized_y = (targets - result.target_mean) / result.target_scale
+        # BARK models a latent rank utility rather than the raw PMO score.  The
+        # maximizer is unchanged, while every observation contributes bounded
+        # evidence to feature relevance and the tree-posterior likelihood.
+        standardized_y = rank_gaussian_warp(targets)
+        result.target_mean = float(standardized_y.mean())
+        result.target_scale = max(float(standardized_y.std()), 1e-12)
         result.best_standardized = float(standardized_y.max())
 
         result.trees = build_tree_bank(features, standardized_y, rng)
@@ -517,7 +563,7 @@ class BarkPosterior:
         candidate_leaf_ids = np.stack(
             [leaf_ids(tree, features) for tree in self.trees], axis=0
         )
-        probabilities: list[torch.Tensor] = []
+        log_probabilities: list[torch.Tensor] = []
         for forest, chol, alpha in self.samples:
             cross = np.zeros((len(features), self.train_leaf_ids.shape[1]), dtype=np.float64)
             for tree_index in forest:
@@ -531,10 +577,15 @@ class BarkPosterior:
             solved = torch.linalg.solve_triangular(chol, kernel.T, upper=False)
             variance = (1.0 - solved.square().sum(dim=0)).clamp_min(1e-8)
             z_value = (mean - self.best_standardized - 0.01) / variance.sqrt()
-            probability = 0.5 * (1.0 + torch.erf(z_value / math.sqrt(2.0)))
-            probabilities.append(probability.clamp(1e-12, 1.0))
-        averaged = torch.stack(probabilities).mean(dim=0)
-        return averaged.log().cpu().numpy()
+            # log_ndtr retains ordering in extreme Gaussian tails where
+            # 0.5 * (1 + erf(.)) rounds to zero.  logsumexp then computes the
+            # exact log of the posterior-average PI without a clipping floor.
+            log_probabilities.append(torch.special.log_ndtr(z_value))
+        stacked = torch.stack(log_probabilities)
+        log_average = torch.logsumexp(stacked, dim=0) - math.log(
+            len(log_probabilities)
+        )
+        return log_average.cpu().numpy()
 
 
 class CowboysOptimizer:
