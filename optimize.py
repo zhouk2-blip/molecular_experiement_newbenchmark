@@ -22,11 +22,11 @@ Method (InVirtuoGen family, arXiv:2509.26405 / github.com/invirtuolabs/InVirtuoG
   (the fraction of positions still holding source noise stays ``1 - t``), so a
   partially re-noised elite is a genuine ``x_t`` of that elite, and the final
   step re-refines every position at once.
-* Proposal .......... each candidate is produced by partially RE-NOISING an
-  already-scored elite back to flow time ``t`` and then re-refining ALL token
-  positions simultaneously.  ``t`` is the continuous, scale-free
-  exploration-radius dial (small ``t`` -> de novo, large ``t`` -> tight analog);
-  it replaces every absolute score threshold.  A second proposal channel is
+* Proposal .......... the principal channels produce candidates by partially
+  RE-NOISING an already-scored elite back to flow time ``t`` and then
+  re-refining ALL token positions simultaneously.  ``t`` is the continuous,
+  scale-free exploration-radius dial (small ``t`` -> de novo, large ``t`` ->
+  tight analog); it replaces every absolute score threshold.  A second proposal channel is
   TOPOLOGY-AWARE core-constrained conditioning: the clamp is a *connected*
   subgraph of the labeled top scorers -- the maximum common substructure of the
   distinguished elites when at least two of them exist, otherwise a random
@@ -38,7 +38,12 @@ Method (InVirtuoGen family, arXiv:2509.26405 / github.com/invirtuolabs/InVirtuoG
   candidate is verified against the core substructure derived from the same
   labeled observations before it enters the batch, and candidates that lost the
   core are deferred rather than discarded.  A third channel draws
-  unconditionally from the prior with corpus length diversity.
+  unconditionally from the prior with corpus length diversity.  A normal-path
+  elite crossover channel independently chooses two DISTINCT parents by their
+  true-score ranks, cuts each at a BRICS attachment, and reconnects compatible
+  whole components across parents.  These task-local children augment rather
+  than replace the flow pool and enter the same validation, novelty, and
+  acquisition funnel.
 * Feedback .......... after every accepted batch the flow denoiser is fine-tuned
   with scale-free quantile-rank advantages (no raw score magnitude, no absolute
   epsilon) plus an unlabeled-corpus anchor term that keeps the generator on the
@@ -56,9 +61,10 @@ Method (InVirtuoGen family, arXiv:2509.26405 / github.com/invirtuolabs/InVirtuoG
   which of its generated molecules are evaluated.
 * Fallback .......... if the flow cannot fill a batch, the bounded fallback is
   prior sampling from the same flow at a raised temperature; the last resort is
-  attachment-typed recombination of fragments taken from the scored molecules,
+  attachment-arity recombination of fragments taken from the scored molecules,
   which stays inside the same fragment representation and never reranks corpus
-  rows.
+  rows.  This last resort remains separate from the normal attachment-typed,
+  distinct-parent crossover channel.
 
 Generation accounting: ``raw_generated`` counts every candidate that entered the
 local validation funnel and equals ``local_invalid + within_batch_duplicate +
@@ -121,6 +127,9 @@ MAX_PRIMARY_PASSES = 6
 MAX_FALLBACK_PASSES = 4
 MAX_RECOMBINATIONS = 400
 PRESCREEN_POOL = 64             # broad flow pool ranked before ten oracle calls
+CROSSOVER_TARGET = 24           # normal-path multi-parent additions to that pool
+MAX_CROSSOVER_ATTEMPTS = 240    # bounded attempts to obtain the additions
+CROSSOVER_MIN_HEAVY = 2         # reject trivial one-heavy-atom cut components
 GP_NOISE = 0.10                 # observation variance in standardized-score space
 GP_JITTER = 1e-6
 GP_FINGERPRINTS = ("ecfp", "fcfp", "rdk", "atom_pair", "torsion", "maccs")
@@ -129,6 +138,15 @@ DUMMY_RE = re.compile(r"\[(\d+)\*\]")
 LAST_RESORT_TAILS = ("O", "N", "OC", "C(=O)O", "C(=O)N", "OCC", "S", "F",
                      "c1ccccc1", "C1CCCCC1", "c1ccncc1", "C#N")
 FALLBACK_SOURCES = ("fallback", "recombination", "last_resort", "repeat")
+BRICS_COMPATIBLE_PORTS = frozenset(
+    (left, right)
+    for group in BRICS.reactionDefs
+    for left, right, _bond in group
+) | frozenset(
+    (right, left)
+    for group in BRICS.reactionDefs
+    for left, right, _bond in group
+)
 
 
 def log(msg: str) -> None:
@@ -542,6 +560,74 @@ def recombine_fragments(pool1: Sequence[str], pool2: Sequence[str],
     return bridge_fragments(pieces)
 
 
+def typed_brics_cut_fragments(smiles: str) -> List[Tuple[str, str, int]]:
+    """Whole components exposed by each single BRICS cut.
+
+    Each returned row is ``(fragment_smiles, endpoint_environment, heavy_atoms)``.
+    The dummy is labelled ``[1*]`` only as a temporary edge identifier; the
+    BRICS endpoint environment is carried separately and is checked before two
+    components from distinct scored parents may be joined.
+    """
+    mol = Chem.MolFromSmiles(smiles)
+    if mol is None:
+        return []
+    rows: Dict[Tuple[str, str], Tuple[str, str, int]] = {}
+    try:
+        bonds = list(BRICS.FindBRICSBonds(mol))
+    except Exception:
+        return []
+    for (left_atom, right_atom), (left_type, right_type) in bonds:
+        bond = mol.GetBondBetweenAtoms(int(left_atom), int(right_atom))
+        if bond is None:
+            continue
+        try:
+            broken = Chem.FragmentOnBonds(
+                mol, [bond.GetIdx()], addDummies=True, dummyLabels=[(1, 1)]
+            )
+            atom_maps: List[Tuple[int, ...]] = []
+            pieces = Chem.GetMolFrags(
+                broken,
+                asMols=True,
+                sanitizeFrags=True,
+                fragsMolAtomMapping=atom_maps,
+            )
+        except Exception:
+            continue
+        if len(pieces) != 2 or len(atom_maps) != 2:
+            continue
+        for piece, atom_map in zip(pieces, atom_maps):
+            owns_left = int(left_atom) in atom_map
+            owns_right = int(right_atom) in atom_map
+            if owns_left == owns_right:
+                continue
+            endpoint = str(left_type if owns_left else right_type)
+            heavy = int(piece.GetNumHeavyAtoms())
+            if heavy < CROSSOVER_MIN_HEAVY:
+                continue
+            try:
+                text = Chem.MolToSmiles(
+                    piece, canonical=True, isomericSmiles=True
+                )
+            except Exception:
+                continue
+            if len(DUMMY_RE.findall(text)) != 1:
+                continue
+            text = DUMMY_RE.sub("[1*]", text)
+            rows[(text, endpoint)] = (text, endpoint, heavy)
+    return sorted(rows.values(), key=lambda row: (row[1], -row[2], row[0]))
+
+
+def typed_fragment_crossover(
+    left: Tuple[str, str, int], right: Tuple[str, str, int]
+) -> Optional[str]:
+    """Reconnect compatible whole components from two different parents."""
+    if (left[1], right[1]) not in BRICS_COMPATIBLE_PORTS:
+        return None
+    return bridge_fragments(
+        [DUMMY_RE.sub("[1*]", left[0]), DUMMY_RE.sub("[1*]", right[0])]
+    )
+
+
 # ---------------------------------------------------------------------------
 # corpus preprocessing helpers (module level so that fork workers can see them)
 # ---------------------------------------------------------------------------
@@ -947,6 +1033,9 @@ class Optimizer:
         self.device_name = device
         self.seed = seed
         self.rng = random.Random(seed)
+        # Keep crossover draws reproducible without perturbing the inherited
+        # flow/fine-tuning RNG stream merely because an extra pool channel exists.
+        self.crossover_rng = random.Random(seed * 1000003 + 1789)
         self.np_rng = np.random.default_rng(seed)
 
         self.vocab: Optional[Vocab] = None
@@ -1032,6 +1121,9 @@ class Optimizer:
         self.mol_cache: Dict[str, Any] = {}
         self.bond_cache: Dict[str, List[Any]] = {}
         self.block_cache: Dict[str, Any] = {}
+        self.crossover_fragment_cache: Dict[
+            str, List[Tuple[str, str, int]]
+        ] = {}
         self._mcs_key: Tuple[str, ...] = ()
         self._mcs_query = None
         self.cum: collections.Counter = collections.Counter()
@@ -1516,6 +1608,98 @@ class Optimizer:
                     pool2.append(key)
         return pool1, pool2
 
+    def crossover_fragments(
+        self, observation: Observation
+    ) -> List[Tuple[str, str, int]]:
+        """Cached attachment-typed whole components of one scored parent."""
+        if observation.smiles not in self.crossover_fragment_cache:
+            self.crossover_fragment_cache[observation.smiles] = \
+                typed_brics_cut_fragments(observation.smiles)
+        return self.crossover_fragment_cache[observation.smiles]
+
+    def crossover_parent_pairs(
+        self, elites: List[Observation]
+    ) -> List[Dict[str, Any]]:
+        """Compatible DISTINCT elite pairs weighted only by true-score rank.
+
+        Parent ranks come directly from ``regime``'s task-local labeled ordering.
+        Molecular fingerprints and the GP never choose parents here; the unchanged
+        critic remains downstream and decides whether any child earns an oracle
+        call when it competes with the inherited flow channels.
+        """
+        bank: List[Dict[str, Any]] = []
+        for rank, observation in enumerate(elites):
+            fragments = self.crossover_fragments(observation)
+            if not fragments:
+                continue
+            by_port: Dict[str, List[Tuple[str, str, int]]] = \
+                collections.defaultdict(list)
+            for fragment in fragments:
+                by_port[fragment[1]].append(fragment)
+            if by_port:
+                bank.append({
+                    "observation": observation,
+                    "rank": rank,
+                    "by_port": dict(by_port),
+                })
+
+        pairs: List[Dict[str, Any]] = []
+        for left_pos, left in enumerate(bank):
+            for right in bank[left_pos + 1:]:
+                # Iterating sorted keys makes the candidate plan independent of
+                # dictionary insertion details; sampling itself uses the seeded
+                # crossover RNG.
+                port_pairs = [
+                    (left_port, right_port)
+                    for left_port in sorted(left["by_port"])
+                    for right_port in sorted(right["by_port"])
+                    if (left_port, right_port) in BRICS_COMPATIBLE_PORTS
+                ]
+                if not port_pairs:
+                    continue
+                left_rank = int(left["rank"])
+                right_rank = int(right["rank"])
+                # Rank decay uses genuine oracle ordering but remains scale-free.
+                # This is the product of the inherited 1/(rank+1) parent
+                # probabilities, conditioned on drawing two distinct parents
+                # with at least one compatible pair of attachment environments.
+                weight = 1.0 / float(
+                    (left_rank + 1) * (right_rank + 1)
+                )
+                pairs.append({
+                    "left": left,
+                    "right": right,
+                    "port_pairs": port_pairs,
+                    "weight": weight,
+                })
+        return pairs
+
+    def crossover_child(
+        self, parent_pairs: List[Dict[str, Any]]
+    ) -> Tuple[
+        Optional[str], Optional[Tuple[str, str]], Optional[Tuple[int, int]]
+    ]:
+        """Draw one typed whole-fragment child from a ranked distinct-parent pair."""
+        if not parent_pairs:
+            return None, None, None
+        plan = self.crossover_rng.choices(
+            parent_pairs,
+            weights=[float(row["weight"]) for row in parent_pairs],
+            k=1,
+        )[0]
+        left = plan["left"]
+        right = plan["right"]
+        left_port, right_port = self.crossover_rng.choice(plan["port_pairs"])
+        left_fragment = self.crossover_rng.choice(left["by_port"][left_port])
+        right_fragment = self.crossover_rng.choice(right["by_port"][right_port])
+        child = typed_fragment_crossover(left_fragment, right_fragment)
+        parents = (
+            left["observation"].smiles,
+            right["observation"].smiles,
+        )
+        ranks = (int(left["rank"]), int(right["rank"]))
+        return child, parents, ranks
+
     # -- t schedule --------------------------------------------------------
 
     def t_window(self) -> Tuple[float, float]:
@@ -1802,7 +1986,33 @@ class Optimizer:
             if self.elapsed() > 3400:
                 break
 
-        # method-compatible last resort: attachment-typed recombination of the
+        # Normal-path multi-parent augmentation.  The inherited flow receives
+        # its full PRESCREEN_POOL capacity first, so this channel does not
+        # silently replace prior, re-noising, or constrained proposals.  Every
+        # child uses two distinct task-local scored elites selected by true-score
+        # rank, and only BRICS-compatible endpoint environments may be joined.
+        flow_pool_size = len(pool)
+        crossover_attempts = 0
+        crossover_added = 0
+        crossover_pairs_used: set = set()
+        crossover_ranks: List[int] = []
+        parent_pairs: List[Dict[str, Any]] = []
+        if regime in ("dense", "gated") and len(elites) >= 2:
+            parent_pairs = self.crossover_parent_pairs(elites)
+        while (parent_pairs and crossover_added < CROSSOVER_TARGET
+               and crossover_attempts < MAX_CROSSOVER_ATTEMPTS):
+            crossover_attempts += 1
+            child, parents, ranks = self.crossover_child(parent_pairs)
+            if parents is not None:
+                crossover_pairs_used.add(parents)
+            before = len(pool)
+            offer(child, "crossover", False, SIM_CAP)
+            if len(pool) > before:
+                crossover_added += 1
+                if ranks is not None:
+                    crossover_ranks.extend(ranks)
+
+        # method-compatible last resort: attachment-arity recombination of the
         # fragments carried by the scored molecules (same fragment representation,
         # constructed, never a corpus row).
         recombinations = 0
@@ -1863,6 +2073,9 @@ class Optimizer:
         }
         for key, value in record.items():
             self.cum[key] += value
+        self.cum["crossover_attempts"] += int(crossover_attempts)
+        self.cum["crossover_added"] += int(crossover_added)
+        self.cum["crossover_selected"] += int(sources.get("crossover", 0))
         self.batch_index += 1
         self.dup_rate = (st["previously_seen"] + st["within_batch"]) / max(1, st["raw"])
         self.optimizer_seconds += time.monotonic() - t_begin
@@ -1875,6 +2088,21 @@ class Optimizer:
             "primary_passes": passes,
             "fallback_passes": fb_passes,
             "recombinations": int(recombinations),
+            "flow_prescreen_pool": int(flow_pool_size),
+            "crossover_target": int(CROSSOVER_TARGET if parent_pairs else 0),
+            "crossover_eligible_parent_pairs": int(len(parent_pairs)),
+            "crossover_parent_pairs_used": int(len(crossover_pairs_used)),
+            "crossover_attempts": int(crossover_attempts),
+            "crossover_added": int(crossover_added),
+            "crossover_selected": int(sources.get("crossover", 0)),
+            "crossover_mean_parent_rank": round(
+                sum(crossover_ranks) / max(1, len(crossover_ranks)), 3
+            ),
+            "crossover_cumulative": {
+                "attempts": int(self.cum["crossover_attempts"]),
+                "added": int(self.cum["crossover_added"]),
+                "selected": int(self.cum["crossover_selected"]),
+            },
             "core_specs": int(st["core_specs"]),
             "core_kept": int(st["core_kept"]),
             "core_rejected": int(st["core_rejected"]),
