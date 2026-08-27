@@ -418,6 +418,7 @@ class GINEConv(nn.Module):
         edge_embedding = edge_embedding + self.edge_direction_embedding(
             all_attributes[:, 1]
         )
+        edge_embedding = edge_embedding.to(dtype=hidden.dtype)
         messages = hidden[all_edges[0]] + edge_embedding
         aggregated = torch.zeros_like(hidden)
         aggregated.index_add_(0, all_edges[1], messages)
