@@ -330,7 +330,7 @@ def canonical_molecule(smiles: str | None) -> tuple[str, Chem.Mol] | None:
     if molecule is None:
         return None
     heavy_atoms = molecule.GetNumHeavyAtoms()
-    if not 3 <= heavy_atoms <= 72:
+    if not 3 <= heavy_atoms <= 40:
         return None
     if abs(Chem.GetFormalCharge(molecule)) > 2:
         return None
@@ -559,6 +559,7 @@ class AdaptiveCowboys:
             len(FINGERPRINT_NAMES), -math.log(len(FINGERPRINT_NAMES)), dtype=np.float64
         )
         self.models: list[ExactTanimotoGP] = []
+        self.candidate_score_cache: dict[str, float] = {}
         self.pending_predictions: dict[str, np.ndarray] = {}
         self.pending_batch: set[str] = set()
         self.batch_number = 0
@@ -575,6 +576,9 @@ class AdaptiveCowboys:
         for features in feature_views:
             tensor = torch.as_tensor(features, dtype=torch.float32, device=self.device)
             self.models.append(ExactTanimotoGP(tensor, targets))
+        # The surrogate changes only after an observed batch. Avoid repeating
+        # the same six-GP prediction for decoder states revisited within pCN.
+        self.candidate_score_cache = {}
 
     def score_candidates(
         self, candidates: Sequence[str]
@@ -626,12 +630,13 @@ class AdaptiveCowboys:
 
     def score_chain_states(self, states: Sequence[str | None]) -> np.ndarray:
         unique = sorted({item for item in states if item is not None})
-        score_by_smiles: dict[str, float] = {}
-        if unique:
-            scores, _, _ = self.score_candidates(unique)
-            score_by_smiles = dict(zip(unique, scores.tolist()))
+        missing = [item for item in unique if item not in self.candidate_score_cache]
+        if missing:
+            scores, _, _ = self.score_candidates(missing)
+            self.candidate_score_cache.update(zip(missing, scores.tolist()))
         return np.asarray(
-            [score_by_smiles.get(item, -60.0) for item in states], dtype=np.float64
+            [self.candidate_score_cache.get(item, -60.0) for item in states],
+            dtype=np.float64,
         )
 
     def pcn_pool(self) -> dict[str, float]:
@@ -782,11 +787,12 @@ class AdaptiveCowboys:
         for record in accepted:
             if not isinstance(record, dict):
                 raise ValueError("accepted records must be objects")
+            submitted = str(record.get("smiles", ""))
             canonical = str(record.get("canonical_smiles", ""))
             score = float(record["score"])
-            if canonical not in self.pending_batch:
+            if submitted not in self.pending_batch:
                 raise ValueError("an accepted molecule was not in the pending batch")
-            predictive = self.pending_predictions.get(canonical)
+            predictive = self.pending_predictions.get(submitted)
             if predictive is None:
                 raise ValueError("missing a pending GP prediction")
             means = predictive[:, 0]
@@ -808,6 +814,7 @@ class AdaptiveCowboys:
             for canonical, score in new_observations:
                 self.smiles.append(canonical)
                 self.scores.append(score)
+                self.seen.add(canonical)
                 self.fingerprinter.one(canonical)
 
         self.pending_predictions = {}
