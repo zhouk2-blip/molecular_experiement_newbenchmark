@@ -9,8 +9,9 @@ import math
 import random
 import sys
 from collections import Counter
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any, Iterable, Sequence
 
 import numpy as np
 import selfies as sf
@@ -30,6 +31,16 @@ UNK = "<unk>"
 FRAGMENT_DIM = 256
 DESCRIPTOR_DIM = 12
 INELIGIBLE_LOG_TARGET = -math.inf
+PROPOSAL_BATCH_SIZE = 10
+BATCH_PCN_CHAINS = 4
+BATCH_PCN_STEPS = 42
+DECODER_DRAWS = 4
+DECODER_TEMPERATURE = 0.85
+SCOUT_POOL_TARGET = 48
+SCOUT_POOL_ROUNDS = 6
+SCOUT_ROUND_SIZE = 160
+INITIAL_BATCH_TRIALS = 8
+MAX_VALUE_SAMPLES = 5
 
 
 def diagnostic(message: str) -> None:
@@ -329,6 +340,33 @@ def molecule_features(molecule: Chem.Mol) -> np.ndarray:
     return values
 
 
+@dataclass(frozen=True)
+class LatentScout:
+    """One valid, unseen canonical decoder output tied to its latent."""
+
+    latent: torch.Tensor
+    smiles: str
+    features: np.ndarray
+
+
+@dataclass(frozen=True)
+class DecoderOutcome:
+    """One canonical, candidate-valid draw from a decoder coordinate."""
+
+    smiles: str
+    features: np.ndarray
+
+
+@dataclass
+class CoordinateBatchState:
+    """Persistent ten-coordinate latent state and its fixed MC supports."""
+
+    latents: torch.Tensor
+    smiles: list[str]
+    features: np.ndarray
+    decoder_supports: list[list[DecoderOutcome]]
+
+
 # A tree is either None (a leaf) or (feature, threshold, left, right).
 Tree = Any
 
@@ -448,6 +486,8 @@ class BarkPosterior:
         self.target_mean = 0.0
         self.target_scale = 1.0
         self.best_target = 0.0
+        self.best_standardized = 0.0
+        self.noise = 0.05
         self.device = torch.device("cpu")
 
     @classmethod
@@ -471,6 +511,9 @@ class BarkPosterior:
         result.target_scale = max(float(targets.std()), 0.05)
         standardized_y = (targets - result.target_mean) / result.target_scale
         result.best_target = float(targets.max())
+        result.best_standardized = (
+            result.best_target - result.target_mean
+        ) / result.target_scale
 
         result.trees = build_tree_bank(features, standardized_y, rng)
         result.train_leaf_ids = np.stack(
@@ -481,6 +524,7 @@ class BarkPosterior:
         y_tensor = torch.as_tensor(standardized_y, dtype=torch.float64, device=device)[:, None]
         identity = torch.eye(len(targets), dtype=torch.float64, device=device)
         noise = 0.03 + 0.20 / max(len(targets), 10)
+        result.noise = noise
 
         def factor(gram: torch.Tensor) -> tuple[float, torch.Tensor, torch.Tensor]:
             jitter = noise
@@ -540,6 +584,68 @@ class BarkPosterior:
         ) / self.descriptor_scale
         return features
 
+    def standardized_posterior_moments(
+        self, raw_features: np.ndarray
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Moment-match the fully Bayesian BARK posterior at joint queries.
+
+        LogPI below continues to average the five sampled posteriors in the
+        log domain.  The joint moment match is used only by the conditional
+        GIBBON contribution, where both within-forest correlation and
+        between-forest structure uncertainty must remain visible.
+        """
+        if self.train_leaf_ids is None or not self.samples:
+            raise RuntimeError("BARK posterior is not fitted")
+        features = self.normalize_features(raw_features)
+        candidate_leaf_ids = np.stack(
+            [leaf_ids(tree, features) for tree in self.trees], axis=0
+        )
+        sample_means: list[torch.Tensor] = []
+        sample_covariances: list[torch.Tensor] = []
+        query_count = len(features)
+        for forest, chol, alpha in self.samples:
+            cross = np.zeros(
+                (query_count, self.train_leaf_ids.shape[1]), dtype=np.float64
+            )
+            query_gram = np.zeros((query_count, query_count), dtype=np.float64)
+            for tree_index in forest:
+                tree_leaves = candidate_leaf_ids[int(tree_index)]
+                cross += (
+                    tree_leaves[:, None]
+                    == self.train_leaf_ids[int(tree_index), None, :]
+                )
+                query_gram += tree_leaves[:, None] == tree_leaves[None, :]
+            cross /= len(forest)
+            query_gram /= len(forest)
+            kernel = torch.as_tensor(
+                cross, dtype=torch.float64, device=self.device
+            )
+            prior = torch.as_tensor(
+                query_gram, dtype=torch.float64, device=self.device
+            )
+            mean = (kernel @ alpha).squeeze(1)
+            solved = torch.linalg.solve_triangular(chol, kernel.T, upper=False)
+            covariance = prior - solved.T @ solved
+            covariance = 0.5 * (covariance + covariance.T)
+            sample_means.append(mean)
+            sample_covariances.append(covariance)
+
+        means = torch.stack(sample_means)
+        mean = means.mean(dim=0)
+        second_moment = torch.stack(
+            [
+                covariance + sample_mean[:, None] * sample_mean[None, :]
+                for sample_mean, covariance in zip(means, sample_covariances)
+            ]
+        ).mean(dim=0)
+        covariance = second_moment - mean[:, None] * mean[None, :]
+        covariance = 0.5 * (covariance + covariance.T)
+        diagonal = torch.diagonal(covariance)
+        covariance = covariance - torch.diag(diagonal) + torch.diag(
+            diagonal.clamp_min(1e-9)
+        )
+        return mean.cpu().numpy(), covariance.cpu().numpy()
+
     def log_probability_of_improvement(self, raw_features: np.ndarray) -> np.ndarray:
         if self.train_leaf_ids is None or not self.samples:
             raise RuntimeError("BARK posterior is not fitted")
@@ -574,7 +680,177 @@ class BarkPosterior:
         return posterior_log_pi.cpu().numpy()
 
 
-class CowboysOptimizer:
+def stable_log_ndtr(values: np.ndarray) -> np.ndarray:
+    """Numerically stable standard-normal log CDF without probability floors."""
+    array = np.asarray(values, dtype=np.float64)
+    output = np.empty_like(array)
+    for index, raw_value in enumerate(array.flat):
+        value = float(raw_value)
+        if value >= -10.0:
+            output.flat[index] = math.log(
+                0.5 * math.erfc(-value / math.sqrt(2.0))
+            )
+            continue
+        inverse_square = 1.0 / (value * value)
+        correction = (
+            1.0
+            - inverse_square
+            + 3.0 * inverse_square**2
+            - 15.0 * inverse_square**3
+            + 105.0 * inverse_square**4
+        )
+        output.flat[index] = (
+            -0.5 * value * value
+            - math.log(-value)
+            - 0.5 * math.log(2.0 * math.pi)
+            + math.log(max(correction, 1e-12))
+        )
+    return output
+
+
+def numpy_logsumexp(values: np.ndarray) -> float:
+    """Scalar log-sum-exp that preserves an all-ineligible negative infinity."""
+    array = np.asarray(values, dtype=np.float64)
+    if not len(array):
+        return -math.inf
+    maximum = float(np.max(array))
+    if not math.isfinite(maximum):
+        return maximum
+    return maximum + math.log(float(np.exp(array - maximum).sum()))
+
+
+def gumbel_quantile(probability: float) -> float:
+    return -math.log(-math.log(probability))
+
+
+def sample_bark_maxima(
+    posterior: BarkPosterior,
+    scout_features: np.ndarray,
+    rng: np.random.Generator,
+) -> np.ndarray:
+    """Draw five max-value samples from BARK's scout-posterior marginals."""
+    means, covariance = posterior.standardized_posterior_moments(scout_features)
+    deviations = np.sqrt(np.maximum(np.diag(covariance), 1e-9))
+
+    def log_max_cdf(value: float) -> float:
+        standardized = (value - means) / deviations
+        return float(stable_log_ndtr(standardized).sum())
+
+    def solve_quantile(probability: float) -> float:
+        target = math.log(probability)
+        lower = min(
+            float(np.min(means - 8.0 * deviations)),
+            posterior.best_standardized - 8.0,
+        )
+        upper = max(
+            float(np.max(means + 8.0 * deviations)),
+            posterior.best_standardized + 8.0,
+        )
+        for _ in range(72):
+            midpoint = 0.5 * (lower + upper)
+            if log_max_cdf(midpoint) < target:
+                lower = midpoint
+            else:
+                upper = midpoint
+        return 0.5 * (lower + upper)
+
+    q25 = solve_quantile(0.25)
+    q75 = solve_quantile(0.75)
+    denominator = gumbel_quantile(0.75) - gumbel_quantile(0.25)
+    scale = max((q75 - q25) / denominator, 0.02)
+    location = q25 - scale * gumbel_quantile(0.25)
+    uniforms = np.clip(rng.random(MAX_VALUE_SAMPLES), 1e-9, 1.0 - 1e-9)
+    samples = location - scale * np.log(-np.log(uniforms))
+    return np.maximum(samples, posterior.best_standardized + 1e-4)
+
+
+class BarkBatchInformation:
+    """Conditional max-value information and correlation under BARK."""
+
+    def __init__(
+        self, posterior: BarkPosterior, maximum_samples: np.ndarray
+    ) -> None:
+        if len(maximum_samples) != MAX_VALUE_SAMPLES:
+            raise ValueError("BARK batch information requires five maxima")
+        self.posterior = posterior
+        self.maximum_samples = np.asarray(maximum_samples, dtype=np.float64)
+
+    @staticmethod
+    def _correlation_log_determinant(correlation: np.ndarray) -> float:
+        sign, log_determinant = np.linalg.slogdet(
+            correlation + 1e-9 * np.eye(len(correlation), dtype=np.float64)
+        )
+        if sign > 0 and math.isfinite(float(log_determinant)):
+            return float(log_determinant)
+        eigenvalues = np.linalg.eigvalsh(correlation)
+        return float(np.log(np.maximum(eigenvalues, 1e-12)).sum())
+
+    def _components(
+        self, features: np.ndarray
+    ) -> tuple[np.ndarray, np.ndarray]:
+        means, latent_covariance = self.posterior.standardized_posterior_moments(
+            features
+        )
+        latent_variances = np.maximum(np.diag(latent_covariance), 1e-9)
+        observation_covariance = latent_covariance + self.posterior.noise * np.eye(
+            len(features), dtype=np.float64
+        )
+        observation_variances = np.maximum(
+            np.diag(observation_covariance), 1e-12
+        )
+        scales = np.sqrt(observation_variances)
+        correlation = observation_covariance / np.outer(scales, scales)
+        correlation = 0.5 * (correlation + correlation.T)
+        np.fill_diagonal(correlation, 1.0)
+
+        latent_deviations = np.sqrt(latent_variances)
+        rho_squared = np.clip(
+            latent_variances / observation_variances, 0.0, 1.0 - 1e-10
+        )
+        gamma = (
+            self.maximum_samples[:, None] - means[None, :]
+        ) / latent_deviations[None, :]
+        gamma = np.clip(gamma, -10.0, 12.0)
+        log_phi = -0.5 * np.square(gamma) - 0.5 * math.log(2.0 * math.pi)
+        mills_ratio = np.exp(
+            np.clip(log_phi - stable_log_ndtr(gamma), -30.0, 30.0)
+        )
+        entropy_fraction = 1.0 - rho_squared[None, :] * mills_ratio * (
+            gamma + mills_ratio
+        )
+        entropy_fraction = np.clip(entropy_fraction, 1e-12, 1.0)
+        point_information = -0.5 * np.log(entropy_fraction).mean(axis=0)
+        return point_information, correlation
+
+    def score(self, features: np.ndarray) -> float:
+        point_information, correlation = self._components(features)
+        return float(point_information.sum()) + 0.5 * (
+            self._correlation_log_determinant(correlation)
+        )
+
+    def conditional_contributions(
+        self, context_features: np.ndarray, candidate_features: np.ndarray
+    ) -> np.ndarray:
+        """Information gained by each candidate conditional on nine calls."""
+        combined = np.concatenate((context_features, candidate_features), axis=0)
+        point_information, correlation = self._components(combined)
+        context_size = len(context_features)
+        context_log_determinant = self._correlation_log_determinant(
+            correlation[:context_size, :context_size]
+        )
+        contributions = np.empty(len(candidate_features), dtype=np.float64)
+        context_indices = list(range(context_size))
+        for row in range(len(candidate_features)):
+            indices = [*context_indices, context_size + row]
+            joint = correlation[np.ix_(indices, indices)]
+            contributions[row] = point_information[context_size + row] + 0.5 * (
+                self._correlation_log_determinant(joint)
+                - context_log_determinant
+            )
+        return contributions
+
+
+class IndependentCowboysOptimizer:
     def __init__(self, artifact_dir: Path, device: torch.device, seed: int) -> None:
         payload = torch.load(
             artifact_dir / "selfies_vae.pt", map_location=device, weights_only=False
@@ -938,6 +1214,526 @@ class CowboysOptimizer:
             f"pCN labels={len(self.history_scores)} unique_trace={len(records)} "
             f"accepted={accepted_total} elite_rejuvenation={rejuvenation_accepts} "
             f"extension_rounds={rejuvenation_round} best={max(self.history_scores):.6f}"
+        )
+        return chosen
+
+
+class CowboysOptimizer(IndependentCowboysOptimizer):
+    """Tail-resolved BARK tilted persistent decoder-marginalized batches."""
+
+    def __init__(self, artifact_dir: Path, device: torch.device, seed: int) -> None:
+        super().__init__(artifact_dir, device, seed)
+        self.batch_states: list[CoordinateBatchState] = []
+        self.batch_betas = np.empty(
+            (0, PROPOSAL_BATCH_SIZE), dtype=np.float64
+        )
+        self.generation_totals: Counter[str] = Counter()
+
+    def posterior_log_pi(self, features: np.ndarray) -> np.ndarray:
+        if self.posterior is None:
+            raise RuntimeError("surrogate is not fitted")
+        return self.posterior.log_probability_of_improvement(features)
+
+    def batch_log_target(
+        self, information: BarkBatchInformation, features: np.ndarray
+    ) -> float:
+        return float(
+            self.posterior_log_pi(features).sum() + information.score(features)
+        )
+
+    def generated_scout_pool(
+        self, elite_latents: torch.Tensor
+    ) -> tuple[list[LatentScout], dict[str, int | float | str]]:
+        """Create a bounded task-local scout support for maxima and initialization."""
+        records: dict[str, LatentScout] = {}
+        stats: dict[str, int | float | str] = {
+            "scout_decode_attempts": 0,
+            "scout_valid_decoder_draws": 0,
+            "scout_valid_unseen": 0,
+            "scout_pool_rounds": 0,
+        }
+        for round_index in range(SCOUT_POOL_ROUNDS):
+            anchored_count = SCOUT_ROUND_SIZE // 2
+            prior_count = SCOUT_ROUND_SIZE - anchored_count
+            anchor_indices = (
+                torch.arange(anchored_count, device=self.device)
+                + round_index * anchored_count
+                + self.batch_index
+            ) % len(elite_latents)
+            anchors = elite_latents[anchor_indices]
+            beta = min(0.10 + 0.07 * round_index, 0.52)
+            anchored = math.sqrt(1.0 - beta * beta) * anchors
+            anchored = anchored + beta * torch.randn_like(anchors)
+            prior = torch.randn(
+                (prior_count, self.model.latent_dim), device=self.device
+            )
+            latents = torch.cat((anchored, prior), dim=0)
+            smiles_rows, feature_rows = self.decode_latents(
+                latents,
+                stochastic=True,
+                temperature=min(0.78 + 0.025 * round_index, 0.90),
+            )
+            stats["scout_pool_rounds"] = round_index + 1
+            stats["scout_decode_attempts"] = int(
+                stats["scout_decode_attempts"]
+            ) + len(smiles_rows)
+            for row, (smiles, features) in enumerate(
+                zip(smiles_rows, feature_rows)
+            ):
+                if smiles is None or features is None:
+                    continue
+                stats["scout_valid_decoder_draws"] = int(
+                    stats["scout_valid_decoder_draws"]
+                ) + 1
+                if smiles in self.attempted or smiles in records:
+                    continue
+                records[smiles] = LatentScout(
+                    latents[row].detach().clone(), smiles, features
+                )
+            if len(records) >= SCOUT_POOL_TARGET:
+                break
+        stats["scout_valid_unseen"] = len(records)
+        return list(records.values()), stats
+
+    def initial_batch_states(
+        self,
+        pool: Sequence[LatentScout],
+        information: BarkBatchInformation,
+    ) -> list[CoordinateBatchState]:
+        """Build valid ten-coordinate states under the same coupled target."""
+        if len(pool) < PROPOSAL_BATCH_SIZE:
+            return []
+        features = np.stack([entry.features for entry in pool])
+        log_pi = self.posterior_log_pi(features)
+        deterministic = np.argsort(log_pi)[-PROPOSAL_BATCH_SIZE:]
+        states: list[CoordinateBatchState] = []
+        for chain in range(BATCH_PCN_CHAINS):
+            candidate_rows: list[np.ndarray] = []
+            if chain == 0:
+                candidate_rows.append(deterministic)
+            for _ in range(INITIAL_BATCH_TRIALS):
+                randomized = log_pi + self.rng.gumbel(size=len(pool))
+                candidate_rows.append(
+                    np.argsort(randomized)[-PROPOSAL_BATCH_SIZE:]
+                )
+            selected = max(
+                candidate_rows,
+                key=lambda rows: self.batch_log_target(
+                    information, features[rows]
+                ),
+            )
+            entries = [pool[int(index)] for index in selected]
+            states.append(
+                CoordinateBatchState(
+                    latents=torch.stack([entry.latent for entry in entries]),
+                    smiles=[entry.smiles for entry in entries],
+                    features=np.stack([entry.features for entry in entries]),
+                    decoder_supports=[
+                        [DecoderOutcome(entry.smiles, entry.features)]
+                        for entry in entries
+                    ],
+                )
+            )
+        return states
+
+    def draw_decoder_supports(
+        self, latents: Sequence[torch.Tensor], draws: int
+    ) -> tuple[list[list[DecoderOutcome]], int, int]:
+        supports: list[list[DecoderOutcome]] = [[] for _ in latents]
+        decoder_rows = [latent for latent in latents for _ in range(draws)]
+        if not decoder_rows:
+            return supports, 0, 0
+        smiles_rows, feature_rows = self.decode_latents(
+            torch.stack(decoder_rows),
+            stochastic=True,
+            temperature=DECODER_TEMPERATURE,
+        )
+        valid = 0
+        for row, (smiles, features) in enumerate(
+            zip(smiles_rows, feature_rows)
+        ):
+            if smiles is None or features is None:
+                continue
+            supports[row // draws].append(DecoderOutcome(smiles, features))
+            valid += 1
+        return supports, len(decoder_rows), valid
+
+    def complete_initial_decoder_supports(
+        self, states: Sequence[CoordinateBatchState]
+    ) -> tuple[int, int]:
+        coordinates = [
+            state.latents[coordinate]
+            for state in states
+            for coordinate in range(PROPOSAL_BATCH_SIZE)
+        ]
+        supports, attempts, valid = self.draw_decoder_supports(
+            coordinates, DECODER_DRAWS - 1
+        )
+        for request, extra in enumerate(supports):
+            chain = request // PROPOSAL_BATCH_SIZE
+            coordinate = request % PROPOSAL_BATCH_SIZE
+            states[chain].decoder_supports[coordinate].extend(extra)
+        return attempts, valid
+
+    def conditional_decoder_scores(
+        self,
+        state: CoordinateBatchState,
+        coordinate: int,
+        outcomes: Sequence[DecoderOutcome],
+        information: BarkBatchInformation,
+    ) -> tuple[list[DecoderOutcome], np.ndarray]:
+        context_names = {
+            smiles
+            for index, smiles in enumerate(state.smiles)
+            if index != coordinate
+        }
+        eligible = [
+            outcome
+            for outcome in outcomes
+            if outcome.smiles not in self.attempted
+            and outcome.smiles not in context_names
+        ]
+        if not eligible:
+            return [], np.empty(0, dtype=np.float64)
+        context_features = np.delete(state.features, coordinate, axis=0)
+        candidate_features = np.stack(
+            [outcome.features for outcome in eligible]
+        )
+        log_pi = self.posterior_log_pi(candidate_features)
+        conditional_information = information.conditional_contributions(
+            context_features, candidate_features
+        )
+        return eligible, log_pi + conditional_information
+
+    @staticmethod
+    def decoder_log_mean_target(scores: np.ndarray) -> float:
+        """MC log mean with invalid/ineligible draws retaining zero mass."""
+        return numpy_logsumexp(scores) - math.log(DECODER_DRAWS)
+
+    def select_outcome(
+        self, outcomes: Sequence[DecoderOutcome], scores: np.ndarray
+    ) -> DecoderOutcome:
+        normalizer = numpy_logsumexp(scores)
+        weights = np.exp(scores - normalizer)
+        weights /= weights.sum()
+        return outcomes[int(self.rng.choice(len(outcomes), p=weights))]
+
+    def repair_persistent_states(
+        self, information: BarkBatchInformation
+    ) -> tuple[int, int, int]:
+        """Repair only consumed coordinates; all other MC states persist."""
+        requests: list[tuple[int, int]] = []
+        latents: list[torch.Tensor] = []
+        for chain, state in enumerate(self.batch_states):
+            for coordinate, smiles in enumerate(state.smiles):
+                duplicated = state.smiles.count(smiles) > 1
+                if smiles in self.attempted or duplicated:
+                    requests.append((chain, coordinate))
+                    latents.append(state.latents[coordinate])
+        supports, attempts, valid = self.draw_decoder_supports(
+            latents, DECODER_DRAWS
+        )
+        repaired = 0
+        for request, support in zip(requests, supports):
+            chain, coordinate = request
+            state = self.batch_states[chain]
+            state.decoder_supports[coordinate] = support
+            eligible, scores = self.conditional_decoder_scores(
+                state, coordinate, support, information
+            )
+            if not eligible:
+                continue
+            selected = self.select_outcome(eligible, scores)
+            state.smiles[coordinate] = selected.smiles
+            state.features[coordinate] = selected.features
+            repaired += 1
+        return attempts, valid, repaired
+
+    def archive_state(
+        self,
+        state: CoordinateBatchState,
+        information: BarkBatchInformation,
+        records: dict[tuple[str, ...], float],
+    ) -> None:
+        canonical = tuple(state.smiles)
+        if (
+            len(canonical) != PROPOSAL_BATCH_SIZE
+            or len(set(canonical)) != PROPOSAL_BATCH_SIZE
+            or any(smiles in self.attempted for smiles in canonical)
+        ):
+            return
+        score = self.batch_log_target(information, state.features)
+        previous = records.get(canonical)
+        if previous is None or score > previous:
+            records[canonical] = score
+
+    def transition_batch_states(
+        self,
+        information: BarkBatchInformation,
+        records: dict[tuple[str, ...], float],
+    ) -> dict[str, Any]:
+        accepted_total = 0
+        proposed_total = 0
+        infeasible = 0
+        decoder_draws = 0
+        valid_decoder_draws = 0
+        marginal_targets: list[float] = []
+        for state in self.batch_states:
+            self.archive_state(state, information, records)
+
+        for step in range(BATCH_PCN_STEPS):
+            coordinates: list[int] = []
+            proposal_latents: list[torch.Tensor] = []
+            for chain, state in enumerate(self.batch_states):
+                coordinate = (
+                    step + chain + self.batch_index
+                ) % PROPOSAL_BATCH_SIZE
+                beta = float(self.batch_betas[chain, coordinate])
+                proposal = math.sqrt(1.0 - beta * beta) * state.latents[
+                    coordinate
+                ]
+                proposal = proposal + beta * torch.randn_like(proposal)
+                coordinates.append(coordinate)
+                proposal_latents.append(proposal)
+            proposal_supports, attempts, valid = self.draw_decoder_supports(
+                proposal_latents, DECODER_DRAWS
+            )
+            decoder_draws += attempts
+            valid_decoder_draws += valid
+
+            for chain, state in enumerate(self.batch_states):
+                coordinate = coordinates[chain]
+                current_eligible, current_scores = self.conditional_decoder_scores(
+                    state,
+                    coordinate,
+                    state.decoder_supports[coordinate],
+                    information,
+                )
+                proposal_eligible, proposal_scores = self.conditional_decoder_scores(
+                    state,
+                    coordinate,
+                    proposal_supports[chain],
+                    information,
+                )
+                current_target = self.decoder_log_mean_target(current_scores)
+                proposal_target = self.decoder_log_mean_target(proposal_scores)
+                if math.isfinite(current_target):
+                    marginal_targets.append(current_target)
+                if math.isfinite(proposal_target):
+                    marginal_targets.append(proposal_target)
+                proposed_total += 1
+                if not math.isfinite(proposal_target):
+                    infeasible += 1
+                    accepted = False
+                else:
+                    accepted = bool(
+                        metropolis_accept(
+                            np.asarray(
+                                [math.log(max(float(self.rng.random()), 1e-300))]
+                            ),
+                            np.asarray([proposal_target]),
+                            np.asarray([current_target]),
+                            np.asarray([True]),
+                        )[0]
+                    )
+                if accepted:
+                    selected = self.select_outcome(
+                        proposal_eligible, proposal_scores
+                    )
+                    state.latents[coordinate] = proposal_latents[chain]
+                    state.smiles[coordinate] = selected.smiles
+                    state.features[coordinate] = selected.features
+                    state.decoder_supports[coordinate] = proposal_supports[chain]
+                    accepted_total += 1
+                learning_rate = 0.36 * ((step + 1) ** -0.6)
+                self.batch_betas[chain, coordinate] = np.clip(
+                    self.batch_betas[chain, coordinate]
+                    * math.exp(learning_rate * (float(accepted) - 0.234)),
+                    0.025,
+                    0.72,
+                )
+                if accepted:
+                    self.archive_state(state, information, records)
+
+        return {
+            "accepted": accepted_total,
+            "proposed": proposed_total,
+            "infeasible": infeasible,
+            "decoder_draws": decoder_draws,
+            "valid_decoder_draws": valid_decoder_draws,
+            "marginal_targets": marginal_targets,
+        }
+
+    def emergency_batch(
+        self,
+        pool: list[LatentScout],
+        information: BarkBatchInformation,
+    ) -> list[str]:
+        """Bounded prior-pCN fallback selected by the same coupled target."""
+        records = {entry.smiles: entry for entry in pool}
+        for attempt in range(12):
+            if len(records) >= PROPOSAL_BATCH_SIZE:
+                break
+            latents = torch.randn(
+                (256, self.model.latent_dim), device=self.device
+            )
+            smiles_rows, feature_rows = self.decode_latents(
+                latents,
+                stochastic=True,
+                temperature=min(0.82 + 0.02 * attempt, 0.96),
+            )
+            for row, (smiles, features) in enumerate(
+                zip(smiles_rows, feature_rows)
+            ):
+                if (
+                    smiles is None
+                    or features is None
+                    or smiles in self.attempted
+                    or smiles in records
+                ):
+                    continue
+                records[smiles] = LatentScout(
+                    latents[row].detach().clone(), smiles, features
+                )
+        expanded = list(records.values())
+        states = self.initial_batch_states(expanded, information)
+        if not states:
+            raise RuntimeError(
+                "SELFIES-VAE could not construct ten unique valid molecules"
+            )
+        best = max(
+            states,
+            key=lambda state: self.batch_log_target(
+                information, state.features
+            ),
+        )
+        return list(best.smiles)
+
+    def emit_generation_stats(
+        self, stats: dict[str, int | float | str]
+    ) -> None:
+        self.batch_index += 1
+        for key, value in stats.items():
+            if isinstance(value, int) and not isinstance(value, bool):
+                self.generation_totals[key] += value
+        diagnostic(
+            "generation_stats="
+            + json.dumps(
+                {
+                    "batch_index": self.batch_index,
+                    "batch": stats,
+                    "cumulative": dict(sorted(self.generation_totals.items())),
+                },
+                sort_keys=True,
+                separators=(",", ":"),
+            )
+        )
+
+    def suggest(self) -> list[str]:
+        raw_features = np.stack(
+            [self.feature_cache[smiles] for smiles in self.history_smiles]
+        )
+        targets = np.asarray(self.history_scores, dtype=np.float64)
+        self.posterior = BarkPosterior.fit(
+            raw_features, targets, self.rng, self.device
+        )
+        ranking = np.argsort(targets)[::-1]
+        elite_smiles = [
+            self.history_smiles[index]
+            for index in ranking[: min(12, len(ranking))]
+        ]
+        elite_latents = self.encode_smiles(elite_smiles)
+        pool, stats = self.generated_scout_pool(elite_latents)
+        maximum_support = (
+            np.stack([entry.features for entry in pool])
+            if pool
+            else raw_features
+        )
+        maximum_samples = sample_bark_maxima(
+            self.posterior, maximum_support, self.rng
+        )
+        information = BarkBatchInformation(self.posterior, maximum_samples)
+
+        initial_draws = 0
+        initial_valid = 0
+        carried_states = len(self.batch_states)
+        if not self.batch_states:
+            self.batch_states = self.initial_batch_states(pool, information)
+            if self.batch_states:
+                initial_draws, initial_valid = (
+                    self.complete_initial_decoder_supports(self.batch_states)
+                )
+                base_betas = np.linspace(
+                    0.08, 0.32, len(self.batch_states), dtype=np.float64
+                )
+                self.batch_betas = np.repeat(
+                    base_betas[:, None], PROPOSAL_BATCH_SIZE, axis=1
+                )
+        repair_draws, repair_valid, repaired = self.repair_persistent_states(
+            information
+        )
+        records: dict[tuple[str, ...], float] = {}
+        transition = self.transition_batch_states(information, records)
+
+        if records:
+            chosen = list(max(records.items(), key=lambda item: item[1])[0])
+            path = "persistent_decoder_marginalized_conditional_bark_batch_pcn"
+        else:
+            chosen = self.emergency_batch(pool, information)
+            path = "bounded_joint_target_fallback"
+        if (
+            len(chosen) != PROPOSAL_BATCH_SIZE
+            or len(set(chosen)) != PROPOSAL_BATCH_SIZE
+            or any(smiles in self.attempted for smiles in chosen)
+        ):
+            raise RuntimeError("BARK batch pCN failed to construct ten unique molecules")
+        self.attempted.update(chosen)
+        selected_features = np.stack(
+            [self.feature_cache[smiles] for smiles in chosen]
+        )
+        selected_log_pi = self.posterior_log_pi(selected_features)
+        marginal_targets = transition["marginal_targets"]
+        stats.update(
+            {
+                "path": path,
+                "persistent_states_carried": carried_states,
+                "persistent_states_active": len(self.batch_states),
+                "initial_mc_decoder_draws": initial_draws,
+                "initial_mc_valid_decoder_draws": initial_valid,
+                "repair_mc_decoder_draws": repair_draws,
+                "repair_mc_valid_decoder_draws": repair_valid,
+                "persistent_coordinates_repaired": repaired,
+                "pcn_mc_decoder_draws": transition["decoder_draws"],
+                "pcn_mc_valid_decoder_draws": transition[
+                    "valid_decoder_draws"
+                ],
+                "pcn_coordinate_proposals": transition["proposed"],
+                "pcn_accepted_coordinates": transition["accepted"],
+                "pcn_infeasible_coordinate_rejections": transition[
+                    "infeasible"
+                ],
+                "pcn_trace_batches": len(records),
+                "pcn_acceptance": transition["accepted"]
+                / max(transition["proposed"], 1),
+                "selected_logpi_sum": float(selected_log_pi.sum()),
+                "selected_logpi_min": float(selected_log_pi.min()),
+                "selected_bark_information": information.score(
+                    selected_features
+                ),
+                "selected_batch_target": self.batch_log_target(
+                    information, selected_features
+                ),
+            }
+        )
+        if marginal_targets:
+            stats["mc_log_target_min"] = float(min(marginal_targets))
+            stats["mc_log_target_max"] = float(max(marginal_targets))
+        self.emit_generation_stats(stats)
+        diagnostic(
+            f"decoder_marginalized_conditional_bark_batch_pcn "
+            f"labels={len(targets)} scouts={len(pool)} "
+            f"trace_batches={len(records)} "
+            f"acceptance={transition['accepted'] / max(transition['proposed'], 1):.3f}"
         )
         return chosen
 
