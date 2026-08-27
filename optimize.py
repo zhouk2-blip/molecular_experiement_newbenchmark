@@ -39,13 +39,14 @@ Method (InVirtuoGen family, arXiv:2509.26405 / github.com/invirtuolabs/InVirtuoG
   labeled observations before it enters the batch, and candidates that lost the
   core are deferred rather than discarded.  A third channel draws
   unconditionally from the prior with corpus length diversity.
-* Feedback .......... after every accepted batch the flow denoiser is fine-tuned
-  with scale-free quantile-rank advantages (no raw score magnitude, no absolute
-  epsilon) plus an unlabeled-corpus anchor term that keeps the generator on the
-  drug-like manifold.  A tie-fraction guard zeroes the advantage of every label
-  that is bit-identical to the modal label of a tie-saturated batch and, when
-  the history carries no above-modal molecule at all, reverts sampling to
-  prior-plus-length-diversity.
+* Feedback .......... after every accepted batch, strict quantile ranks form
+  whole-molecule winner/loser pairs.  Each high-ranked molecule is matched to a
+  fingerprint-near low-ranked molecule, and a pre-update-reference preference
+  loss shifts the flow's relative denoising likelihood toward the winner.  An
+  unlabeled-corpus anchor keeps the generator on the drug-like manifold.  No
+  raw score magnitude or absolute score epsilon enters the update; an entirely
+  tied history forms no strict pair and reverts sampling to prior-plus-length
+  diversity.
 * Acquisition ....... every accepted batch also updates predictive-likelihood
   weights over complementary Tanimoto-kernel Gaussian processes (ECFP, FCFP,
   path, atom-pair, torsion, and MACCS views).  The next round decodes a broad
@@ -124,6 +125,8 @@ PRESCREEN_POOL = 64             # broad flow pool ranked before ten oracle calls
 GP_NOISE = 0.10                 # observation variance in standardized-score space
 GP_JITTER = 1e-6
 GP_FINGERPRINTS = ("ecfp", "fcfp", "rdk", "atom_pair", "torsion", "maccs")
+PREFERENCE_BETA = 1.0           # scale-free reference-relative preference logit
+PREFERENCE_ANCHOR_WEIGHT = 0.5  # retain unsupervised corpus likelihood during RL
 TOKEN_RE = re.compile(r"(\[[^\]]+\]|Br|Cl|Si|Se|se|As|@@|%\d{2}|.)")
 DUMMY_RE = re.compile(r"\[(\d+)\*\]")
 LAST_RESORT_TAILS = ("O", "N", "OC", "C(=O)O", "C(=O)N", "OCC", "S", "F",
@@ -1930,8 +1933,8 @@ class Optimizer:
             degenerate = (modal_n / len(batch_scores)) >= 0.6
 
         regime, _ = self.regime()
-        # tie-fraction guard: bit-identical modal labels never carry advantage, and
-        # a fully uninformative history reverts sampling to prior + length diversity.
+        # Tie guard: a fully uninformative history forms no strict preference
+        # pair and reverts sampling to prior plus length diversity.
         self.degenerate_last = bool(degenerate and regime == "blind")
 
         top10 = sorted(self.scores(), reverse=True)[:10]
@@ -1946,117 +1949,269 @@ class Optimizer:
             self.finetune(degenerate, batch_modal)
         self.optimizer_seconds += time.monotonic() - t_begin
 
-    def advantages(self) -> List[Tuple[Observation, float]]:
-        """Scale-free quantile-rank advantage; never a raw score or an epsilon."""
+    def quantile_ranks(self) -> Dict[Observation, float]:
+        """Fractional task-local ranks; ties receive exactly the same rank."""
         scores = self.scores()
-        n = len(scores)
-        if n < 2:
-            return []
-        modal_v, tie_frac = self.modal()
+        if len(scores) < 2:
+            return {}
         counts = collections.Counter(scores)
         below: Dict[float, int] = {}
         acc = 0
-        for value in sorted(counts.keys()):
+        for value in sorted(counts):
             below[value] = acc
             acc += counts[value]
-        out = []
-        for obs in self.observations:
-            if not obs.encodings:
+        n = len(scores)
+        return {
+            obs: (below[obs.score] + 0.5 * counts[obs.score]) / n
+            for obs in self.observations if obs.encodings
+        }
+
+    def preference_pairs(
+        self, degenerate: bool, batch_modal: Optional[float]
+    ) -> List[Tuple[Observation, Observation, float, float]]:
+        """Strict rank preferences with whole-molecule hard negatives.
+
+        Winners and losers lie on opposite sides of the history median.  The
+        best-ranked winners are greedily matched without replacement to their
+        nearest lower-ranked Morgan-fingerprint neighbour.  Thus a low score is
+        no longer merely absent from the imitation set: it supplies a local
+        direction telling the revisable flow which complete molecular sequence
+        should become less likely relative to a superior analogue.
+
+        Returns ``(winner, loser, normalized_rank_gap, similarity)``.  Raw score
+        magnitudes never enter either pairing priority or update weight.
+        """
+        quantile = self.quantile_ranks()
+        if not quantile:
+            return []
+        winners = [obs for obs, rank in quantile.items() if rank > 0.5]
+        losers = [obs for obs, rank in quantile.items() if rank < 0.5]
+        if degenerate and batch_modal is not None:
+            # Preserve the inherited tie guard: only a strict above-modal hit
+            # may be a winner when the returned batch is tie-saturated.  Modal
+            # observations can still serve as rejected alternatives to that hit.
+            winners = [obs for obs in winners if obs.score > batch_modal]
+        winners.sort(key=lambda obs: (-quantile[obs], obs.smiles))
+        losers.sort(key=lambda obs: (quantile[obs], obs.smiles))
+
+        available: List[Tuple[Observation, Any]] = []
+        for loser in losers:
+            fp = self.fingerprint(loser.smiles)
+            if fp is not None:
+                available.append((loser, fp))
+        pairs: List[Tuple[Observation, Observation, float, float]] = []
+        for winner in winners:
+            if len(pairs) >= ELITE_K or not available:
+                break
+            winner_fp = self.fingerprint(winner.smiles)
+            if winner_fp is None:
                 continue
-            quant = (below[obs.score] + 0.5 * counts[obs.score]) / n
-            adv = max(0.0, 2.0 * quant - 1.0)
-            if tie_frac >= 0.6 and obs.score == modal_v:
-                adv = 0.0                      # guard: bit-identical modal labels
-            if adv > 0.0:
-                out.append((obs, adv))
-        return out
+            eligible = [
+                index for index, (loser, _) in enumerate(available)
+                if winner.score > loser.score
+            ]
+            if not eligible:
+                continue
+            similarities = DataStructs.BulkTanimotoSimilarity(
+                winner_fp, [available[index][1] for index in eligible]
+            )
+            choice_pos = max(
+                range(len(eligible)),
+                key=lambda pos: (
+                    float(similarities[pos]),
+                    quantile[winner] - quantile[available[eligible[pos]][0]],
+                    available[eligible[pos]][0].smiles,
+                ),
+            )
+            selected_index = eligible[choice_pos]
+            loser, _ = available.pop(selected_index)
+            gap = quantile[winner] - quantile[loser]
+            if gap > 0.0:                    # strict even under fractional ties
+                pairs.append((winner, loser, gap, float(similarities[choice_pos])))
+
+        if not pairs:
+            return []
+        mean_gap = sum(pair[2] for pair in pairs) / len(pairs)
+        if mean_gap <= 0.0:
+            return []
+        return [
+            (winner, loser, gap / mean_gap, similarity)
+            for winner, loser, gap, similarity in pairs
+        ]
+
+    def _preference_batch(
+        self,
+        pairs: Sequence[Tuple[Observation, Observation, float, float]],
+        anchor_n: int,
+    ) -> Dict[str, Any]:
+        """Draw one deterministic-on-seed flow corruption for every pair."""
+        torch = self.torch
+        pair_n = len(pairs)
+        winner_rows = [self.rng.choice(winner.encodings)
+                       for winner, _, _, _ in pairs]
+        loser_rows = [self.rng.choice(loser.encodings)
+                      for _, loser, _, _ in pairs]
+        rows = winner_rows + loser_rows
+        width = max(len(row) for row in rows)
+
+        anchor_rows = None
+        if anchor_n:
+            indexes = self.np_rng.integers(0, self.anchor.shape[0], size=anchor_n)
+            anchor_rows = self.anchor[indexes]
+            lengths = (anchor_rows != PAD_ID).sum(dim=1)
+            width = max(width, int(lengths.max().item()))
+        width = max(8, min(width, self.block))
+
+        x1 = torch.zeros((2 * pair_n + anchor_n, width), dtype=torch.long)
+        for index, row in enumerate(rows):
+            segment = row[:width]
+            x1[index, :len(segment)] = torch.tensor(segment, dtype=torch.long)
+        if anchor_n:
+            x1[2 * pair_n:] = anchor_rows[:, :width]
+        x1 = x1.to(self.dev)
+        token_mask = x1 != PAD_ID
+
+        # A winner and its matched loser are compared at the same flow time.
+        # Independent uniform-source tokens remain appropriate because the two
+        # complete sequences generally have different lengths and fragments.
+        offset = torch.arange(1, pair_n + 1, device=self.dev,
+                              dtype=torch.float32) / pair_n
+        pair_t = ((torch.rand(1, device=self.dev) + offset) % 1.0) * 0.98
+        if anchor_n:
+            anchor_offset = torch.arange(1, anchor_n + 1, device=self.dev,
+                                         dtype=torch.float32) / anchor_n
+            anchor_t = ((torch.rand(1, device=self.dev) + anchor_offset) % 1.0) * 0.98
+            t = torch.cat([pair_t, pair_t, anchor_t])
+        else:
+            anchor_t = torch.empty(0, device=self.dev)
+            t = torch.cat([pair_t, pair_t])
+        x0 = torch.randint(self.vocab.first_content, self.vocab.size,
+                           x1.shape, device=self.dev)
+        xt, _ = sample_path(torch, t, x0, x1)
+        xt = torch.where(token_mask, xt, torch.full_like(xt, PAD_ID))
+        return {
+            "x1": x1,
+            "xt": xt,
+            "t": t,
+            "token_mask": token_mask,
+            "pair_n": pair_n,
+            "pair_weights": torch.tensor(
+                [gap for _, _, gap, _ in pairs],
+                dtype=torch.float32, device=self.dev,
+            ),
+            "pair_time_weights": time_weight(torch, pair_t),
+            "anchor_n": anchor_n,
+            "anchor_time_weights": time_weight(torch, anchor_t)
+            if anchor_n else anchor_t,
+        }
+
+    def _sequence_log_likelihood(self, logits, x1, token_mask):
+        """Flow denoising log-likelihood surrogate, normalized per molecule."""
+        loss_tok = self.torch.nn.functional.cross_entropy(
+            logits.float().transpose(1, 2), x1, reduction="none"
+        )
+        denom = token_mask.float().sum(dim=1).clamp_min(1.0)
+        return -(loss_tok * token_mask.float()).sum(dim=1) / denom
 
     def finetune(self, degenerate: bool, batch_modal: Optional[float]) -> None:
         if self.model is None or self.opt is None:
             return
         torch = self.torch
-        weighted = self.advantages()
-        if degenerate and batch_modal is not None:
-            weighted = [(o, a) for o, a in weighted if o.score > batch_modal]
-        if not weighted:
+        pairs = self.preference_pairs(degenerate, batch_modal)
+        if not pairs:
             jlog({"event": "finetune", "batch": self.batch_index, "steps": 0,
-                  "reason": "zero_advantage"})
+                  "reason": "no_strict_preference_pairs"})
             return
-        weighted.sort(key=lambda pair: pair[1], reverse=True)
-        weighted = weighted[:ELITE_K]
-        mean_w = sum(a for _, a in weighted) / len(weighted)
-        if mean_w <= 0:
-            return
-        weighted = [(o, a / mean_w) for o, a in weighted]
 
         steps = 8 if self.pressure() == 0 else 3
         anchor_n = 24 if self.anchor is not None else 0
-        lam = 0.5
         dev = self.dev
         use_amp = dev.type == "cuda"
         amp_dtype = torch.bfloat16 if use_amp else torch.float32
-        self.model.train()
+        # Preference likelihood ratios must use an exact pre-update policy.  We
+        # first draw every corruption and cache all reference gaps, and only then
+        # perform the first optimizer step.  This avoids a second model copy and
+        # still makes the reference immutable for the entire accepted batch.
+        self.model.eval()
+        training_batches: List[Dict[str, Any]] = []
         losses = 0.0
+        preference_losses = 0.0
+        anchor_losses = 0.0
+        margins = 0.0
         done = 0
         try:
-            for _ in range(steps):
-                rows: List[List[int]] = []
-                w: List[float] = []
-                for obs, adv in weighted:
-                    rows.append(self.rng.choice(obs.encodings))
-                    w.append(adv)
-                width = max(len(r) for r in rows)
-                anchor_rows = None
-                if anchor_n:
-                    idx = self.np_rng.integers(0, self.anchor.shape[0], size=anchor_n)
-                    anchor_rows = self.anchor[idx]
-                    width = max(width, int((anchor_rows != PAD_ID).sum(dim=1).max().item()))
-                width = max(8, min(width, self.block))
-                b = len(rows) + anchor_n
-                x1 = torch.zeros((b, width), dtype=torch.long)
-                for i, row in enumerate(rows):
-                    seg = row[:width]
-                    x1[i, : len(seg)] = torch.tensor(seg, dtype=torch.long)
-                if anchor_n:
-                    x1[len(rows):] = anchor_rows[:, :width]
-                weights = torch.tensor(w + [lam] * anchor_n, dtype=torch.float32)
-                x1 = x1.to(dev)
-                weights = weights.to(dev)
-                token_mask = x1 != PAD_ID
-                keep_any = token_mask.any(dim=1)
-                if not bool(keep_any.all()):
-                    x1 = x1[keep_any]
-                    weights = weights[keep_any]
-                    token_mask = token_mask[keep_any]
-                bb = int(x1.shape[0])
-                if bb == 0:
-                    break
-                u0 = torch.rand(1, device=dev)
-                offs = torch.arange(1, bb + 1, device=dev, dtype=torch.float32) / bb
-                t = ((u0 + offs) % 1.0) * 0.98
-                x0 = torch.randint(self.vocab.first_content, self.vocab.size,
-                                   x1.shape, device=dev)
-                xt, _ = sample_path(torch, t, x0, x1)
-                xt = torch.where(token_mask, xt, torch.full_like(xt, PAD_ID))
+            with torch.no_grad():
+                for _ in range(steps):
+                    batch = self._preference_batch(pairs, anchor_n)
+                    with torch.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
+                        reference_logits = self.model(
+                            batch["xt"], batch["t"], batch["token_mask"]
+                        )
+                    reference_logp = self._sequence_log_likelihood(
+                        reference_logits, batch["x1"], batch["token_mask"]
+                    )
+                    pair_n = int(batch["pair_n"])
+                    batch["reference_gap"] = (
+                        reference_logp[:pair_n] - reference_logp[pair_n:2 * pair_n]
+                    ).detach()
+                    training_batches.append(batch)
+
+            for batch in training_batches:
                 with torch.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
-                    logits = self.model(xt, t, token_mask)
-                loss_tok = torch.nn.functional.cross_entropy(
-                    logits.float().transpose(1, 2), x1, reduction="none")
-                tw = time_weight(torch, t)
-                per_seq = (loss_tok * token_mask.float()).sum(dim=1) / \
-                    token_mask.float().sum(dim=1).clamp_min(1.0)
-                loss = (per_seq * weights * tw).sum() / weights.sum().clamp_min(1e-6)
+                    logits = self.model(
+                        batch["xt"], batch["t"], batch["token_mask"]
+                    )
+                logp = self._sequence_log_likelihood(
+                    logits, batch["x1"], batch["token_mask"]
+                )
+                pair_n = int(batch["pair_n"])
+                policy_gap = logp[:pair_n] - logp[pair_n:2 * pair_n]
+                relative_margin = policy_gap - batch["reference_gap"]
+                preference_each = torch.nn.functional.softplus(
+                    -PREFERENCE_BETA * relative_margin
+                )
+                preference_weight = (
+                    batch["pair_weights"] * batch["pair_time_weights"]
+                )
+                preference_loss = (
+                    preference_each * preference_weight
+                ).sum() / preference_weight.sum().clamp_min(1e-6)
+
+                if anchor_n:
+                    anchor_nll = -logp[2 * pair_n:]
+                    anchor_weight = batch["anchor_time_weights"]
+                    anchor_loss = (
+                        anchor_nll * anchor_weight
+                    ).sum() / anchor_weight.sum().clamp_min(1e-6)
+                else:
+                    anchor_loss = preference_loss.new_zeros(())
+                preference_mass = preference_weight.sum()
+                anchor_mass = (anchor_weight.sum() * PREFERENCE_ANCHOR_WEIGHT
+                               if anchor_n else preference_mass.new_zeros(()))
+                loss = (
+                    preference_loss * preference_mass + anchor_loss * anchor_mass
+                ) / (preference_mass + anchor_mass).clamp_min(1e-6)
                 self.opt.zero_grad(set_to_none=True)
                 loss.backward()
                 torch.nn.utils.clip_grad_norm_(self.model.parameters(), 1.0)
                 self.opt.step()
                 losses += float(loss.detach())
+                preference_losses += float(preference_loss.detach())
+                anchor_losses += float(anchor_loss.detach())
+                margins += float(relative_margin.detach().mean())
                 done += 1
         except Exception as exc:             # pragma: no cover - degraded path
             log("run: fine-tuning failed (%r); continuing with the frozen flow" % (exc,))
         self.model.eval()
         jlog({"event": "finetune", "batch": self.batch_index, "steps": done,
-              "elites": len(weighted), "loss": round(losses / max(1, done), 4),
+              "pairs": len(pairs),
+              "reference": "pre_update_cached",
+              "hard_negative_similarity": round(
+                  sum(pair[3] for pair in pairs) / len(pairs), 4),
+              "loss": round(losses / max(1, done), 4),
+              "preference_loss": round(preference_losses / max(1, done), 4),
+              "anchor_loss": round(anchor_losses / max(1, done), 4),
+              "preference_margin": round(margins / max(1, done), 4),
               "stagnation": self.stagnation})
 
 
