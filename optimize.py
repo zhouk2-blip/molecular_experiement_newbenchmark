@@ -10,6 +10,7 @@ import os
 import random
 import sys
 from collections import Counter
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable, Sequence
 
@@ -33,10 +34,12 @@ UNK = "<unk>"
 FINGERPRINT_SIZE = 1024
 PROPOSAL_BATCH_SIZE = 10
 LATENT_DIM = 64
-PCN_CHAINS = 8
 PCN_STEPS = 28
 MAX_HEAVY_ATOMS = 40
 MAX_VALUE_SAMPLES = 5
+STOCHASTIC_SUPPORT_SIZE = 64
+STALL_LIMIT = 4
+REJUVENATION_TRIES = 16
 
 MORGAN_GENERATOR = rdFingerprintGenerator.GetMorganGenerator(
     radius=2,
@@ -536,6 +539,28 @@ class GibbonDensity:
         return information_quality + 0.5 * float(log_determinant)
 
 
+@dataclass
+class AugmentedBatchState:
+    """Persistent pCN state over latents and their sampled decoder outcomes."""
+
+    latents: Tensor
+    smiles: list[str]
+    features: np.ndarray
+    score: float
+    betas: np.ndarray
+    stalls: np.ndarray
+
+    def snapshot(self) -> "AugmentedBatchState":
+        return AugmentedBatchState(
+            latents=self.latents.detach().clone(),
+            smiles=list(self.smiles),
+            features=self.features.copy(),
+            score=float(self.score),
+            betas=self.betas.copy(),
+            stalls=self.stalls.copy(),
+        )
+
+
 class CowboysGibbonOptimizer:
     """Online Tanimoto-GP COWBOYS with coupled pCN batch states."""
 
@@ -570,6 +595,7 @@ class CowboysGibbonOptimizer:
         self.observed: set[str] = set()
         self.attempted: set[str] = set()
         self.feature_cache: dict[str, np.ndarray] = {}
+        self.batch_state: AugmentedBatchState | None = None
 
     def feature(
         self, smiles: str, *, proposal_bounds: bool = False
@@ -667,35 +693,48 @@ class CowboysGibbonOptimizer:
                 feature_output.append(values)
         return smiles_output, feature_output
 
-    def generated_initial_pool(
-        self,
-    ) -> list[tuple[Tensor, str, np.ndarray]]:
+    def elite_latents(self) -> Tensor:
         targets = np.asarray(self.history_scores, dtype=np.float64)
         ordering = np.argsort(targets)[::-1]
         elite_smiles = [
             self.history_smiles[index]
             for index in ordering[: min(16, len(ordering))]
         ]
-        elite_latents = self.encode_smiles(elite_smiles)
+        return self.encode_smiles(elite_smiles)
+
+    def generated_stochastic_support(
+        self,
+    ) -> list[tuple[Tensor, str, np.ndarray]]:
+        """Make maximum-value support without gating the persistent chain."""
+
+        elite_latents = self.elite_latents()
+        anchor_bank = elite_latents
+        if self.batch_state is not None:
+            anchor_bank = torch.cat(
+                (self.batch_state.latents.detach(), elite_latents), dim=0
+            )
         records: dict[str, tuple[Tensor, np.ndarray]] = {}
 
-        for round_index in range(12):
-            count = 192
-            anchors = elite_latents[
-                torch.arange(count, device=self.device) % len(elite_latents)
+        for round_index in range(8):
+            count = 128
+            anchors = anchor_bank[
+                torch.arange(count, device=self.device) % len(anchor_bank)
             ]
-            beta_value = 0.24 + 0.055 * round_index
-            beta_value = min(beta_value, 0.90)
+            beta_value = min(0.20 + 0.10 * round_index, 1.0)
             beta = torch.full(
                 (count, 1), beta_value, dtype=anchors.dtype, device=self.device
             )
             latents = torch.sqrt(1.0 - beta.square()) * anchors
             latents = latents + beta * torch.randn_like(anchors)
-            if round_index % 3 == 2:
+            if round_index >= 4:
                 latents[: count // 3] = torch.randn_like(
                     latents[: count // 3]
                 )
-            smiles_rows, feature_rows = self.decode_latents(latents)
+            smiles_rows, feature_rows = self.decode_latents(
+                latents,
+                stochastic=True,
+                temperature=0.84 + 0.02 * round_index,
+            )
             for row, (smiles, values) in enumerate(
                 zip(smiles_rows, feature_rows)
             ):
@@ -707,7 +746,7 @@ class CowboysGibbonOptimizer:
                 ):
                     continue
                 records[smiles] = (latents[row].detach().clone(), values)
-            if len(records) >= 64:
+            if len(records) >= STOCHASTIC_SUPPORT_SIZE:
                 break
 
         return [
@@ -715,32 +754,137 @@ class CowboysGibbonOptimizer:
             for smiles, (latent, values) in records.items()
         ]
 
-    def score_states(
-        self, states: Tensor, density: GibbonDensity
-    ) -> tuple[list[list[str | None]], np.ndarray]:
-        chain_count = int(states.shape[0])
-        flat = states.reshape(-1, states.shape[-1])
-        flat_smiles, flat_features = self.decode_latents(flat)
-        smiles_batches: list[list[str | None]] = []
-        scores = np.full(chain_count, -1.0e6, dtype=np.float64)
-        for chain in range(chain_count):
-            lower = chain * PROPOSAL_BATCH_SIZE
-            upper = lower + PROPOSAL_BATCH_SIZE
-            smiles = flat_smiles[lower:upper]
-            values = flat_features[lower:upper]
-            smiles_batches.append(smiles)
-            if any(item is None for item in smiles) or any(
-                item is None for item in values
-            ):
-                continue
-            canonical = [str(item) for item in smiles]
-            if len(set(canonical)) != PROPOSAL_BATCH_SIZE:
-                continue
-            if any(item in self.attempted for item in canonical):
-                continue
-            feature_matrix = np.stack([item for item in values if item is not None])
-            scores[chain] = density.score(feature_matrix)
-        return smiles_batches, scores
+    def initialize_batch_state(
+        self,
+        support: Sequence[tuple[Tensor, str, np.ndarray]],
+        density: GibbonDensity,
+    ) -> AugmentedBatchState | None:
+        if len(support) < PROPOSAL_BATCH_SIZE:
+            return None
+        indices = self.rng.choice(
+            len(support), size=PROPOSAL_BATCH_SIZE, replace=False
+        )
+        entries = [support[int(index)] for index in indices]
+        features = np.stack([entry[2] for entry in entries])
+        return AugmentedBatchState(
+            latents=torch.stack([entry[0] for entry in entries]),
+            smiles=[entry[1] for entry in entries],
+            features=features,
+            score=density.score(features),
+            betas=np.linspace(0.07, 0.28, PROPOSAL_BATCH_SIZE),
+            stalls=np.zeros(PROPOSAL_BATCH_SIZE, dtype=np.int32),
+        )
+
+    def propose_augmented_state(
+        self,
+        state: AugmentedBatchState,
+        members: Sequence[int],
+        density: GibbonDensity,
+        *,
+        beta_override: float | None = None,
+    ) -> AugmentedBatchState | None:
+        """Propose a joint-state move under the VAE prior and decoder law."""
+
+        unique_members = np.asarray(sorted(set(int(item) for item in members)))
+        if len(unique_members) == 0:
+            return None
+        member_tensor = torch.as_tensor(
+            unique_members, dtype=torch.long, device=self.device
+        )
+        if beta_override is None:
+            beta_values = state.betas[unique_members].copy()
+            stalled = state.stalls[unique_members] >= STALL_LIMIT
+            beta_values[stalled] = 1.0
+        else:
+            beta_values = np.full(
+                len(unique_members), float(beta_override), dtype=np.float64
+            )
+        beta_values = np.clip(beta_values, 0.025, 1.0)
+        beta = torch.as_tensor(
+            beta_values,
+            dtype=state.latents.dtype,
+            device=self.device,
+        )[:, None]
+        current_latents = state.latents[member_tensor]
+        proposed_latents = torch.sqrt(1.0 - beta.square()) * current_latents
+        proposed_latents = proposed_latents + beta * torch.randn_like(
+            current_latents
+        )
+        decoded_smiles, decoded_features = self.decode_latents(
+            proposed_latents,
+            stochastic=True,
+            temperature=0.96 if bool(np.any(beta_values >= 0.999)) else 0.88,
+        )
+        if any(item is None for item in decoded_smiles) or any(
+            item is None for item in decoded_features
+        ):
+            return None
+
+        proposal = state.snapshot()
+        proposal.latents[member_tensor] = proposed_latents
+        changed = False
+        for offset, member in enumerate(unique_members.tolist()):
+            smiles = str(decoded_smiles[offset])
+            values = decoded_features[offset]
+            if values is None:
+                return None
+            changed |= smiles != state.smiles[member]
+            proposal.smiles[member] = smiles
+            proposal.features[member] = values
+        if not changed:
+            return None
+        if len(set(proposal.smiles)) != PROPOSAL_BATCH_SIZE:
+            return None
+        if any(smiles in self.attempted for smiles in proposal.smiles):
+            return None
+        proposal.score = density.score(proposal.features)
+        return proposal
+
+    def rejuvenate_consumed(
+        self,
+        state: AugmentedBatchState,
+        density: GibbonDensity,
+    ) -> tuple[AugmentedBatchState | None, int]:
+        """Replace consumed members using acquisition-weighted pCN proposals."""
+
+        consumed = np.asarray(
+            [
+                index
+                for index, smiles in enumerate(state.smiles)
+                if smiles in self.attempted
+            ],
+            dtype=np.int64,
+        )
+        if len(consumed) == 0:
+            return state, 0
+
+        proposals: list[AugmentedBatchState] = []
+        for attempt in range(REJUVENATION_TRIES):
+            beta = min(0.20 + 0.06 * attempt, 1.0)
+            proposal = self.propose_augmented_state(
+                state,
+                consumed,
+                density,
+                beta_override=beta,
+            )
+            if proposal is not None:
+                proposals.append(proposal)
+        if not proposals:
+            return None, 0
+
+        # Multiple-try resampling is the acceptance step for a state whose
+        # consumed decoder outcomes have zero mass under the new feasible set.
+        # All candidates are prior-preserving pCN/decoder draws; GIBBON weights
+        # which full correlated batch becomes the next persistent state.
+        scores = np.asarray([proposal.score for proposal in proposals])
+        log_weights = 2.0 * (scores - float(scores.max()))
+        weights = np.exp(np.clip(log_weights, -50.0, 0.0))
+        weights /= weights.sum()
+        chosen = proposals[
+            int(self.rng.choice(len(proposals), p=weights))
+        ]
+        chosen.stalls[consumed] = 0
+        return chosen, len(proposals)
 
     def emergency_prior_batch(
         self, gp: TanimotoGP
@@ -754,7 +898,7 @@ class CowboysGibbonOptimizer:
             )
             smiles_rows, feature_rows = self.decode_latents(
                 latents,
-                stochastic=attempt >= 4,
+                stochastic=True,
                 temperature=0.82 + 0.02 * min(attempt, 8),
             )
             for smiles, values in zip(smiles_rows, feature_rows):
@@ -798,123 +942,135 @@ class CowboysGibbonOptimizer:
         targets = np.asarray(self.history_scores, dtype=np.float64)
         gp = TanimotoGP.fit(training_features, targets, self.device)
 
-        pool = self.generated_initial_pool()
-        if len(pool) < PROPOSAL_BATCH_SIZE:
-            chosen = self.emergency_prior_batch(gp)
-            self.attempted.update(chosen)
-            diagnostic(
-                f"gibbon fallback labels={len(targets)} generated={len(chosen)}"
+        support = self.generated_stochastic_support()
+        maximum_support = training_features
+        if support:
+            maximum_support = np.concatenate(
+                (maximum_support, np.stack([entry[2] for entry in support])),
+                axis=0,
             )
-            return chosen
-
-        scout_features = np.stack([entry[2] for entry in pool])
+        if self.batch_state is not None:
+            fresh_persistent = [
+                self.batch_state.features[index]
+                for index, smiles in enumerate(self.batch_state.smiles)
+                if smiles not in self.attempted
+            ]
+            if fresh_persistent:
+                maximum_support = np.concatenate(
+                    (maximum_support, np.stack(fresh_persistent)), axis=0
+                )
         maximum_samples = sample_gumbel_maxima(
-            gp, scout_features, self.rng
+            gp, maximum_support, self.rng
         )
         density = GibbonDensity(gp, maximum_samples)
 
-        pool_size = len(pool)
-        state_rows: list[Tensor] = []
-        for _ in range(PCN_CHAINS):
-            indices = self.rng.choice(
-                pool_size, size=PROPOSAL_BATCH_SIZE, replace=False
-            ).tolist()
-            state_rows.append(
-                torch.stack([pool[index][0] for index in indices])
+        rejuvenation_candidates = 0
+        if self.batch_state is None:
+            current = self.initialize_batch_state(support, density)
+        else:
+            # Feedback changes the GP and maximum distribution, so the exact
+            # retained decoder outcomes are re-scored before any new move.
+            current = self.batch_state.snapshot()
+            current.score = density.score(current.features)
+            current, rejuvenation_candidates = self.rejuvenate_consumed(
+                current, density
             )
-        current = torch.stack(state_rows)
-        current_smiles, current_scores = self.score_states(current, density)
-        if np.all(current_scores <= -1.0e5):
+        if current is None:
+            current = self.initialize_batch_state(support, density)
+        if current is None:
             chosen = self.emergency_prior_batch(gp)
             self.attempted.update(chosen)
+            self.batch_state = None
+            diagnostic(
+                f"gibbon exceptional_fallback labels={len(targets)} "
+                f"stochastic_support={len(support)}"
+            )
             return chosen
 
-        betas = np.linspace(0.07, 0.28, PCN_CHAINS, dtype=np.float64)
-        records: dict[tuple[str, ...], float] = {}
+        best = current.snapshot()
         accepted_total = 0
         proposed_total = 0
 
         for step_index in range(PCN_STEPS):
-            proposal = current.clone()
-            global_move = step_index % 6 == 0
-            for chain in range(PCN_CHAINS):
-                if global_move:
-                    members = np.arange(PROPOSAL_BATCH_SIZE)
-                else:
-                    members = self.rng.choice(
-                        PROPOSAL_BATCH_SIZE, size=3, replace=False
+            stalled = np.flatnonzero(current.stalls >= STALL_LIMIT)
+            if step_index % 7 == 0:
+                members = np.arange(PROPOSAL_BATCH_SIZE)
+            else:
+                selected: list[int] = []
+                if len(stalled):
+                    shuffled = self.rng.permutation(stalled)
+                    selected.extend(
+                        int(item) for item in shuffled[: min(3, len(shuffled))]
                     )
-                index = torch.as_tensor(
-                    members, dtype=torch.long, device=self.device
-                )
-                beta = float(betas[chain])
-                proposal[chain, index] = (
-                    math.sqrt(max(1.0 - beta * beta, 0.0))
-                    * current[chain, index]
-                    + beta * torch.randn_like(current[chain, index])
-                )
+                remaining = [
+                    index
+                    for index in range(PROPOSAL_BATCH_SIZE)
+                    if index not in selected
+                ]
+                if len(selected) < 3:
+                    extra = self.rng.choice(
+                        remaining, size=3 - len(selected), replace=False
+                    )
+                    selected.extend(int(item) for item in extra)
+                members = np.asarray(selected, dtype=np.int64)
 
-            proposal_smiles, proposal_scores = self.score_states(
-                proposal, density
+            proposal = self.propose_augmented_state(
+                current, members, density
             )
-            log_uniform = np.log(
-                np.maximum(self.rng.random(PCN_CHAINS), 1.0e-300)
-            )
-            log_ratio = 2.0 * (proposal_scores - current_scores)
-            accepted = log_uniform < log_ratio
-            proposed_total += PCN_CHAINS
-            accepted_total += int(accepted.sum())
-            if accepted.any():
-                accepted_tensor = torch.as_tensor(
-                    accepted, dtype=torch.bool, device=self.device
-                )
-                current[accepted_tensor] = proposal[accepted_tensor]
-                for chain in np.flatnonzero(accepted):
-                    current_scores[int(chain)] = proposal_scores[int(chain)]
-                    current_smiles[int(chain)] = proposal_smiles[int(chain)]
-
+            proposed_total += 1
             learning_rate = 0.30 * ((step_index + 1) ** -0.6)
-            betas = np.clip(
-                betas
-                * np.exp(learning_rate * (accepted.astype(float) - 0.25)),
-                0.025,
-                0.65,
-            )
-            if step_index >= 4:
-                for chain, smiles in enumerate(current_smiles):
-                    if any(item is None for item in smiles):
-                        continue
-                    canonical = tuple(str(item) for item in smiles)
-                    if len(set(canonical)) != PROPOSAL_BATCH_SIZE:
-                        continue
-                    if any(item in self.attempted for item in canonical):
-                        continue
-                    score = float(current_scores[chain])
-                    old = records.get(canonical)
-                    if old is None or score > old:
-                        records[canonical] = score
+            if proposal is None:
+                current.stalls[members] += 1
+                current.betas[members] = np.clip(
+                    current.betas[members]
+                    * math.exp(learning_rate * (0.0 - 0.25)),
+                    0.025,
+                    0.65,
+                )
+                continue
 
-        if not records:
-            for chain, smiles in enumerate(current_smiles):
-                if any(item is None for item in smiles):
-                    continue
-                canonical = tuple(str(item) for item in smiles)
-                if (
-                    len(set(canonical)) == PROPOSAL_BATCH_SIZE
-                    and not any(item in self.attempted for item in canonical)
-                ):
-                    records[canonical] = float(current_scores[chain])
-        if not records:
-            chosen = self.emergency_prior_batch(gp)
-        else:
-            chosen = list(max(records.items(), key=lambda item: item[1])[0])
+            log_uniform = math.log(
+                max(float(self.rng.random()), 1.0e-300)
+            )
+            accepted = log_uniform < 2.0 * (proposal.score - current.score)
+            adaptation = math.exp(
+                learning_rate * ((1.0 if accepted else 0.0) - 0.25)
+            )
+            if accepted:
+                accepted_total += 1
+                for member in members:
+                    if proposal.smiles[int(member)] != current.smiles[int(member)]:
+                        proposal.stalls[int(member)] = 0
+                    else:
+                        proposal.stalls[int(member)] = (
+                            current.stalls[int(member)] + 1
+                        )
+                proposal.betas[members] = np.clip(
+                    current.betas[members] * adaptation, 0.025, 0.65
+                )
+                current = proposal
+                if current.score > best.score:
+                    best = current.snapshot()
+            else:
+                current.stalls[members] += 1
+                current.betas[members] = np.clip(
+                    current.betas[members] * adaptation, 0.025, 0.65
+                )
+
+        chosen = list(best.smiles)
 
         if len(chosen) != PROPOSAL_BATCH_SIZE or len(set(chosen)) != len(chosen):
             raise RuntimeError("GIBBON pCN failed to construct a unique batch of ten")
+        if any(smiles in self.attempted for smiles in chosen):
+            raise RuntimeError("GIBBON pCN selected an already attempted molecule")
+        # Keep the actual Markov state (including per-member stalls) rather
+        # than resetting persistence to the best trace state selected below.
+        self.batch_state = current.snapshot()
         self.attempted.update(chosen)
         diagnostic(
-            f"gibbon_pcn labels={len(targets)} scouts={len(pool)} "
-            f"trace_batches={len(records)} "
+            f"persistent_gibbon_pcn labels={len(targets)} "
+            f"stochastic_support={len(support)} "
+            f"rejuvenation_candidates={rejuvenation_candidates} "
             f"acceptance={accepted_total / max(proposed_total, 1):.3f}"
         )
         return chosen
