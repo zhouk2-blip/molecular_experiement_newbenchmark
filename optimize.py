@@ -24,6 +24,14 @@ weight an absolute-score expected-improvement critic, which is fused with the
 lineage critic to prescreen the same whole-fragment candidate pool before ten
 molecules consume oracle calls.
 
+Oracle feedback also credits the exact attachment-typed motif replacements
+realized by evaluated repair lineages.  A shrinkage posterior admits only
+edits with positive observed child-versus-elite evidence, then transfers those
+motifs into compatible, distinct evaluated elites as a protected third one-hop
+seed channel.  The transferred seeds still undergo GenMol repair and compete
+under the unchanged absolute/lineage GP fusion alongside both original
+generators; no unevaluated molecule becomes a recursive lineage anchor.
+
 The implementation is inspired by the official GenMol implementation
 (https://github.com/NVIDIA-BioNeMo/genmol) and the official genetic-GFlowNet
 implementation (https://github.com/hyeonahkimm/genetic_gfn).  Corpus rows are
@@ -893,6 +901,35 @@ class Observation:
     source: str
 
 
+@dataclass(frozen=True)
+class TypedFragmentEdit:
+    """One attachment-compatible whole-motif replacement."""
+
+    signature: Tuple[int, ...]
+    from_fragment: int
+    to_fragment: int
+
+    def archive_key(self) -> Tuple[Tuple[int, ...], int]:
+        # The transferred capability is installing the verified motif at a
+        # compatible typed attachment context.  The observed source motif is
+        # retained for exact-match preference and diagnostics, but evidence is
+        # pooled across compatible source motifs so sparse wins can transfer.
+        return self.signature, self.to_fragment
+
+
+@dataclass(frozen=True)
+class TypedEditEvidence:
+    """Oracle-verified utility attached to one realized typed edit."""
+
+    edit: TypedFragmentEdit
+    child: str
+    parents: Tuple[str, ...]
+    source: str
+    rank_gain: float
+    weight: float
+    observed_round: int
+
+
 @dataclass
 class RepairSpec:
     smiles: str
@@ -901,6 +938,8 @@ class RepairSpec:
     all_fragments: bool
     parents: Tuple[str, ...] = ()
     edit: str = "unspecified"
+    typed_edits: Tuple[TypedFragmentEdit, ...] = ()
+    protected_fragments: Tuple[int, ...] = ()
 
 
 @dataclass
@@ -912,6 +951,7 @@ class Candidate:
     edit: str
     strength: float
     all_fragments: bool
+    typed_edits: Tuple[TypedFragmentEdit, ...] = ()
 
 
 @dataclass
@@ -923,6 +963,7 @@ class LineageRecord:
     edit: str
     strength: float
     all_fragments: bool
+    typed_edits: Tuple[TypedFragmentEdit, ...] = ()
 
 
 class HybridOptimizer:
@@ -964,6 +1005,11 @@ class HybridOptimizer:
         self.emitted_source: Dict[str, str] = {}
         self.emitted_lineage: Dict[str, Candidate] = {}
         self.lineage_records: List[LineageRecord] = []
+        self.typed_edit_evidence: Dict[
+            Tuple[Tuple[int, ...], int], List[TypedEditEvidence]
+        ] = collections.defaultdict(list)
+        self.edit_rng = np.random.default_rng(self.seed + 291721)
+        self.edit_archive_updates = 0
         self.fp_cache: Dict[str, Any] = {}
         self.mol_cache: Dict[str, Any] = {}
         self.gp_fp_cache: Dict[Tuple[str, str], Optional[np.ndarray]] = {}
@@ -1622,8 +1668,15 @@ class HybridOptimizer:
         """Mask complete motifs which have a port-compatible replacement."""
         ids = list(encoding.ids)
         masked = [False] * len(ids)
+        protected = set(int(value) for value in spec.protected_fragments)
         eligible: List[int] = []
         for position, signature in enumerate(encoding.signatures):
+            # A transferred, oracle-verified motif stays installed while the
+            # unchanged GenMol denoiser repairs another compatible motif in
+            # the same one-hop proposal.  Normal Graph-GA/direct specs carry
+            # no protected motif and therefore retain their exact hot path.
+            if ids[position] in protected:
+                continue
             alternatives = [
                 value for value in self.vocab.by_signature.get(signature, ())
                 if value != encoding.ids[position]
@@ -1644,13 +1697,32 @@ class HybridOptimizer:
     def repair_many(self, specs: Sequence[RepairSpec]) -> List[Candidate]:
         encoded: List[Tuple[GraphEncoding, RepairSpec, List[int], List[bool]]] = []
         for offset, spec in enumerate(specs):
-            stable = int(hashlib.sha256((spec.smiles + str(offset)).encode()).hexdigest()[:8], 16)
-            encoding = encode_molecule(spec.smiles, self.vocab, random.Random(self.seed + self.round * 100003 + stable))
-            if encoding is None or not encoding.ids:
-                continue
-            ids, mask = self._mask_encoding(encoding, spec)
-            if any(mask):
-                encoded.append((encoding, spec, ids, mask))
+            view_count = 6 if spec.protected_fragments else 1
+            for view in range(view_count):
+                stable_text = (
+                    spec.smiles + str(offset)
+                    if not spec.protected_fragments
+                    else spec.smiles + str(offset) + ":transfer:" + str(view)
+                )
+                stable = int(
+                    hashlib.sha256(stable_text.encode()).hexdigest()[:8],
+                    16,
+                )
+                encoding = encode_molecule(
+                    spec.smiles,
+                    self.vocab,
+                    random.Random(self.seed + self.round * 100003 + stable),
+                )
+                if encoding is None or not encoding.ids:
+                    continue
+                if spec.protected_fragments and not all(
+                    int(value) in encoding.ids for value in spec.protected_fragments
+                ):
+                    continue
+                ids, mask = self._mask_encoding(encoding, spec)
+                if any(mask):
+                    encoded.append((encoding, spec, ids, mask))
+                    break
         if not encoded:
             return []
 
@@ -1727,6 +1799,26 @@ class HybridOptimizer:
         output: List[Candidate] = []
         rows = values.detach().cpu().numpy()
         for row, (encoding, spec, _ids, _mask) in zip(rows, encoded):
+            realized_edits = list(spec.typed_edits)
+            for position, original_id in enumerate(encoding.ids):
+                replacement_id = int(row[position])
+                if (
+                    replacement_id >= FIRST_FRAGMENT_ID
+                    and replacement_id != original_id
+                    and self.vocab.id_signature.get(replacement_id)
+                    == encoding.signatures[position]
+                ):
+                    realized_edits.append(
+                        TypedFragmentEdit(
+                            encoding.signatures[position],
+                            int(original_id),
+                            replacement_id,
+                        )
+                    )
+            # A repeated motif can expose the same edit in more than one graph
+            # view.  Credit each realized typed operation at most once per
+            # oracle proposal.
+            realized_edits = list(dict.fromkeys(realized_edits))
             output.append(
                 Candidate(
                     assemble_graph(encoding, row[: len(encoding.ids)], self.vocab),
@@ -1736,8 +1828,270 @@ class HybridOptimizer:
                     spec.edit,
                     spec.strength,
                     spec.all_fragments,
+                    tuple(realized_edits),
                 )
             )
+        return output
+
+    def _update_typed_edit_archive(
+        self, records: Sequence[LineageRecord]
+    ) -> None:
+        """Attach task-local oracle evidence to realized typed motif edits."""
+        if not records:
+            return
+        ranks = self.empirical_ranks()
+        added = 0
+        positive = 0
+        for record in records:
+            if record.child not in ranks or not record.typed_edits:
+                continue
+            parent_ranks = [
+                ranks[value] for value in record.parents if value in ranks
+            ]
+            if not parent_ranks:
+                continue
+            gain = float(ranks[record.child] - max(parent_ranks))
+            # A composite one-hop proposal can contain a transferred motif and
+            # one GenMol repair.  Each archive key receives the observed gain
+            # once, with fractional evidence so composite edits cannot count a
+            # single oracle label multiple times.
+            edits_by_key: Dict[
+                Tuple[Tuple[int, ...], int], TypedFragmentEdit
+            ] = {}
+            for edit in record.typed_edits:
+                if (
+                    edit.to_fragment < FIRST_FRAGMENT_ID
+                    or self.vocab.id_signature.get(edit.to_fragment)
+                    != edit.signature
+                ):
+                    continue
+                previous = edits_by_key.get(edit.archive_key())
+                if previous is None or (
+                    previous.from_fragment == UNK_ID
+                    and edit.from_fragment != UNK_ID
+                ):
+                    edits_by_key[edit.archive_key()] = edit
+            if not edits_by_key:
+                continue
+            weight = 1.0 / math.sqrt(float(len(edits_by_key)))
+            for key, edit in edits_by_key.items():
+                self.typed_edit_evidence[key].append(
+                    TypedEditEvidence(
+                        edit=edit,
+                        child=record.child,
+                        parents=record.parents,
+                        source=record.source,
+                        rank_gain=gain,
+                        weight=weight,
+                        observed_round=self.round + 1,
+                    )
+                )
+                added += 1
+                positive += int(gain > 0.0)
+        self.edit_archive_updates += added
+        if added:
+            posterior_rows = self._typed_edit_posteriors()
+            jlog(
+                {
+                    "event": "oracle_verified_typed_edit_archive",
+                    "round": self.round + 1,
+                    "new_evidence": added,
+                    "new_positive": positive,
+                    "evidence": self.edit_archive_updates,
+                    "keys": len(self.typed_edit_evidence),
+                    "transfer_eligible_keys": sum(
+                        row["eligible"] for row in posterior_rows
+                    ),
+                }
+            )
+
+    def _typed_edit_posteriors(self) -> List[Dict[str, Any]]:
+        """Return shrinkage posteriors over attachment-typed motif utility."""
+        rows: List[Dict[str, Any]] = []
+        prior_weight = 2.0
+        prior_scale = 0.12
+        for key, evidence in self.typed_edit_evidence.items():
+            if not evidence:
+                continue
+            weights = np.asarray([row.weight for row in evidence], dtype=np.float64)
+            gains = np.asarray([row.rank_gain for row in evidence], dtype=np.float64)
+            total_weight = float(weights.sum())
+            mean = float(np.dot(weights, gains) / (prior_weight + total_weight))
+            empirical_variance = float(
+                (
+                    prior_weight * prior_scale * prior_scale
+                    + np.dot(weights, np.square(gains - mean))
+                )
+                / (prior_weight + total_weight)
+            )
+            noise = max(0.04, math.sqrt(max(0.0, empirical_variance)))
+            standard_error = noise / math.sqrt(prior_weight + total_weight)
+            probability_positive = 0.5 * (
+                1.0
+                + math.erf(
+                    mean / max(1e-12, standard_error * math.sqrt(2.0))
+                )
+            )
+            positive_evidence = [row for row in evidence if row.rank_gain > 0.0]
+            rows.append(
+                {
+                    "key": key,
+                    "mean": mean,
+                    "standard_error": standard_error,
+                    "probability_positive": probability_positive,
+                    "positive_evidence": positive_evidence,
+                    "evidence": evidence,
+                    # Transfer never activates from uncertainty alone: at
+                    # least one actual child must have beaten its evaluated
+                    # parent, and the pooled posterior must still favor gain.
+                    "eligible": bool(positive_evidence)
+                    and probability_positive >= 0.55
+                    and mean + standard_error > 0.0,
+                }
+            )
+        return rows
+
+    def _apply_typed_fragment_edit(
+        self,
+        target: Observation,
+        donor: TypedEditEvidence,
+        attempt: int,
+    ) -> Optional[Tuple[str, TypedFragmentEdit]]:
+        """Install one verified motif into a compatible evaluated elite."""
+        requested = donor.edit
+        if (
+            requested.to_fragment < FIRST_FRAGMENT_ID
+            or self.vocab.id_signature.get(requested.to_fragment)
+            != requested.signature
+        ):
+            return None
+        stable = int(
+            hashlib.sha256(
+                (
+                    target.smiles
+                    + signature_key(requested.signature)
+                    + str(requested.to_fragment)
+                    + str(self.round)
+                    + str(attempt)
+                ).encode()
+            ).hexdigest()[:12],
+            16,
+        )
+        view_rng = random.Random(self.seed + 170003 * (self.round + 1) + stable)
+        for _view in range(6):
+            encoding = encode_molecule(target.smiles, self.vocab, view_rng)
+            if encoding is None or len(encoding.ids) < 2:
+                continue
+            compatible = [
+                position
+                for position, signature in enumerate(encoding.signatures)
+                if signature == requested.signature
+                and encoding.ids[position] != requested.to_fragment
+            ]
+            if not compatible:
+                continue
+            exact = [
+                position
+                for position in compatible
+                if encoding.ids[position] == requested.from_fragment
+            ]
+            position = view_rng.choice(exact or compatible)
+            replacement_ids = list(encoding.ids)
+            actual = TypedFragmentEdit(
+                requested.signature,
+                int(replacement_ids[position]),
+                requested.to_fragment,
+            )
+            replacement_ids[position] = requested.to_fragment
+            transferred = assemble_graph(encoding, replacement_ids, self.vocab)
+            if transferred is None or transferred == target.smiles:
+                continue
+            return transferred, actual
+        return None
+
+    def _typed_edit_transfer_specs(self, count: int) -> List[RepairSpec]:
+        """Create protected one-hop transfer seeds from verified edit posteriors."""
+        posterior_rows = [
+            row for row in self._typed_edit_posteriors() if row["eligible"]
+        ]
+        elite = self.top_quantile()
+        if not posterior_rows or len(elite) < 2 or count <= 0:
+            return []
+
+        output: List[RepairSpec] = []
+        generated: set = set()
+        uses: collections.Counter = collections.Counter()
+        attempts = 0
+        while len(output) < count and attempts < max(32, count * 8):
+            attempts += 1
+            scored_rows: List[Tuple[float, Dict[str, Any]]] = []
+            for row in posterior_rows:
+                sampled = float(
+                    self.edit_rng.normal(row["mean"], row["standard_error"])
+                )
+                sampled += 0.02 * math.log1p(len(row["positive_evidence"]))
+                sampled -= 0.025 * uses[row["key"]]
+                scored_rows.append((sampled, row))
+            _sampled, selected_row = max(
+                scored_rows,
+                key=lambda value: (value[0], value[1]["probability_positive"]),
+            )
+            positive_rows: List[TypedEditEvidence] = selected_row[
+                "positive_evidence"
+            ]
+            donor_weights = np.asarray(
+                [max(1e-6, row.rank_gain * row.weight) for row in positive_rows],
+                dtype=np.float64,
+            )
+            donor_weights /= donor_weights.sum()
+            donor = positive_rows[
+                int(self.edit_rng.choice(len(positive_rows), p=donor_weights))
+            ]
+            forbidden = set(donor.parents)
+            forbidden.add(donor.child)
+            targets = [row for row in elite if row.smiles not in forbidden]
+            if not targets:
+                uses[selected_row["key"]] += 1
+                continue
+            target_weights = np.asarray(
+                [(len(targets) - index) ** 2 for index in range(len(targets))],
+                dtype=np.float64,
+            )
+            target_weights /= target_weights.sum()
+            target = targets[
+                int(self.edit_rng.choice(len(targets), p=target_weights))
+            ]
+            transferred = self._apply_typed_fragment_edit(target, donor, attempts)
+            uses[selected_row["key"]] += 1
+            if transferred is None:
+                continue
+            seed_smiles, actual_edit = transferred
+            if seed_smiles in generated:
+                continue
+            generated.add(seed_smiles)
+            output.append(
+                RepairSpec(
+                    seed_smiles,
+                    "typed_edit_transfer",
+                    0.42 + 0.18 * self.rng.random(),
+                    False,
+                    (target.smiles,),
+                    "typed_fragment_transfer+fragment_remask",
+                    (actual_edit,),
+                    (actual_edit.to_fragment,),
+                )
+            )
+        jlog(
+            {
+                "event": "typed_fragment_edit_transfer",
+                "round": self.round + 1,
+                "archive_keys": len(self.typed_edit_evidence),
+                "eligible_keys": len(posterior_rows),
+                "requested": count,
+                "created": len(output),
+                "attempts": attempts,
+            }
+        )
         return output
 
     def _proposal_specs(self, count: int) -> List[RepairSpec]:
@@ -1772,6 +2126,11 @@ class HybridOptimizer:
                     "fragment_remask",
                 )
             )
+        # The archive is allowed to add a channel only after oracle-positive
+        # evidence exists.  Extra compatible seeds are generated here because
+        # they still pass through the same bounded GenMol repair and fused GP
+        # pool prescreen as both established channels.
+        transfer_specs = self._typed_edit_transfer_specs(max(12, count // 4))
 
         # The first feedback batch retains the parent's equal interleaving.  As
         # soon as paired offspring evidence exists, one Bayesian-bootstrap
@@ -1781,7 +2140,9 @@ class HybridOptimizer:
             specs: List[RepairSpec] = []
             graph_index = 0
             direct_index = 0
-            for index in range(count):
+            transfer_quota = min(len(transfer_specs), max(2, count // 6))
+            base_count = count - transfer_quota
+            for index in range(base_count):
                 if index % 2 == 0 and graph_index < len(graph_specs):
                     specs.append(graph_specs[graph_index])
                     graph_index += 1
@@ -1791,9 +2152,12 @@ class HybridOptimizer:
                 elif graph_index < len(graph_specs):
                     specs.append(graph_specs[graph_index])
                     graph_index += 1
+            specs.extend(transfer_specs[:transfer_quota])
+            if transfer_quota:
+                self.rng.shuffle(specs)
         else:
             model_index = int(self.posterior_rng.integers(0, len(self.gain_models)))
-            candidates = graph_specs + direct_specs
+            candidates = graph_specs + direct_specs + transfer_specs
             scored: List[Tuple[float, float, int, RepairSpec]] = []
             for index, spec in enumerate(candidates):
                 context = Candidate(
@@ -1804,6 +2168,7 @@ class HybridOptimizer:
                     spec.edit,
                     spec.strength,
                     spec.all_fragments,
+                    spec.typed_edits,
                 )
                 predictions = self._gain_predictions(context, ranks)
                 sampled_gain = float(predictions[model_index]) if len(predictions) else -1.0
@@ -1817,6 +2182,18 @@ class HybridOptimizer:
                 source_rows = [row for row in scored if row[3].source == source]
                 for row in source_rows[:minimum]:
                     selected_indices.add(row[2])
+            # A verified edit capability must remain behaviorally testable even
+            # before the whole-molecule lineage model has learned a coefficient
+            # for its new source.  This share protects the edit hypothesis while
+            # leaving a majority of the pass to the two confirmed generators.
+            transfer_minimum = min(
+                len(transfer_specs), max(2, count // 6)
+            )
+            transfer_rows = [
+                row for row in scored if row[3].source == "typed_edit_transfer"
+            ]
+            for row in transfer_rows[:transfer_minimum]:
+                selected_indices.add(row[2])
             for row in scored:
                 if len(selected_indices) >= count:
                     break
@@ -1851,6 +2228,7 @@ class HybridOptimizer:
                 candidate.edit,
                 candidate.strength,
                 candidate.all_fragments,
+                candidate.typed_edits,
             )
         )
 
@@ -1911,7 +2289,11 @@ class HybridOptimizer:
         }
         primary_sources = {
             candidate.source for candidate in remaining
-            if candidate.source in ("graph_ga_repair", "direct_diffusion")
+            if candidate.source in (
+                "graph_ga_repair",
+                "direct_diffusion",
+                "typed_edit_transfer",
+            )
         }
         while remaining and len(selected) < BATCH_SIZE:
             best_index = 0
@@ -2100,6 +2482,8 @@ class HybridOptimizer:
                 "sources": dict(collections.Counter(value.source for value in chosen)),
                 "spec_sources": dict(self.last_spec_allocation),
                 "lineage_records": len(self.lineage_records),
+                "typed_edit_evidence": self.edit_archive_updates,
+                "typed_edit_keys": len(self.typed_edit_evidence),
                 "raw": int(self.generation_counter["raw"]),
                 "invalid": int(self.generation_counter["invalid"]),
                 "duplicate": int(self.generation_counter["duplicate"]),
@@ -2219,6 +2603,7 @@ class HybridOptimizer:
         # predictive likelihood is out-of-sample evidence about fingerprint
         # competence rather than an in-sample fit statistic.
         self._update_absolute_gp_likelihood(labeled)
+        new_lineage_records: List[LineageRecord] = []
         for canonical, score in labeled:
             was_known = canonical in self.by_smiles
             source = self.emitted_source.get(canonical, "feedback")
@@ -2229,17 +2614,19 @@ class HybridOptimizer:
                     value for value in lineage.parents if value in self.by_smiles
                 )
                 if parents:
-                    self.lineage_records.append(
-                        LineageRecord(
-                            canonical,
-                            lineage.source,
-                            lineage.seed_smiles,
-                            parents,
-                            lineage.edit,
-                            lineage.strength,
-                            lineage.all_fragments,
-                        )
+                    record = LineageRecord(
+                        canonical,
+                        lineage.source,
+                        lineage.seed_smiles,
+                        parents,
+                        lineage.edit,
+                        lineage.strength,
+                        lineage.all_fragments,
+                        lineage.typed_edits,
                     )
+                    self.lineage_records.append(record)
+                    new_lineage_records.append(record)
+        self._update_typed_edit_archive(new_lineage_records)
         current_best = max((row.score for row in self.observations), default=previous_best)
         self.stagnation = self.stagnation + 1 if current_best <= previous_best else 0
         self.last_best = current_best
