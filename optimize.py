@@ -42,10 +42,14 @@ Method (InVirtuoGen family, arXiv:2509.26405 / github.com/invirtuolabs/InVirtuoG
 * Feedback .......... after every accepted batch the flow denoiser is fine-tuned
   with scale-free quantile-rank advantages (no raw score magnitude, no absolute
   epsilon) plus an unlabeled-corpus anchor term that keeps the generator on the
-  drug-like manifold.  A tie-fraction guard zeroes the advantage of every label
-  that is bit-identical to the modal label of a tie-saturated batch and, when
-  the history carries no above-modal molecule at all, reverts sampling to
-  prior-plus-length-diversity.
+  drug-like manifold.  Re-noise and core proposals retain their scored donor
+  until feedback; a child with positive donor-relative quantile-rank gain also
+  contributes an auxiliary loss only on changed fragment spans whose attachment
+  labels match a donor fragment.  This makes oracle-verified local substitutions
+  reusable without replacing the whole-sequence update.  A tie-fraction guard
+  zeroes the advantage of every label that is bit-identical to the modal label
+  of a tie-saturated batch and, when the history carries no above-modal molecule
+  at all, reverts sampling to prior-plus-length-diversity.
 * Acquisition ....... every accepted batch also updates predictive-likelihood
   weights over complementary Tanimoto-kernel Gaussian processes (ECFP, FCFP,
   path, atom-pair, torsion, and MACCS views).  The next round decodes a broad
@@ -121,6 +125,9 @@ MAX_PRIMARY_PASSES = 6
 MAX_FALLBACK_PASSES = 4
 MAX_RECOMBINATIONS = 400
 PRESCREEN_POOL = 64             # broad flow pool ranked before ten oracle calls
+FRAGMENT_CREDIT_REPLAY = 96     # bounded task-local verified edit archive
+FRAGMENT_CREDIT_BATCH = 24      # strongest edit examples per auxiliary update
+FRAGMENT_CREDIT_SCALE = 0.5     # auxiliary term beside unchanged sequence loss
 GP_NOISE = 0.10                 # observation variance in standardized-score space
 GP_JITTER = 1e-6
 GP_FINGERPRINTS = ("ecfp", "fcfp", "rdk", "atom_pair", "torsion", "maccs")
@@ -491,6 +498,89 @@ def decode_sequence(ids: Sequence[int], vocab: Vocab) -> Optional[str]:
         if Chem.MolFromSmiles(frag) is None:
             return None
     return bridge_fragments(frags)
+
+
+def attachment_aligned_delta_mask(child_ids: Sequence[int],
+                                  donor_ids: Sequence[int],
+                                  vocab: Vocab) -> Optional[List[bool]]:
+    """Token mask for changed child fragments with the donor's exact ports.
+
+    Proposal rows preserve the labelled SAFE/BRICS fragmentation that actually
+    passed through the flow.  Aligning complete fragments by their multiset of
+    attachment labels is deliberately stricter than aligning characters: a
+    credited child fragment can replace donor chemistry, but cannot receive
+    credit for inventing or deleting an attachment.  At least one unchanged
+    fragment must remain, so this auxiliary signal is genuinely a local delta
+    rather than a second whole-molecule imitation objective.
+    """
+    child = [int(v) for v in child_ids if int(v) != PAD_ID]
+    donor = [int(v) for v in donor_ids if int(v) != PAD_ID]
+    if not child or not donor:
+        return None
+
+    def spans(ids: List[int]):
+        out = []
+        start = 0
+        for pos in range(len(ids) + 1):
+            boundary = pos == len(ids)
+            if not boundary:
+                idx = ids[pos]
+                if idx < 0 or idx >= vocab.size:
+                    return []
+                boundary = vocab.itos[idx] == SEP
+            if not boundary:
+                continue
+            if pos <= start:
+                return []
+            tokens = tuple(vocab.itos[idx] for idx in ids[start:pos])
+            labels = []
+            for token in tokens:
+                match = DUMMY_RE.fullmatch(token)
+                if match is not None:
+                    labels.append(int(match.group(1)))
+            out.append({"start": start, "end": pos, "tokens": tokens,
+                        "ports": tuple(sorted(labels))})
+            start = pos + 1
+        return out
+
+    child_spans = spans(child)
+    donor_spans = spans(donor)
+    if not child_spans or not donor_spans:
+        return None
+
+    # Match exact fragments first.  Two leaf fragments can carry the same port
+    # signature, so greedy changed-fragment matching before this pass could
+    # consume the donor copy needed to recognize the retained scaffold.
+    available = set(range(len(donor_spans)))
+    retained = set()
+    for child_pos, span in enumerate(child_spans):
+        if not span["ports"]:
+            continue
+        for donor_pos in sorted(available):
+            donor = donor_spans[donor_pos]
+            if (donor["ports"] == span["ports"]
+                    and donor["tokens"] == span["tokens"]):
+                available.remove(donor_pos)
+                retained.add(child_pos)
+                break
+
+    changed: List[Dict[str, Any]] = []
+    for child_pos, span in enumerate(child_spans):
+        if child_pos in retained or not span["ports"]:
+            continue
+        donor_pos = next((pos for pos in sorted(available)
+                          if donor_spans[pos]["ports"] == span["ports"]), None)
+        if donor_pos is not None:
+            available.remove(donor_pos)
+            changed.append(span)
+
+    if not changed or not retained:
+        return None
+    mask = [False] * len(child)
+    for span in changed:
+        for pos in range(int(span["start"]), int(span["end"])):
+            mask[pos] = True
+    return mask if any(mask) else None
 
 
 def strip_labels(frag: str) -> Optional[str]:
@@ -1034,6 +1124,14 @@ class Optimizer:
         self.block_cache: Dict[str, Any] = {}
         self._mcs_key: Tuple[str, ...] = ()
         self._mcs_query = None
+        # Only the ten emitted molecules survive here.  Each record is local to
+        # this objective process and is consumed by the immediately following
+        # feedback message, so labels and lineage can never cross tasks.
+        self.pending_lineage: Dict[str, Dict[str, Any]] = {}
+        self.fragment_credit_replay: List[Dict[str, Any]] = []
+        self.fragment_credit_total = 0
+        self.fragment_credit_tokens = 0
+        self.fragment_credit_new = 0
         self.cum: collections.Counter = collections.Counter()
         self.batch_index = 0
         self.dup_rate = 0.0
@@ -1486,7 +1584,9 @@ class Optimizer:
         tail_tokens = fragments_to_tokens(others) if others else []
         tail = self.vocab.encode(tail_tokens) if tail_tokens else None
         return {"prompt": prompt, "tail": tail, "kind": kind,
-                "query": core_query(mol, core), "core_atoms": len(core)}
+                "query": core_query(mol, core), "core_atoms": len(core),
+                "donor_smiles": parent.smiles,
+                "donor_ids": prompt + tail if tail is not None else None}
 
     def core_ok(self, smiles: str, query) -> bool:
         """Does a candidate still carry the clamped core?"""
@@ -1672,7 +1772,9 @@ class Optimizer:
                     spec: Dict[str, Any] = {"length": length, "prompt": prompt,
                                             "source": "constrained",
                                             "core_query": con["query"],
-                                            "core_kind": con["kind"]}
+                                            "core_kind": con["kind"],
+                                            "donor_smiles": con["donor_smiles"],
+                                            "donor_ids": con["donor_ids"]}
                     if tail:
                         spec["tail_data"] = tail
                         spec["tail_keep"] = lo + (hi - lo) * self.rng.random()
@@ -1684,7 +1786,8 @@ class Optimizer:
             jitter = self.rng.randint(-6, 6)
             length = max(12, min(self.block, len(ids) + jitter))
             specs.append({"length": length, "data": ids, "keep_t": t_keep,
-                          "source": "renoise"})
+                          "source": "renoise", "donor_smiles": parent.smiles,
+                          "donor_ids": list(ids)})
         return specs
 
     def prior_specs(self, n: int) -> List[Dict[str, Any]]:
@@ -1702,17 +1805,20 @@ class Optimizer:
         st: collections.Counter = collections.Counter()
         pool: List[str] = []
         pool_sources: List[str] = []
+        pool_lineage: List[Optional[Dict[str, Any]]] = []
         pool_set: set = set()
         pool_fps: List[Any] = []
         kinds: collections.Counter = collections.Counter()
         # candidates from the constrained channel that lost the clamped core are
         # deferred, not thrown away: they enter the funnel only if the broad pool
         # cannot be filled with core-preserving proposals.
-        deferred: List[str] = []
+        deferred: List[Tuple[str, Optional[Dict[str, Any]]]] = []
         deferred_used = 0
+        self.pending_lineage = {}
 
         def offer(smi: Optional[str], source: str, fallback: bool, cap: float,
-                  allow_seen: bool = False) -> None:
+                  allow_seen: bool = False,
+                  lineage: Optional[Dict[str, Any]] = None) -> None:
             """Push one raw candidate through the local validation funnel."""
             st["raw"] += 1
             if fallback:
@@ -1740,6 +1846,7 @@ class Optimizer:
                     pool_fps.append(fp)
             pool.append(smi)
             pool_sources.append(source)
+            pool_lineage.append(lineage)
             pool_set.add(smi)
 
         def consume(rows, specs, fallback: bool, cap: float) -> int:
@@ -1751,10 +1858,18 @@ class Optimizer:
                 ids = [int(v) for v in row if int(v) != PAD_ID]
                 smi = decode_sequence(ids, self.vocab) if self.vocab is not None else None
                 query = None if fallback else spec.get("core_query")
+                lineage = None
+                donor_ids = None if fallback else spec.get("donor_ids")
+                donor_smiles = None if fallback else spec.get("donor_smiles")
+                if donor_smiles and donor_ids and ids:
+                    lineage = {"donor_smiles": donor_smiles,
+                               "donor_ids": list(donor_ids),
+                               "child_ids": ids,
+                               "source": spec.get("source")}
                 if query is not None and smi is not None and not self.core_ok(smi, query):
                     st["core_rejected"] += 1
                     if len(deferred) < MAX_DEFERRED:
-                        deferred.append(smi)
+                        deferred.append((smi, lineage))
                     else:
                         st["screened_out"] += 1
                     continue
@@ -1762,7 +1877,8 @@ class Optimizer:
                     st["core_kept"] += 1
                     kinds[spec.get("core_kind", "core")] += 1
                 offer(smi, "fallback" if fallback else spec["source"], fallback,
-                      CORE_SIM_CAP if query is not None else cap)
+                      CORE_SIM_CAP if query is not None else cap,
+                      lineage=lineage)
             return examined
 
         noise = 0.3 + 0.5 * min(1.0, self.dup_rate)
@@ -1786,9 +1902,9 @@ class Optimizer:
         # core-losing constrained candidates are still valid flow proposals: use
         # them before falling back to the unconditional prior.
         while len(pool) < PRESCREEN_POOL and deferred_used < len(deferred):
-            smi = deferred[deferred_used]
+            smi, lineage = deferred[deferred_used]
             deferred_used += 1
-            offer(smi, "constrained_offcore", False, SIM_CAP)
+            offer(smi, "constrained_offcore", False, SIM_CAP, lineage=lineage)
 
         fb_passes = 0
         while len(pool) < PRESCREEN_POOL and fb_passes < MAX_FALLBACK_PASSES:
@@ -1843,6 +1959,11 @@ class Optimizer:
         selected = self.prescreen(pool)
         emitted = [pool[index] for index in selected]
         selected_sources = [pool_sources[index] for index in selected]
+        selected_lineage = [pool_lineage[index] for index in selected]
+        self.pending_lineage = {
+            smi: lineage for smi, lineage in zip(emitted, selected_lineage)
+            if lineage is not None
+        }
         sources = collections.Counter(selected_sources)
         all_sources = collections.Counter(pool_sources)
         st["prescreened_out"] = max(0, len(pool) - len(emitted))
@@ -1887,6 +2008,8 @@ class Optimizer:
             "emitted_fallback": int(fb_emitted),
             "invariant_ok": bool(bucket_sum == st["raw"]),
             "prescreen_pool": int(len(pool)),
+            "lineage_pool": int(sum(item is not None for item in pool_lineage)),
+            "lineage_emitted": int(sum(item is not None for item in selected_lineage)),
             "pool_sources": {k: int(v) for k, v in sorted(all_sources.items())},
             "sources": {k: int(v) for k, v in sorted(sources.items())},
             "gp_models": sorted(self.gp_models),
@@ -1903,6 +2026,83 @@ class Optimizer:
         return emitted
 
     # -- feedback ----------------------------------------------------------
+
+    @staticmethod
+    def quantile_rank(value: float, reference: Sequence[float]) -> Optional[float]:
+        """Tie-aware ordinal rank in [0, 1], independent of score scale."""
+        if not reference:
+            return None
+        below = sum(float(other) < float(value) for other in reference)
+        equal = sum(float(other) == float(value) for other in reference)
+        return (below + 0.5 * equal) / len(reference)
+
+    def update_fragment_credit(self, labeled: Sequence[Tuple[str, float]],
+                               batch_modal: Optional[float] = None) -> None:
+        """Archive oracle-verified, donor-relative attachment-local improvements."""
+        reference = self.scores()
+        added = 0
+        added_tokens = 0
+        source_counts: collections.Counter = collections.Counter()
+        for smiles, score in labeled:
+            # Match the inherited tie guard: a tie-saturated batch may teach
+            # only observations strictly above its modal label.
+            if batch_modal is not None and float(score) <= float(batch_modal):
+                continue
+            lineage = self.pending_lineage.get(smiles)
+            if lineage is None or self.vocab is None:
+                continue
+            donor = self.by_smiles.get(lineage.get("donor_smiles"))
+            if donor is None:
+                continue
+            child_rank = self.quantile_rank(float(score), reference)
+            donor_rank = self.quantile_rank(float(donor.score), reference)
+            if child_rank is None or donor_rank is None:
+                continue
+            gain = max(0.0, child_rank - donor_rank)
+            if gain <= 0.0:
+                continue
+            child_ids = [int(v) for v in lineage.get("child_ids", [])]
+            donor_ids = [int(v) for v in lineage.get("donor_ids", [])]
+            delta_mask = attachment_aligned_delta_mask(
+                child_ids, donor_ids, self.vocab
+            )
+            if delta_mask is None or len(delta_mask) != len(child_ids):
+                continue
+            n_tokens = sum(bool(value) for value in delta_mask)
+            if n_tokens <= 0:
+                continue
+            self.fragment_credit_replay.append({
+                "ids": child_ids,
+                "mask": delta_mask,
+                "weight": float(gain),
+                "source": lineage.get("source") or "lineage",
+            })
+            added += 1
+            added_tokens += n_tokens
+            source_counts[lineage.get("source") or "lineage"] += 1
+
+        # Keep the strongest true-rank improvements.  The archive is bounded and
+        # belongs to one fresh objective process, just like the labeled history.
+        self.fragment_credit_replay.sort(
+            key=lambda item: float(item["weight"]), reverse=True
+        )
+        del self.fragment_credit_replay[FRAGMENT_CREDIT_REPLAY:]
+        self.fragment_credit_new = added
+        self.fragment_credit_total += added
+        self.fragment_credit_tokens += added_tokens
+        self.pending_lineage = {}
+        jlog({
+            "event": "fragment_credit_update",
+            "batch": self.batch_index,
+            "lineage_labeled": int(len(labeled)),
+            "credits_added": int(added),
+            "changed_tokens_added": int(added_tokens),
+            "replay_size": int(len(self.fragment_credit_replay)),
+            "sources": {key: int(value)
+                        for key, value in sorted(source_counts.items())},
+            "cumulative_credits": int(self.fragment_credit_total),
+            "cumulative_changed_tokens": int(self.fragment_credit_tokens),
+        })
 
     def observe(self, accepted: List[Dict[str, Any]]) -> None:
         t_begin = time.monotonic()
@@ -1928,6 +2128,10 @@ class Optimizer:
             counts = collections.Counter(batch_scores)
             batch_modal, modal_n = counts.most_common(1)[0]
             degenerate = (modal_n / len(batch_scores)) >= 0.6
+
+        self.update_fragment_credit(
+            labeled, batch_modal if degenerate else None
+        )
 
         regime, _ = self.regime()
         # tie-fraction guard: bit-identical modal labels never carry advantage, and
@@ -1989,6 +2193,25 @@ class Optimizer:
             return
         weighted = [(o, a / mean_w) for o, a in weighted]
 
+        # The inherited whole-sequence objective above remains the base update.
+        # This second replay contains only true-label improvements over the exact
+        # scored donor and only the attachment-aligned child spans identified at
+        # feedback time.
+        credit = self.fragment_credit_replay[:FRAGMENT_CREDIT_BATCH]
+        credit_rows: List[List[int]] = []
+        credit_masks: List[List[bool]] = []
+        credit_weights: List[float] = []
+        if credit:
+            credit_mean = sum(float(item["weight"]) for item in credit) / len(credit)
+            if credit_mean > 0.0:
+                for item in credit:
+                    ids = [int(value) for value in item["ids"]][:self.block]
+                    mask = [bool(value) for value in item["mask"]][:len(ids)]
+                    if ids and len(mask) == len(ids) and any(mask):
+                        credit_rows.append(ids)
+                        credit_masks.append(mask)
+                        credit_weights.append(float(item["weight"]) / credit_mean)
+
         steps = 8 if self.pressure() == 0 else 3
         anchor_n = 24 if self.anchor is not None else 0
         lam = 0.5
@@ -1997,6 +2220,8 @@ class Optimizer:
         amp_dtype = torch.bfloat16 if use_amp else torch.float32
         self.model.train()
         losses = 0.0
+        auxiliary_losses = 0.0
+        auxiliary_steps = 0
         done = 0
         try:
             for _ in range(steps):
@@ -2046,6 +2271,52 @@ class Optimizer:
                 per_seq = (loss_tok * token_mask.float()).sum(dim=1) / \
                     token_mask.float().sum(dim=1).clamp_min(1.0)
                 loss = (per_seq * weights * tw).sum() / weights.sum().clamp_min(1e-6)
+
+                if credit_rows:
+                    credit_width = max(len(row) for row in credit_rows)
+                    cb = len(credit_rows)
+                    credit_x1 = torch.zeros((cb, credit_width), dtype=torch.long)
+                    credit_delta = torch.zeros((cb, credit_width), dtype=torch.bool)
+                    for i, (row, mask) in enumerate(zip(credit_rows, credit_masks)):
+                        credit_x1[i, :len(row)] = torch.tensor(row, dtype=torch.long)
+                        credit_delta[i, :len(mask)] = torch.tensor(mask, dtype=torch.bool)
+                    credit_w = torch.tensor(credit_weights, dtype=torch.float32)
+                    credit_x1 = credit_x1.to(dev)
+                    credit_delta = credit_delta.to(dev)
+                    credit_w = credit_w.to(dev)
+                    credit_token_mask = credit_x1 != PAD_ID
+                    credit_delta &= credit_token_mask
+                    cu0 = torch.rand(1, device=dev)
+                    coffs = torch.arange(1, cb + 1, device=dev,
+                                         dtype=torch.float32) / cb
+                    credit_t = ((cu0 + coffs) % 1.0) * 0.98
+                    credit_x0 = torch.randint(
+                        self.vocab.first_content, self.vocab.size,
+                        credit_x1.shape, device=dev
+                    )
+                    credit_xt, _ = sample_path(torch, credit_t, credit_x0, credit_x1)
+                    credit_xt = torch.where(
+                        credit_token_mask, credit_xt,
+                        torch.full_like(credit_xt, PAD_ID)
+                    )
+                    with torch.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
+                        credit_logits = self.model(
+                            credit_xt, credit_t, credit_token_mask
+                        )
+                    credit_loss_tok = torch.nn.functional.cross_entropy(
+                        credit_logits.float().transpose(1, 2), credit_x1,
+                        reduction="none"
+                    )
+                    credit_per_seq = (
+                        credit_loss_tok * credit_delta.float()
+                    ).sum(dim=1) / credit_delta.float().sum(dim=1).clamp_min(1.0)
+                    credit_tw = time_weight(torch, credit_t)
+                    auxiliary = (
+                        credit_per_seq * credit_w * credit_tw
+                    ).sum() / credit_w.sum().clamp_min(1e-6)
+                    loss = loss + FRAGMENT_CREDIT_SCALE * auxiliary
+                    auxiliary_losses += float(auxiliary.detach())
+                    auxiliary_steps += 1
                 self.opt.zero_grad(set_to_none=True)
                 loss.backward()
                 torch.nn.utils.clip_grad_norm_(self.model.parameters(), 1.0)
@@ -2057,6 +2328,14 @@ class Optimizer:
         self.model.eval()
         jlog({"event": "finetune", "batch": self.batch_index, "steps": done,
               "elites": len(weighted), "loss": round(losses / max(1, done), 4),
+              "fragment_credit_examples": int(len(credit_rows)),
+              "fragment_credit_new": int(self.fragment_credit_new),
+              "fragment_credit_tokens": int(sum(sum(mask)
+                                                  for mask in credit_masks)),
+              "fragment_credit_steps": int(auxiliary_steps),
+              "fragment_credit_loss": round(
+                  auxiliary_losses / max(1, auxiliary_steps), 4
+              ),
               "stagnation": self.stagnation})
 
 
