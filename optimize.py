@@ -564,6 +564,16 @@ class CowboysOptimizer:
         self.attempted: set[str] = set()
         self.feature_cache: dict[str, np.ndarray] = {}
         self.posterior: BarkPosterior | None = None
+        # The pCN state is persistent across oracle batches.  A state consists
+        # of both a latent and one stochastic decoder draw; retaining both is
+        # important because rejecting a joint proposal must retain the decoded
+        # molecule whose acquisition value defined the current state.
+        self.chain_latents: torch.Tensor | None = None
+        self.chain_smiles: list[str | None] = []
+        self.chain_scores = np.empty(0, dtype=np.float64)
+        self.chain_betas = np.empty(0, dtype=np.float64)
+        self.chain_stalls = np.empty(0, dtype=np.int32)
+        self.batch_index = 0
 
     def feature(self, smiles: str) -> tuple[str, np.ndarray] | None:
         parsed = canonicalize(smiles)
@@ -660,6 +670,170 @@ class CowboysOptimizer:
             scores[np.asarray(valid_indices)] = valid_scores
         return smiles, scores, features
 
+    def score_molecules(self, smiles: list[str | None]) -> np.ndarray:
+        """Re-score persistent decoded states after the BARK posterior changes."""
+        if self.posterior is None:
+            raise RuntimeError("surrogate is not fitted")
+        scores = np.full(len(smiles), -32.0, dtype=np.float64)
+        valid_indices: list[int] = []
+        valid_features: list[np.ndarray] = []
+        for index, molecule in enumerate(smiles):
+            if molecule is None or molecule in self.attempted:
+                continue
+            features = self.feature_cache.get(molecule)
+            if features is None:
+                parsed = self.feature(molecule)
+                if parsed is None:
+                    continue
+                _, features = parsed
+            valid_indices.append(index)
+            valid_features.append(features)
+        if valid_indices:
+            values = self.posterior.log_probability_of_improvement(np.stack(valid_features))
+            scores[np.asarray(valid_indices)] = values
+        return scores
+
+    def unseen_target_scores(
+        self, smiles: list[str | None], acquisition_scores: np.ndarray
+    ) -> np.ndarray:
+        """Restrict the chain target to molecules still eligible for evaluation."""
+        scores = acquisition_scores.copy()
+        for index, molecule in enumerate(smiles):
+            if molecule is None or molecule in self.attempted:
+                scores[index] = -32.0
+        return scores
+
+    def initialize_chains(self, elite_latents: torch.Tensor, num_chains: int) -> None:
+        """Create task-conditioned joint latent/decoder states around scored elites."""
+        repeats = torch.arange(num_chains, device=self.device) % len(elite_latents)
+        anchors = elite_latents[repeats]
+        initial_beta = torch.linspace(
+            0.16, 0.42, num_chains, dtype=anchors.dtype, device=self.device
+        )[:, None]
+        self.chain_latents = torch.sqrt(1.0 - initial_beta.square()) * anchors
+        self.chain_latents = self.chain_latents + initial_beta * torch.randn_like(anchors)
+        self.chain_smiles, scores, _ = self.score_latents(
+            self.chain_latents, stochastic=True, temperature=0.85
+        )
+        self.chain_scores = self.unseen_target_scores(self.chain_smiles, scores)
+        self.chain_betas = np.linspace(0.12, 0.52, num_chains, dtype=np.float64)
+        self.chain_stalls = np.zeros(num_chains, dtype=np.int32)
+
+    def rejuvenate_chains(self, elite_latents: torch.Tensor) -> int:
+        """Offer stale chains acquisition-filtered pCN draws around current elites."""
+        if self.chain_latents is None:
+            raise RuntimeError("pCN population is not initialized")
+        num_chains = len(self.chain_smiles)
+        # Preserve most of the population.  Invalid, already-consumed, stalled,
+        # and low-acquisition states receive first access to newly scored elites.
+        priority = sorted(
+            range(num_chains),
+            key=lambda index: (
+                self.chain_smiles[index] is None,
+                self.chain_smiles[index] in self.attempted,
+                int(self.chain_stalls[index]),
+                -float(self.chain_scores[index]),
+            ),
+            reverse=True,
+        )
+        selected = np.asarray(priority[: max(1, num_chains // 4)], dtype=np.int64)
+        anchor_rows = torch.as_tensor(
+            (selected + self.batch_index) % len(elite_latents),
+            dtype=torch.long,
+            device=self.device,
+        )
+        anchors = elite_latents[anchor_rows]
+        jump = torch.as_tensor(
+            np.clip(self.chain_betas[selected], 0.22, 0.58),
+            dtype=anchors.dtype,
+            device=self.device,
+        )[:, None]
+        proposals = torch.sqrt(1.0 - jump.square()) * anchors
+        proposals = proposals + jump * torch.randn_like(anchors)
+        proposal_smiles, proposal_scores, _ = self.score_latents(
+            proposals, stochastic=True, temperature=0.85
+        )
+        proposal_scores = self.unseen_target_scores(proposal_smiles, proposal_scores)
+        log_uniform = np.log(np.maximum(self.rng.random(len(selected)), 1e-300))
+        accepted = np.asarray(
+            [
+                molecule is not None and molecule not in self.attempted
+                for molecule in proposal_smiles
+            ],
+            dtype=bool,
+        )
+        accepted &= log_uniform < (proposal_scores - self.chain_scores[selected])
+        for local_index in np.flatnonzero(accepted):
+            chain = int(selected[int(local_index)])
+            self.chain_latents[chain] = proposals[int(local_index)]
+            self.chain_smiles[chain] = proposal_smiles[int(local_index)]
+            self.chain_scores[chain] = proposal_scores[int(local_index)]
+            self.chain_stalls[chain] = 0
+        return int(accepted.sum())
+
+    def transition_chains(
+        self,
+        records: dict[str, tuple[float, int]],
+        steps: int,
+        minimum_beta: float = 0.0,
+    ) -> int:
+        """Run augmented-state pCN and retain acquisition-filtered novel states."""
+        if self.chain_latents is None:
+            raise RuntimeError("pCN population is not initialized")
+        num_chains = len(self.chain_smiles)
+        accepted_total = 0
+        for step in range(steps):
+            active_betas = np.maximum(self.chain_betas, minimum_beta)
+            beta_tensor = torch.as_tensor(
+                active_betas, dtype=self.chain_latents.dtype, device=self.device
+            )[:, None]
+            proposal = torch.sqrt(1.0 - beta_tensor.square()) * self.chain_latents
+            proposal = proposal + beta_tensor * torch.randn_like(self.chain_latents)
+            # The decoder draw is part of the proposal state.  This removes the
+            # greedy-decoder plateau while keeping the pCN prior-preserving move.
+            proposal_smiles, proposal_scores, _ = self.score_latents(
+                proposal, stochastic=True, temperature=0.85
+            )
+            proposal_scores = self.unseen_target_scores(proposal_smiles, proposal_scores)
+            log_uniform = np.log(np.maximum(self.rng.random(num_chains), 1e-300))
+            accepted = np.asarray(
+                [
+                    molecule is not None and molecule not in self.attempted
+                    for molecule in proposal_smiles
+                ],
+                dtype=bool,
+            )
+            accepted &= log_uniform < (proposal_scores - self.chain_scores)
+            if accepted.any():
+                accepted_tensor = torch.as_tensor(accepted, device=self.device)
+                self.chain_latents[accepted_tensor] = proposal[accepted_tensor]
+                for index in np.flatnonzero(accepted):
+                    chain = int(index)
+                    self.chain_smiles[chain] = proposal_smiles[chain]
+                    self.chain_scores[chain] = proposal_scores[chain]
+                accepted_total += int(accepted.sum())
+            self.chain_stalls = np.where(accepted, 0, self.chain_stalls + 1).astype(np.int32)
+
+            # Adapt only the normal population kernel.  Rejuvenation uses a
+            # temporary lower bound on jump size without overwriting that state.
+            if minimum_beta <= 0.0:
+                adaptation = 0.5 * ((step + 1) ** -0.6) * (
+                    accepted.astype(float) - 0.234
+                )
+                self.chain_betas = np.clip(
+                    self.chain_betas * np.exp(adaptation), 0.03, 0.90
+                )
+            if step < 3:
+                continue
+            for chain, molecule in enumerate(self.chain_smiles):
+                if molecule is None or molecule in self.attempted:
+                    continue
+                candidate = (float(self.chain_scores[chain]), chain)
+                old = records.get(molecule)
+                if old is None or candidate[0] > old[0]:
+                    records[molecule] = candidate
+        return accepted_total
+
     def suggest(self) -> list[str]:
         raw_features = np.stack([self.feature_cache[s] for s in self.history_smiles])
         targets = np.asarray(self.history_scores, dtype=np.float64)
@@ -669,54 +843,28 @@ class CowboysOptimizer:
         elite_smiles = [self.history_smiles[index] for index in ranking[: min(12, len(ranking))]]
         elite_latents = self.encode_smiles(elite_smiles)
         num_chains = 20
-        repeats = torch.arange(num_chains, device=self.device) % len(elite_smiles)
-        current = elite_latents[repeats].clone()
-        current = 0.98 * current + 0.20 * torch.randn_like(current)
-        current_smiles, current_score, _ = self.score_latents(current)
-        betas = np.linspace(0.12, 0.52, num_chains, dtype=np.float64)
+        rejuvenation_accepts = 0
+        if self.chain_latents is None:
+            self.initialize_chains(elite_latents, num_chains)
+        else:
+            # The BARK posterior changes after every observed batch, so scores
+            # for persistent decoded states must be refreshed before MH tests.
+            self.chain_scores = self.score_molecules(self.chain_smiles)
+            rejuvenation_accepts = self.rejuvenate_chains(elite_latents)
         records: dict[str, tuple[float, int]] = {}
+        accepted_total = self.transition_chains(records, steps=42)
 
-        for step in range(42):
-            beta_tensor = torch.as_tensor(betas, dtype=current.dtype, device=self.device)[:, None]
-            proposal = torch.sqrt(1.0 - beta_tensor.square()) * current
-            proposal = proposal + beta_tensor * torch.randn_like(current)
-            proposal_smiles, proposal_score, _ = self.score_latents(proposal)
-            log_uniform = np.log(np.maximum(self.rng.random(num_chains), 1e-300))
-            accepted = log_uniform < (proposal_score - current_score)
-            if accepted.any():
-                accepted_tensor = torch.as_tensor(accepted, device=self.device)
-                current[accepted_tensor] = proposal[accepted_tensor]
-                for index in np.flatnonzero(accepted):
-                    current_smiles[int(index)] = proposal_smiles[int(index)]
-                    current_score[int(index)] = proposal_score[int(index)]
-            adaptation = 0.5 * ((step + 1) ** -0.6) * (accepted.astype(float) - 0.234)
-            betas = np.clip(betas * np.exp(adaptation), 0.03, 0.90)
-            if step >= 6:
-                for chain, smiles in enumerate(current_smiles):
-                    if smiles is None or smiles in self.attempted:
-                        continue
-                    old = records.get(smiles)
-                    candidate = (float(current_score[chain]), chain)
-                    if old is None or candidate[0] > old[0]:
-                        records[smiles] = candidate
-
-        # Independent-prior pCN (beta=1) provides construction-only support when
-        # elite chains decode to too few unique molecules.
-        fallback_round = 0
-        while len(records) < 40 and fallback_round < 10:
-            fallback_round += 1
-            latents = torch.randn((96, self.model.latent_dim), device=self.device)
-            stochastic = fallback_round >= 3
-            smiles_batch, score_batch, _ = self.score_latents(
-                latents, stochastic=stochastic, temperature=0.85 + 0.04 * fallback_round
+        # A sparse trace is extended by acquisition-filtered, high-jump pCN
+        # transitions of the same task-conditioned persistent population.  No
+        # fixed-seed independent-prior candidate pool bypasses the chain target.
+        rejuvenation_round = 0
+        while len(records) < 40 and rejuvenation_round < 6:
+            rejuvenation_round += 1
+            accepted_total += self.transition_chains(
+                records,
+                steps=8,
+                minimum_beta=min(0.84, 0.48 + 0.06 * rejuvenation_round),
             )
-            for index, smiles in enumerate(smiles_batch):
-                if smiles is None or smiles in self.attempted:
-                    continue
-                candidate = (float(score_batch[index]), num_chains + index + fallback_round * 100)
-                old = records.get(smiles)
-                if old is None or candidate[0] > old[0]:
-                    records[smiles] = candidate
 
         if len(records) < 10:
             raise RuntimeError("SELFIES-VAE pCN could not construct ten unique valid molecules")
@@ -738,9 +886,11 @@ class CowboysOptimizer:
                 if len(chosen) == 10:
                     break
         self.attempted.update(chosen)
+        self.batch_index += 1
         diagnostic(
             f"pCN labels={len(self.history_scores)} unique_trace={len(records)} "
-            f"best={max(self.history_scores):.6f}"
+            f"accepted={accepted_total} elite_rejuvenation={rejuvenation_accepts} "
+            f"extension_rounds={rejuvenation_round} best={max(self.history_scores):.6f}"
         )
         return chosen
 
