@@ -52,6 +52,7 @@ runtime improvement alone is not the objective.
 Before diagnosing or implementing an improvement, read:
 
 - `contract.md`
+- `smiles_method2.md`, including its scope and comparison warnings
 - parent `optimize.py`
 - parent commit body
 - parent `summary.json`
@@ -59,6 +60,21 @@ Before diagnosing or implementing an improvement, read:
 - global run-scoped Git DAG
 - the supplied policy decision, including its fixed pair, method tags,
   `focus_directive`, and bound intent when `mode=apply`
+
+`smiles_method2.md` catalogues published methods whose oracle budgets are within
+about one order of magnitude of this Campaign's. Mine it for component-level
+mechanisms to transplant into the parent's existing method. It is not a menu of
+replacement methods: the parent's fixed pair and method tags stay invariant, and
+choosing a new anchor method is `idea`'s job, not yours.
+
+Every entry records the budget its results were obtained at. Check that before
+importing a mechanism: this Campaign gives each objective 300 calls, 10 initial
+plus 290 accepted proposals, and a mechanism whose reported behaviour depends on
+a far larger budget may never reach its useful regime inside ours. Two traps that
+file documents are worth restating — initialization size is a separate constraint
+from call budget, and PMO rankings measured at 10,000 calls do not survive the
+cut to a low budget. The broader `smiles_method.md` is the novelty boundary used
+by `idea` and is not budget-filtered.
 
 When the decision carries a `focus_directive` with `precedence` true, that human
 focus outranks your own reading of what is most promising: work inside its
@@ -169,9 +185,27 @@ Markdown or surrounding commentary:
       "direction": "increase",
       "minimum_effect": 0.001
     }
+  ],
+  "method_references": [
+    {
+      "kind": "paper",
+      "title": "<title of the work the borrowed mechanism comes from>",
+      "url": "<exact paper URL>",
+      "supports": "improvement: <the specific component borrowed>"
+    }
   ]
 }
 ```
+
+`method_references` records provenance when the improvement borrows a mechanism
+from a method outside the parent's fixed pair. Cite the source you actually took
+the mechanism from, with `supports` beginning `improvement:` and naming the
+specific component. Trusted code validates every entry: `kind` must be `paper`
+or `code`, `title` and `supports` must be non-empty, and `url` must be an
+http(s) URL. The finalized node records these alongside the references its pair
+already inherits, deduplicated by URL, and they never enter the intent
+signature, so a citation cannot change duplicate detection. Omit the field
+entirely when the improvement is derived only from the parent's own behavior.
 
 The `hypothesis` must state, in one line:
 

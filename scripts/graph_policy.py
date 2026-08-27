@@ -899,6 +899,17 @@ def build_node_card(
         method_references = copy.deepcopy(
             parent_card.get("method_references") or []
         )
+    # An improve node inherits its parent's references, then appends whatever
+    # its bound intent cited for a mechanism borrowed from another method.
+    borrowed = ((selection.get("intent") or {}).get("method_references")) or []
+    seen_references = {
+        (item.get("kind"), item.get("url")) for item in method_references
+    }
+    for reference in borrowed:
+        key = (reference.get("kind"), reference.get("url"))
+        if key not in seen_references:
+            seen_references.add(key)
+            method_references.append(copy.deepcopy(reference))
     metrics = extract_metrics(summary, parent_card)
     metrics["method_novelty"] = method_novelty(
         pair, tags, str(research_parent or "") or None, cards, config
@@ -2592,18 +2603,22 @@ def next_command(paths: PolicyPaths, slot: int) -> dict[str, Any]:
         return decision
 
 
-def normalize_method_references(raw: Any) -> list[dict[str, str]]:
-    """Purpose: Validate and normalize references supplied by the idea agent.
+def normalize_method_references(
+    raw: Any, label: str = "idea candidate"
+) -> list[dict[str, str]]:
+    """Purpose: Validate and normalize references supplied by a planning agent.
 
     Input:
         raw: Optional list of structured references or legacy reference strings.
+        label: Source description used in validation errors, so an improve
+            intent does not report failures as idea-candidate failures.
     Output:
         JSON-ready reference objects with stable keys.
     """
     if raw is None:
         return []
     if not isinstance(raw, list):
-        raise PolicyError("idea candidate references must be an array")
+        raise PolicyError(f"{label} references must be an array")
 
     references: list[dict[str, str]] = []
     for index, item in enumerate(raw):
@@ -2612,7 +2627,7 @@ def normalize_method_references(raw: Any) -> list[dict[str, str]]:
             url_match = re.search(r"https?://[^\s)>\]}]+", text)
             if not text or url_match is None:
                 raise PolicyError(
-                    f"idea candidate reference {index} requires an http(s) URL"
+                    f"{label} reference {index} requires an http(s) URL"
                 )
             references.append(
                 {
@@ -2624,7 +2639,7 @@ def normalize_method_references(raw: Any) -> list[dict[str, str]]:
             )
             continue
         if not isinstance(item, dict):
-            raise PolicyError(f"idea candidate reference {index} must be an object")
+            raise PolicyError(f"{label} reference {index} must be an object")
 
         kind = str(item.get("kind") or "").strip().lower()
         title = str(item.get("title") or "").strip()
@@ -2632,15 +2647,15 @@ def normalize_method_references(raw: Any) -> list[dict[str, str]]:
         supports = str(item.get("supports") or "").strip()
         if kind not in {"paper", "code"}:
             raise PolicyError(
-                f"idea candidate reference {index} kind must be paper or code"
+                f"{label} reference {index} kind must be paper or code"
             )
         if not title or not supports:
             raise PolicyError(
-                f"idea candidate reference {index} requires title and supports"
+                f"{label} reference {index} requires title and supports"
             )
         if not re.fullmatch(r"https?://\S+", url):
             raise PolicyError(
-                f"idea candidate reference {index} requires an http(s) URL"
+                f"{label} reference {index} requires an http(s) URL"
             )
         references.append(
             {"kind": kind, "title": title, "url": url, "supports": supports}
@@ -2840,6 +2855,13 @@ def bind_intent_command(
             intent = normalize_intent(raw, decision)
         except PolicyCoreError as exc:
             raise PolicyError(str(exc)) from exc
+        # An improve intent may borrow a mechanism from a method outside its
+        # fixed pair. Carry those sources on the intent so the finalized node
+        # records them next to the pair's own references. They stay out of
+        # intent_signature: citations must not change duplicate detection.
+        intent["method_references"] = normalize_method_references(
+            raw.get("method_references"), label="research intent"
+        )
         if intent["intent_signature"] in reserved_signatures(
             state.get("tickets", {}), ticket_id
         ):
