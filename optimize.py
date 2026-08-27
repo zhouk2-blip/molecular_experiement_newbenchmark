@@ -49,11 +49,19 @@ Method (InVirtuoGen family, arXiv:2509.26405 / github.com/invirtuolabs/InVirtuoG
 * Acquisition ....... every accepted batch also updates predictive-likelihood
   weights over complementary Tanimoto-kernel Gaussian processes (ECFP, FCFP,
   path, atom-pair, torsion, and MACCS views).  The next round decodes a broad
-  pool from the same de novo flow channels, computes uncertainty-aware expected
-  improvement under the weighted ensemble, and greedily local-penalizes similar
-  choices before selecting the ten molecules that consume oracle calls.  Thus
-  the flow remains the proposal generator while score feedback directly decides
-  which of its generated molecules are evaluated.
+  pool from the same de novo flow channels.  A task-local portfolio partitions
+  the scored history into persistent Tanimoto trust regions around diverse
+  incumbents.  Every region fits its own inherited multi-fingerprint ensemble;
+  held-out labels update both its fingerprint likelihoods and a success
+  posterior, while strict regional improvements expand its refinement radius
+  and failures contract it.  Thompson allocation plus regional expected
+  improvement therefore decides which scored basin, connected core, and
+  partial-re-noising radius generate the next pool.  The global ensemble still
+  computes uncertainty-aware expected improvement and greedily local-penalizes
+  similar choices before selecting the ten molecules that consume oracle calls.
+  Thus the flow remains the proposal generator, but feedback now shapes both
+  the generated pool and its final pre-oracle screen instead of only filtering
+  one globally mixed pool.
 * Fallback .......... if the flow cannot fill a batch, the bounded fallback is
   prior sampling from the same flow at a raised temperature; the last resort is
   attachment-typed recombination of fragments taken from the scored molecules,
@@ -124,6 +132,14 @@ PRESCREEN_POOL = 64             # broad flow pool ranked before ten oracle calls
 GP_NOISE = 0.10                 # observation variance in standardized-score space
 GP_JITTER = 1e-6
 GP_FINGERPRINTS = ("ecfp", "fcfp", "rdk", "atom_pair", "torsion", "maccs")
+TR_MAX_REGIONS = 4              # independent persistent local-search basins
+TR_MIN_LOCAL = 12               # nearest task-local labels backing a young region
+TR_LOCAL_CAP = 72               # bound four additional dense GP factorizations
+TR_EXPLORATION_SHARE = 0.25     # particles reserved across every live region
+TR_RADIUS_MIN = 0.55            # multiplier on the global re-noising radius
+TR_RADIUS_MAX = 1.80
+TR_EXPAND_AFTER = 2             # consecutive regional incumbent improvements
+TR_CONTRACT_AFTER = 2           # consecutive regional failures
 TOKEN_RE = re.compile(r"(\[[^\]]+\]|Br|Cl|Si|Se|se|As|@@|%\d{2}|.)")
 DUMMY_RE = re.compile(r"\[(\d+)\*\]")
 LAST_RESORT_TAILS = ("O", "N", "OC", "C(=O)O", "C(=O)N", "OCC", "S", "F",
@@ -1029,6 +1045,15 @@ class Optimizer:
         self.gp_models: Dict[str, Dict[str, Any]] = {}
         self.gp_last_weights: Dict[str, float] = {}
         self.gp_last_ei: Tuple[float, float] = (0.0, 0.0)
+        # Persistent task-local trust regions.  Region ids are stable for the
+        # lifetime of one Objective Session; observations and all feedback stay
+        # inside that clean process.  Each dictionary owns its local GP view
+        # weights, held-out models, success posterior, and refinement radius.
+        self.trust_regions: List[Dict[str, Any]] = []
+        self.region_membership: Dict[str, int] = {}
+        self.pending_regions: Dict[str, Optional[int]] = {}
+        self.pending_region_bests: Dict[int, float] = {}
+        self.region_allocations: collections.Counter = collections.Counter()
         self.mol_cache: Dict[str, Any] = {}
         self.bond_cache: Dict[str, List[Any]] = {}
         self.block_cache: Dict[str, Any] = {}
@@ -1192,30 +1217,24 @@ class Optimizer:
                         out=np.zeros_like(intersection), where=denominator > 0)
         return out
 
-    def fit_gp_models(self) -> Dict[str, Dict[str, Any]]:
-        """Fit independent Tanimoto GPs on the current task-local history.
-
-        Scores are standardized once for numerical conditioning; every model
-        sees exactly the same labels and differs only in molecular view.  Model
-        weights are not in-sample fit scores: they are accumulated from the
-        predictive likelihood of batches that arrived after the prior fit.
-        """
-        if len(self.observations) < 3:
-            self.gp_models = {}
-            self.gp_last_weights = {}
-            return self.gp_models
-        scores = np.asarray(self.scores(), dtype=np.float64)
+    def _fit_gp_models(
+        self,
+        observations: Sequence[Observation],
+        log_weights: Dict[str, float],
+    ) -> Tuple[Dict[str, Dict[str, Any]], Dict[str, float]]:
+        """Fit one inherited multi-fingerprint ensemble on a labeled subset."""
+        if len(observations) < 3:
+            return {}, {}
+        scores = np.asarray([obs.score for obs in observations], dtype=np.float64)
         centre = float(scores.mean())
         scale = float(scores.std())
         if not math.isfinite(scale) or scale < 1e-8:
-            self.gp_models = {}
-            self.gp_last_weights = {}
-            return self.gp_models
+            return {}, {}
         target = (scores - centre) / scale
         models: Dict[str, Dict[str, Any]] = {}
         for kind in GP_FINGERPRINTS:
             vectors = [self.gp_fingerprint(obs.smiles, kind)
-                       for obs in self.observations]
+                       for obs in observations]
             if any(vec is None for vec in vectors):
                 continue
             train = np.stack(vectors, axis=0)
@@ -1255,18 +1274,35 @@ class Optimizer:
                 "scale": scale,
                 "noise": GP_NOISE,
             }
+        return models, self.gp_weights(models, log_weights)
+
+    def fit_gp_models(self) -> Dict[str, Dict[str, Any]]:
+        """Fit the global ensemble used for the final pool prescreen.
+
+        Scores are standardized once for numerical conditioning; every model
+        sees exactly the same labels and differs only in molecular view.  Model
+        weights are not in-sample fit scores: they are accumulated from the
+        predictive likelihood of batches that arrived after the prior fit.
+        """
+        models, weights = self._fit_gp_models(
+            self.observations, self.gp_log_weights
+        )
         self.gp_models = models
-        self.gp_last_weights = self.gp_weights(models)
+        self.gp_last_weights = weights
         return models
 
-    def gp_weights(self, models: Optional[Dict[str, Dict[str, Any]]] = None
-                   ) -> Dict[str, float]:
+    def gp_weights(
+        self,
+        models: Optional[Dict[str, Dict[str, Any]]] = None,
+        log_weights: Optional[Dict[str, float]] = None,
+    ) -> Dict[str, float]:
         """Predictive-likelihood weights with a small uniform robustness floor."""
         models = self.gp_models if models is None else models
+        log_weights = self.gp_log_weights if log_weights is None else log_weights
         kinds = [kind for kind in GP_FINGERPRINTS if kind in models]
         if not kinds:
             return {}
-        logs = np.asarray([self.gp_log_weights[kind] for kind in kinds],
+        logs = np.asarray([log_weights.get(kind, 0.0) for kind in kinds],
                           dtype=np.float64)
         logs -= float(logs.max())
         raw = np.exp(np.clip(logs, -50.0, 0.0))
@@ -1294,13 +1330,20 @@ class Optimizer:
         variance = (model["scale"] ** 2) * var_z
         return mean, variance
 
-    def update_gp_likelihood(self, labeled: Sequence[Tuple[str, float]]) -> None:
+    def update_gp_likelihood(
+        self,
+        labeled: Sequence[Tuple[str, float]],
+        models: Optional[Dict[str, Dict[str, Any]]] = None,
+        log_weights: Optional[Dict[str, float]] = None,
+    ) -> None:
         """Update critic weights using only genuinely held-out batch labels."""
-        if not labeled or not self.gp_models:
+        models = self.gp_models if models is None else models
+        log_weights = self.gp_log_weights if log_weights is None else log_weights
+        if not labeled or not models:
             return
         smiles = [smi for smi, _ in labeled]
         actual = np.asarray([score for _, score in labeled], dtype=np.float64)
-        for kind, model in self.gp_models.items():
+        for kind, model in models.items():
             predicted = self.gp_predict_model(model, smiles)
             if predicted is None:
                 continue
@@ -1312,20 +1355,22 @@ class Optimizer:
             # A batch contributes one unit of evidence, preventing its ten
             # correlated members from making a critic irreversible at once.
             evidence = float(np.mean(np.clip(logp, -20.0, 20.0)))
-            self.gp_log_weights[kind] += evidence
-        if self.gp_log_weights:
-            offset = max(self.gp_log_weights.values())
-            for kind in self.gp_log_weights:
-                self.gp_log_weights[kind] -= offset
+            log_weights[kind] = log_weights.get(kind, 0.0) + evidence
+        if log_weights:
+            offset = max(log_weights.values())
+            for kind in log_weights:
+                log_weights[kind] -= offset
 
-    def gp_expected_improvement(self, pool: Sequence[str]
-                                ) -> Tuple[Optional[np.ndarray], Optional[np.ndarray]]:
-        """Likelihood-weighted EI and weighted structural similarity for a pool."""
-        models = self.fit_gp_models()
-        weights = self.gp_last_weights
+    def _ensemble_expected_improvement(
+        self,
+        models: Dict[str, Dict[str, Any]],
+        weights: Dict[str, float],
+        pool: Sequence[str],
+        best: float,
+    ) -> Tuple[Optional[np.ndarray], Optional[np.ndarray]]:
+        """EI and similarity under either a global or regional ensemble."""
         if not models or not weights or not pool:
             return None, None
-        best = max(self.scores())
         acquisition = np.zeros(len(pool), dtype=np.float64)
         similarity = np.zeros((len(pool), len(pool)), dtype=np.float64)
         used_weight = 0.0
@@ -1341,10 +1386,10 @@ class Optimizer:
             sigma = np.sqrt(np.maximum(variance, 1e-12))
             gain = mean - best
             z = gain / sigma
-            # Standard-normal CDF/PDF; pool sizes are small enough that the
-            # scalar erf is deterministic and avoids another runtime dependency.
-            cdf = np.asarray([0.5 * (1.0 + math.erf(float(v) / math.sqrt(2.0)))
-                              for v in z], dtype=np.float64)
+            cdf = np.asarray(
+                [0.5 * (1.0 + math.erf(float(v) / math.sqrt(2.0))) for v in z],
+                dtype=np.float64,
+            )
             pdf = np.exp(-0.5 * z * z) / math.sqrt(2.0 * math.pi)
             acquisition += weight * (gain * cdf + sigma * pdf)
             matrix = np.stack(vectors, axis=0)
@@ -1352,14 +1397,39 @@ class Optimizer:
             used_weight += weight
         if used_weight <= 0.0:
             return None, None
-        acquisition /= used_weight
-        similarity /= used_weight
-        acquisition = np.maximum(acquisition, 1e-15)
+        acquisition = np.maximum(acquisition / used_weight, 1e-15)
+        return acquisition, similarity / used_weight
+
+    def gp_expected_improvement(self, pool: Sequence[str]
+                                ) -> Tuple[Optional[np.ndarray], Optional[np.ndarray]]:
+        """Likelihood-weighted EI and weighted structural similarity for a pool."""
+        models = self.fit_gp_models()
+        weights = self.gp_last_weights
+        acquisition, similarity = self._ensemble_expected_improvement(
+            models, weights, pool, max(self.scores()) if self.observations else 0.0
+        )
+        if acquisition is None or similarity is None:
+            return None, None
         self.gp_last_ei = (float(acquisition.min()), float(acquisition.max()))
         return acquisition, similarity
 
-    def prescreen(self, pool: Sequence[str]) -> List[int]:
-        """Select a quality-seeking, locally penalized ten from de novo proposals."""
+    def regional_expected_improvement(
+        self, region: Dict[str, Any], pool: Sequence[str]
+    ) -> Tuple[Optional[np.ndarray], Optional[np.ndarray]]:
+        return self._ensemble_expected_improvement(
+            region.get("models", {}),
+            region.get("weights", {}),
+            pool,
+            max(self.scores()) if self.observations
+            else float(region.get("best", 0.0)),
+        )
+
+    def prescreen(
+        self,
+        pool: Sequence[str],
+        region_ids: Optional[Sequence[Optional[int]]] = None,
+    ) -> List[int]:
+        """Select ten with global EI plus local trust-region evidence."""
         if len(pool) <= BATCH_SIZE:
             # Still fit: its state supplies held-out likelihood evidence when the
             # evaluator returns this batch, even if there is nothing to rank.
@@ -1368,6 +1438,27 @@ class Optimizer:
         acquisition, similarity = self.gp_expected_improvement(pool)
         if acquisition is None or similarity is None:
             return list(range(BATCH_SIZE))
+        if region_ids is not None and len(region_ids) == len(pool):
+            # Local EI controls behavior without replacing the successful global
+            # critic.  Within each region it acts as a rank factor, so GP scale
+            # differences between sparse and mature regions cannot dominate.
+            for region in self.trust_regions:
+                rid = int(region["id"])
+                indexes = [i for i, value in enumerate(region_ids) if value == rid]
+                if not indexes:
+                    continue
+                local_pool = [pool[i] for i in indexes]
+                local_acq, _ = self.regional_expected_improvement(region, local_pool)
+                if local_acq is None:
+                    continue
+                local_values = [float(value) for value in local_acq]
+                factors = [
+                    0.75 + 0.50 * self._fractional_rank(value, local_values)
+                    for value in local_values
+                ]
+                for pos, factor in zip(indexes, factors):
+                    acquisition[pos] *= float(factor)
+                region["potential"] = float(np.max(local_acq))
         selected: List[int] = []
         available = np.ones(len(pool), dtype=bool)
         while len(selected) < BATCH_SIZE and bool(available.any()):
@@ -1379,11 +1470,341 @@ class Optimizer:
                 utility = acquisition * novelty
             else:
                 utility = acquisition.copy()
+            if region_ids is not None and len(region_ids) == len(pool):
+                covered = {region_ids[index] for index in selected}
+                # A modest coverage bonus lets a live local model earn its first
+                # label; quality and structural novelty still dominate utility.
+                for index, rid in enumerate(region_ids):
+                    if rid is not None and rid not in covered:
+                        utility[index] *= 1.10
             utility[~available] = -np.inf
             chosen = int(np.argmax(utility))
             selected.append(chosen)
             available[chosen] = False
         return selected
+
+    # -- multi-region Tanimoto trust portfolio ---------------------------
+
+    def smiles_similarity(self, left: str, right: str) -> float:
+        left_fp = self.fingerprint(left)
+        right_fp = self.fingerprint(right)
+        if left_fp is None or right_fp is None:
+            return 0.0
+        try:
+            return float(DataStructs.TanimotoSimilarity(left_fp, right_fp))
+        except Exception:
+            return 0.0
+
+    @staticmethod
+    def _new_region(region_id: int, centre: Observation) -> Dict[str, Any]:
+        return {
+            "id": int(region_id),
+            "center": centre.smiles,
+            "best": float(centre.score),
+            "alpha": 1.0,
+            "beta": 1.0,
+            "success_streak": 0,
+            "failure_streak": 0,
+            "radius_scale": 1.0,
+            "pulls": 0,
+            "improvements": 0,
+            "failures": 0,
+            "last_reward": 0.5,
+            "potential": 0.0,
+            "gp_log_weights": {kind: 0.0 for kind in GP_FINGERPRINTS},
+            "models": {},
+            "weights": {},
+        }
+
+    def _diverse_region_candidate(
+        self, candidates: Sequence[Observation], centres: Sequence[Observation]
+    ) -> Optional[Observation]:
+        """Rank-aware farthest-first centre, using no score-scale threshold."""
+        available = [obs for obs in candidates
+                     if all(obs.smiles != centre.smiles for centre in centres)]
+        if not available:
+            return None
+        ranked = sorted(candidates, key=lambda obs: (-obs.score, obs.smiles))
+        position = {obs.smiles: pos for pos, obs in enumerate(ranked)}
+        denom = max(1, len(ranked) - 1)
+
+        def utility(obs: Observation) -> Tuple[float, float, str]:
+            quality = 1.0 - position[obs.smiles] / denom
+            nearest = max(
+                (self.smiles_similarity(obs.smiles, centre.smiles)
+                 for centre in centres),
+                default=0.0,
+            )
+            value = 0.55 * quality + 0.45 * (1.0 - nearest)
+            return value, quality, obs.smiles
+
+        return max(available, key=utility)
+
+    def nearest_region_id(self, smiles: str) -> Optional[int]:
+        if not self.trust_regions:
+            return None
+        ranked = [
+            (self.smiles_similarity(smiles, str(region["center"])),
+             float(region.get("best", 0.0)), -int(region["id"]), int(region["id"]))
+            for region in self.trust_regions
+        ]
+        return max(ranked)[-1]
+
+    def region_members(self, region_id: int) -> List[Observation]:
+        return [obs for obs in self.observations
+                if self.region_membership.get(obs.smiles) == region_id]
+
+    def ensure_trust_regions(self) -> None:
+        """Create diverse persistent regions and attach every task-local label."""
+        candidates = [obs for obs in self.observations if obs.encodings]
+        if not candidates:
+            return
+        if not self.trust_regions:
+            ranked = sorted(candidates, key=lambda obs: (-obs.score, obs.smiles))
+            centres = [ranked[0]]
+            while len(centres) < min(TR_MAX_REGIONS, len(ranked)):
+                nxt = self._diverse_region_candidate(ranked, centres)
+                if nxt is None:
+                    break
+                centres.append(nxt)
+            for rid, centre in enumerate(centres):
+                self.trust_regions.append(self._new_region(rid, centre))
+                self.region_membership[centre.smiles] = rid
+        elif len(self.trust_regions) < min(TR_MAX_REGIONS, len(candidates)):
+            centre_obs = [self.by_smiles[str(region["center"])]
+                          for region in self.trust_regions
+                          if str(region["center"]) in self.by_smiles]
+            nxt = self._diverse_region_candidate(candidates, centre_obs)
+            if nxt is not None:
+                rid = max(int(region["id"]) for region in self.trust_regions) + 1
+                self.trust_regions.append(self._new_region(rid, nxt))
+                self.region_membership[nxt.smiles] = rid
+
+        # Region ancestry is persistent: once an evaluated flow child is tied to
+        # the region that generated it, later centre motion cannot silently move
+        # that evidence to another model.  Unconditional discoveries join their
+        # nearest current centre.
+        for obs in self.observations:
+            if obs.smiles not in self.region_membership:
+                rid = self.nearest_region_id(obs.smiles)
+                if rid is not None:
+                    self.region_membership[obs.smiles] = rid
+        for region in self.trust_regions:
+            members = self.region_members(int(region["id"]))
+            if not members:
+                continue
+            best = max(members, key=lambda obs: (obs.score, obs.smiles))
+            region["center"] = best.smiles
+            region["best"] = float(best.score)
+
+    def region_training_observations(self, region: Dict[str, Any]) -> List[Observation]:
+        """Local labels plus nearest support for a young trust region."""
+        members = self.region_members(int(region["id"]))
+        centre = str(region["center"])
+        local = sorted(
+            members,
+            key=lambda obs: (-self.smiles_similarity(obs.smiles, centre),
+                             -obs.score, obs.smiles),
+        )
+        high = sorted(members, key=lambda obs: (-obs.score, obs.smiles))
+        chosen: List[Observation] = []
+        chosen_smiles: set = set()
+        # Keep both the immediate chemical neighbourhood and the region's best
+        # tail; this is a local model, not a low-score spatial truncation.
+        for obs in local[: max(TR_MIN_LOCAL, TR_LOCAL_CAP * 2 // 3)] + high:
+            if obs.smiles not in chosen_smiles:
+                chosen.append(obs)
+                chosen_smiles.add(obs.smiles)
+            if len(chosen) >= TR_LOCAL_CAP:
+                break
+        if len(chosen) < TR_MIN_LOCAL:
+            support = sorted(
+                (obs for obs in self.observations if obs.smiles not in chosen_smiles),
+                key=lambda obs: (-self.smiles_similarity(obs.smiles, centre),
+                                 -obs.score, obs.smiles),
+            )
+            for obs in support:
+                chosen.append(obs)
+                chosen_smiles.add(obs.smiles)
+                if len(chosen) >= min(TR_MIN_LOCAL, len(self.observations)):
+                    break
+        return chosen
+
+    def fit_trust_region_models(self) -> None:
+        self.ensure_trust_regions()
+        for region in self.trust_regions:
+            training = self.region_training_observations(region)
+            models, weights = self._fit_gp_models(
+                training, region["gp_log_weights"]
+            )
+            region["models"] = models
+            region["weights"] = weights
+
+    def trust_region_t_window(self, region: Dict[str, Any]) -> Tuple[float, float]:
+        """Map a region's TuRBO radius onto the flow's scale-free time dial."""
+        lo, hi = self.t_window()
+        scale = min(TR_RADIUS_MAX, max(TR_RADIUS_MIN,
+                                      float(region.get("radius_scale", 1.0))))
+        broad_edit = min(0.85, (1.0 - lo) * scale)
+        tight_edit = max(0.08, (1.0 - hi) * scale)
+        local_lo = max(0.15, 1.0 - broad_edit)
+        local_hi = min(0.92, 1.0 - tight_edit)
+        if local_hi <= local_lo:
+            local_hi = min(0.92, local_lo + 0.08)
+        return local_lo, local_hi
+
+    def trust_region_elites(
+        self, region: Dict[str, Any], regime: str
+    ) -> List[Observation]:
+        members = [obs for obs in self.region_members(int(region["id"]))
+                   if obs.encodings]
+        if regime == "gated":
+            modal_v, _ = self.modal()
+            distinguished = [obs for obs in members if obs.score > modal_v]
+            if distinguished:
+                members = distinguished
+        return sorted(members, key=lambda obs: (-obs.score, obs.smiles))[:ELITE_K]
+
+    @staticmethod
+    def _fractional_rank(value: float, values: Sequence[float]) -> float:
+        if not values:
+            return 0.5
+        lower = sum(other < value for other in values)
+        equal = sum(other == value for other in values)
+        return (lower + 0.5 * equal) / len(values)
+
+    def allocate_trust_regions(self, n: int) -> collections.Counter:
+        """Thompson-allocate particles while retaining a region exploration floor."""
+        regions = self.trust_regions
+        counts: collections.Counter = collections.Counter()
+        if n <= 0 or not regions:
+            return counts
+        k = len(regions)
+        floor_total = min(n, max(k, int(round(n * TR_EXPLORATION_SHARE))))
+        for offset in range(floor_total):
+            counts[int(regions[offset % k]["id"])] += 1
+        remaining = n - floor_total
+        potentials = [float(region.get("potential", 0.0)) for region in regions]
+        qualities = [float(region.get("best", 0.0)) for region in regions]
+        weights: List[float] = []
+        for region in regions:
+            if int(region.get("pulls", 0)) == 0:
+                # Before a basin has a held-out label, do not let a draw from an
+                # uninformative Beta(1,1) consume most of the first pool.
+                posterior = 0.5
+            else:
+                posterior = float(self.np_rng.beta(
+                    max(1e-3, float(region.get("alpha", 1.0))),
+                    max(1e-3, float(region.get("beta", 1.0))),
+                ))
+            potential_rank = self._fractional_rank(
+                float(region.get("potential", 0.0)), potentials
+            )
+            quality_rank = self._fractional_rank(
+                float(region.get("best", 0.0)), qualities
+            )
+            weights.append(max(
+                1e-6,
+                posterior * (0.50 + 0.50 * potential_rank)
+                * (0.75 + 0.25 * quality_rank),
+            ))
+        ids = [int(region["id"]) for region in regions]
+        for rid in self.rng.choices(ids, weights=weights, k=remaining):
+            counts[rid] += 1
+        return counts
+
+    def update_region_potentials(
+        self, pool: Sequence[str], region_ids: Sequence[Optional[int]]
+    ) -> None:
+        """Let pilot descendants redirect later flow passes in the same batch."""
+        for region in self.trust_regions:
+            rid = int(region["id"])
+            local_pool = [smi for smi, value in zip(pool, region_ids) if value == rid]
+            if not local_pool:
+                continue
+            acquisition, _ = self.regional_expected_improvement(region, local_pool)
+            if acquisition is not None:
+                current = float(np.max(acquisition))
+                previous = float(region.get("potential", 0.0))
+                region["potential"] = 0.5 * previous + 0.5 * current
+
+    def update_trust_region_feedback(
+        self, labeled: Sequence[Tuple[str, float, Optional[int]]]
+    ) -> None:
+        """Attribute held-out labels and strict improvements to their regions."""
+        if not labeled or not self.trust_regions:
+            return
+        historical = self.scores()
+        grouped: Dict[int, List[Tuple[str, float]]] = collections.defaultdict(list)
+        for smiles, score, rid in labeled:
+            if rid is None or not any(int(region["id"]) == rid
+                                      for region in self.trust_regions):
+                rid = self.nearest_region_id(smiles)
+            if rid is None:
+                continue
+            grouped[int(rid)].append((smiles, score))
+            self.region_membership[smiles] = int(rid)
+        for region in self.trust_regions:
+            rid = int(region["id"])
+            rows = grouped.get(rid, [])
+            if not rows:
+                region["potential"] = 0.9 * float(region.get("potential", 0.0))
+                continue
+            self.update_gp_likelihood(
+                rows, region.get("models", {}), region["gp_log_weights"]
+            )
+            rewards = [self._fractional_rank(score, historical) for _, score in rows]
+            reward = max(rewards) if rewards else 0.5
+            region["alpha"] = 1.0 + 0.9 * (float(region["alpha"]) - 1.0) + reward
+            region["beta"] = 1.0 + 0.9 * (float(region["beta"]) - 1.0) + 1.0 - reward
+            region["last_reward"] = float(reward)
+            region["pulls"] = int(region["pulls"]) + len(rows)
+            old_best = float(self.pending_region_bests.get(
+                rid, region.get("best", -math.inf)
+            ))
+            improved = max(score for _, score in rows) > old_best
+            if improved:
+                region["improvements"] = int(region["improvements"]) + 1
+                region["success_streak"] = int(region["success_streak"]) + 1
+                region["failure_streak"] = 0
+                if int(region["success_streak"]) >= TR_EXPAND_AFTER:
+                    region["radius_scale"] = min(
+                        TR_RADIUS_MAX, float(region["radius_scale"]) * 1.25
+                    )
+                    region["success_streak"] = 0
+            else:
+                region["failures"] = int(region["failures"]) + 1
+                region["failure_streak"] = int(region["failure_streak"]) + 1
+                region["success_streak"] = 0
+                if int(region["failure_streak"]) >= TR_CONTRACT_AFTER:
+                    region["radius_scale"] = max(
+                        TR_RADIUS_MIN, float(region["radius_scale"]) * 0.80
+                    )
+                    region["failure_streak"] = 0
+            region["potential"] = 0.8 * float(region.get("potential", 0.0))
+
+    def trust_region_diagnostics(self) -> List[Dict[str, Any]]:
+        payload = []
+        for region in self.trust_regions:
+            rid = int(region["id"])
+            payload.append({
+                "id": rid,
+                "members": len(self.region_members(rid)),
+                "best": round(float(region.get("best", 0.0)), 8),
+                "radius_scale": round(float(region.get("radius_scale", 1.0)), 4),
+                "posterior_mean": round(
+                    float(region["alpha"]) /
+                    max(1e-12, float(region["alpha"]) + float(region["beta"])), 4
+                ),
+                "last_reward": round(float(region.get("last_reward", 0.5)), 4),
+                "potential": round(float(region.get("potential", 0.0)), 8),
+                "pulls": int(region.get("pulls", 0)),
+                "improvements": int(region.get("improvements", 0)),
+                "failures": int(region.get("failures", 0)),
+                "gp_weights": {kind: round(value, 5) for kind, value in
+                               sorted(region.get("weights", {}).items())},
+            })
+        return payload
 
     def mol_for(self, smiles: str):
         if smiles not in self.mol_cache:
@@ -1486,7 +1907,8 @@ class Optimizer:
         tail_tokens = fragments_to_tokens(others) if others else []
         tail = self.vocab.encode(tail_tokens) if tail_tokens else None
         return {"prompt": prompt, "tail": tail, "kind": kind,
-                "query": core_query(mol, core), "core_atoms": len(core)}
+                "query": core_query(mol, core), "core_atoms": len(core),
+                "donor_smiles": parent.smiles}
 
     def core_ok(self, smiles: str, query) -> bool:
         """Does a candidate still carry the clamped core?"""
@@ -1645,14 +2067,23 @@ class Optimizer:
         total = sum(base.values())
         return {k: v / total for k, v in base.items()}
 
-    def make_specs(self, n: int, regime: str, elites: List[Observation],
-                   has_core: bool, force_prior: bool) -> List[Dict[str, Any]]:
+    def make_specs(
+        self,
+        n: int,
+        regime: str,
+        elites: List[Observation],
+        has_core: bool,
+        force_prior: bool,
+        t_window: Optional[Tuple[float, float]] = None,
+        region_id: Optional[int] = None,
+    ) -> List[Dict[str, Any]]:
         specs: List[Dict[str, Any]] = []
-        lo, hi = self.t_window()
+        lo, hi = self.t_window() if t_window is None else t_window
         lengths = self.sample_length(n)
         if force_prior or regime == "blind" or not elites:
             for i in range(n):
-                specs.append({"length": int(lengths[i]), "source": "prior"})
+                specs.append({"length": int(lengths[i]), "source": "prior",
+                              "region_id": None})
             return specs
         weights = self.mixture(regime, has_core)
         keys = list(weights.keys())
@@ -1660,7 +2091,8 @@ class Optimizer:
         for i in range(n):
             source = self.rng.choices(keys, weights=probs, k=1)[0]
             if source == "prior":
-                specs.append({"length": int(lengths[i]), "source": "prior"})
+                specs.append({"length": int(lengths[i]), "source": "prior",
+                              "region_id": None})
                 continue
             if source == "constrained":
                 con = self.core_constraint(elites)
@@ -1672,7 +2104,9 @@ class Optimizer:
                     spec: Dict[str, Any] = {"length": length, "prompt": prompt,
                                             "source": "constrained",
                                             "core_query": con["query"],
-                                            "core_kind": con["kind"]}
+                                            "core_kind": con["kind"],
+                                            "parent_smiles": con["donor_smiles"],
+                                            "region_id": region_id}
                     if tail:
                         spec["tail_data"] = tail
                         spec["tail_keep"] = lo + (hi - lo) * self.rng.random()
@@ -1684,12 +2118,53 @@ class Optimizer:
             jitter = self.rng.randint(-6, 6)
             length = max(12, min(self.block, len(ids) + jitter))
             specs.append({"length": length, "data": ids, "keep_t": t_keep,
-                          "source": "renoise"})
+                          "source": "renoise", "parent_smiles": parent.smiles,
+                          "region_id": region_id})
+        return specs
+
+    def make_portfolio_specs(
+        self,
+        n: int,
+        regime: str,
+        global_elites: List[Observation],
+        has_core: bool,
+        force_prior: bool,
+    ) -> List[Dict[str, Any]]:
+        """Generate directly from separately modelled scored basins."""
+        if force_prior or regime == "blind" or not self.trust_regions:
+            return self.make_specs(
+                n, regime, global_elites, has_core, force_prior,
+                region_id=None,
+            )
+        counts = self.allocate_trust_regions(n)
+        specs: List[Dict[str, Any]] = []
+        by_id = {int(region["id"]): region for region in self.trust_regions}
+        for rid in sorted(counts):
+            region = by_id.get(int(rid))
+            if region is None:
+                continue
+            local_elites = self.trust_region_elites(region, regime)
+            if not local_elites:
+                local_elites = global_elites
+            local_core = (bool(local_elites) and has_core
+                          and regime in ("gated", "dense"))
+            specs.extend(self.make_specs(
+                int(counts[rid]),
+                regime,
+                local_elites,
+                local_core,
+                False,
+                t_window=self.trust_region_t_window(region),
+                region_id=int(rid),
+            ))
+            self.region_allocations[int(rid)] += int(counts[rid])
+        self.rng.shuffle(specs)
         return specs
 
     def prior_specs(self, n: int) -> List[Dict[str, Any]]:
         lengths = self.sample_length(n)
-        return [{"length": int(lengths[i]), "source": "fallback"} for i in range(n)]
+        return [{"length": int(lengths[i]), "source": "fallback",
+                 "region_id": None} for i in range(n)]
 
     # -- batch assembly ----------------------------------------------------
 
@@ -1698,21 +2173,29 @@ class Optimizer:
         regime, elites = self.regime()
         has_core = bool(elites) and regime in ("gated", "dense") and self.vocab is not None
         force_prior = (regime == "blind")
+        self.region_allocations = collections.Counter()
+        self.fit_trust_region_models()
+        self.pending_region_bests = {
+            int(region["id"]): float(region.get("best", -math.inf))
+            for region in self.trust_regions
+        }
 
         st: collections.Counter = collections.Counter()
         pool: List[str] = []
         pool_sources: List[str] = []
+        pool_regions: List[Optional[int]] = []
         pool_set: set = set()
         pool_fps: List[Any] = []
         kinds: collections.Counter = collections.Counter()
         # candidates from the constrained channel that lost the clamped core are
         # deferred, not thrown away: they enter the funnel only if the broad pool
         # cannot be filled with core-preserving proposals.
-        deferred: List[str] = []
+        deferred: List[Tuple[str, str, Optional[int]]] = []
         deferred_used = 0
 
         def offer(smi: Optional[str], source: str, fallback: bool, cap: float,
-                  allow_seen: bool = False) -> None:
+                  allow_seen: bool = False,
+                  region_id: Optional[int] = None) -> None:
             """Push one raw candidate through the local validation funnel."""
             st["raw"] += 1
             if fallback:
@@ -1740,6 +2223,10 @@ class Optimizer:
                     pool_fps.append(fp)
             pool.append(smi)
             pool_sources.append(source)
+            assigned_region = region_id
+            if assigned_region is None:
+                assigned_region = self.nearest_region_id(smi)
+            pool_regions.append(assigned_region)
             pool_set.add(smi)
 
         def consume(rows, specs, fallback: bool, cap: float) -> int:
@@ -1754,7 +2241,8 @@ class Optimizer:
                 if query is not None and smi is not None and not self.core_ok(smi, query):
                     st["core_rejected"] += 1
                     if len(deferred) < MAX_DEFERRED:
-                        deferred.append(smi)
+                        deferred.append((smi, "constrained_offcore",
+                                         spec.get("region_id")))
                     else:
                         st["screened_out"] += 1
                     continue
@@ -1762,7 +2250,8 @@ class Optimizer:
                     st["core_kept"] += 1
                     kinds[spec.get("core_kind", "core")] += 1
                 offer(smi, "fallback" if fallback else spec["source"], fallback,
-                      CORE_SIM_CAP if query is not None else cap)
+                      CORE_SIM_CAP if query is not None else cap,
+                      region_id=spec.get("region_id"))
             return examined
 
         noise = 0.3 + 0.5 * min(1.0, self.dup_rate)
@@ -1770,8 +2259,9 @@ class Optimizer:
         for _ in range(MAX_PRIMARY_PASSES):
             if len(pool) >= PRESCREEN_POOL:
                 break
-            specs = self.make_specs(self.pool_size(), regime, elites, has_core,
-                                    force_prior)
+            specs = self.make_portfolio_specs(
+                self.pool_size(), regime, elites, has_core, force_prior
+            )
             st["core_specs"] += sum(1 for s in specs if s.get("core_query") is not None)
             rows = self.generate(specs, noise=1.0 if force_prior else noise,
                                  temperature=1.0)
@@ -1780,15 +2270,16 @@ class Optimizer:
                 break
             examined = consume(rows, specs, False, SIM_CAP)
             st["screened_out"] += max(0, len(rows) - examined)
+            self.update_region_potentials(pool, pool_regions)
             if self.elapsed() > 3200:
                 break
 
         # core-losing constrained candidates are still valid flow proposals: use
         # them before falling back to the unconditional prior.
         while len(pool) < PRESCREEN_POOL and deferred_used < len(deferred):
-            smi = deferred[deferred_used]
+            smi, source, region_id = deferred[deferred_used]
             deferred_used += 1
-            offer(smi, "constrained_offcore", False, SIM_CAP)
+            offer(smi, source, False, SIM_CAP, region_id=region_id)
 
         fb_passes = 0
         while len(pool) < PRESCREEN_POOL and fb_passes < MAX_FALLBACK_PASSES:
@@ -1811,7 +2302,7 @@ class Optimizer:
             while len(pool) < BATCH_SIZE and recombinations < MAX_RECOMBINATIONS:
                 recombinations += 1
                 smi = recombine_fragments(pool1, pool2, self.rng) if pool1 else None
-                offer(smi, "recombination", True, 1.0)
+                offer(smi, "recombination", True, 1.0, region_id=None)
                 if not pool1:
                     break
 
@@ -1826,7 +2317,7 @@ class Optimizer:
                 mol = Chem.MolFromSmiles(text)
                 smi = Chem.MolToSmiles(mol, canonical=True, isomericSmiles=True) \
                     if mol is not None else None
-                offer(smi, "last_resort", True, 1.0)
+                offer(smi, "last_resort", True, 1.0, region_id=None)
 
         # absolute guarantee of a full 10-wide batch: resubmit already scored
         # molecules, which the evaluator rejects as duplicates without spending
@@ -1835,16 +2326,27 @@ class Optimizer:
             for obs in sorted(self.observations, key=lambda o: o.score, reverse=True):
                 if len(pool) >= BATCH_SIZE:
                     break
-                offer(obs.smiles, "repeat", True, 1.0, allow_seen=True)
+                offer(obs.smiles, "repeat", True, 1.0, allow_seen=True,
+                      region_id=self.region_membership.get(obs.smiles))
 
         # deferred candidates that were never needed never entered the funnel
         st["screened_out"] += max(0, len(deferred) - deferred_used)
 
-        selected = self.prescreen(pool)
+        selected = self.prescreen(pool, pool_regions)
         emitted = [pool[index] for index in selected]
         selected_sources = [pool_sources[index] for index in selected]
+        selected_regions = [pool_regions[index] for index in selected]
+        self.pending_regions = {
+            smi: rid for smi, rid in zip(emitted, selected_regions)
+        }
         sources = collections.Counter(selected_sources)
         all_sources = collections.Counter(pool_sources)
+        region_pool = collections.Counter(
+            "unassigned" if rid is None else str(rid) for rid in pool_regions
+        )
+        region_selected = collections.Counter(
+            "unassigned" if rid is None else str(rid) for rid in selected_regions
+        )
         st["prescreened_out"] = max(0, len(pool) - len(emitted))
         fb_emitted = sum(count for src, count in sources.items()
                          if src in FALLBACK_SOURCES)
@@ -1889,6 +2391,12 @@ class Optimizer:
             "prescreen_pool": int(len(pool)),
             "pool_sources": {k: int(v) for k, v in sorted(all_sources.items())},
             "sources": {k: int(v) for k, v in sorted(sources.items())},
+            "trust_region_specs": {str(k): int(v) for k, v in
+                                   sorted(self.region_allocations.items())},
+            "trust_region_pool": {k: int(v) for k, v in sorted(region_pool.items())},
+            "trust_region_selected": {k: int(v) for k, v in
+                                       sorted(region_selected.items())},
+            "trust_regions": self.trust_region_diagnostics(),
             "gp_models": sorted(self.gp_models),
             "gp_weights": {k: round(v, 6)
                            for k, v in sorted(self.gp_last_weights.items())},
@@ -1908,19 +2416,32 @@ class Optimizer:
         t_begin = time.monotonic()
         batch_scores = [float(a["score"]) for a in accepted]
         labeled: List[Tuple[str, float]] = []
+        labeled_regions: List[Tuple[str, float, Optional[int]]] = []
         for entry in accepted:
-            smi = entry.get("canonical_smiles") or entry["smiles"]
+            submitted = entry["smiles"]
+            smi = entry.get("canonical_smiles") or submitted
             canon = Chem.MolFromSmiles(smi)
             if canon is not None:
                 smi = Chem.MolToSmiles(canon, canonical=True, isomericSmiles=True)
-            labeled.append((smi, float(entry["score"])))
+            score = float(entry["score"])
+            rid = self.pending_regions.get(smi, self.pending_regions.get(submitted))
+            labeled.append((smi, score))
+            labeled_regions.append((smi, score, rid))
 
         # The fitted models predate this batch, so this is honest predictive
         # evidence for choosing among complementary molecular representations.
         self.update_gp_likelihood(labeled)
+        self.update_trust_region_feedback(labeled_regions)
         for smi, score in labeled:
             self.add_observation(smi, score)
+        self.ensure_trust_regions()
         self.gp_models = {}
+        self.gp_last_weights = {}
+        for region in self.trust_regions:
+            region["models"] = {}
+            region["weights"] = {}
+        self.pending_regions = {}
+        self.pending_region_bests = {}
 
         degenerate = False
         batch_modal: Optional[float] = None
