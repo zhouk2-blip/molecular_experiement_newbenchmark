@@ -17,8 +17,8 @@ from typing import Any, Iterable, Sequence
 import numpy as np
 import selfies as sf
 import torch
-from rdkit import Chem, RDLogger
-from rdkit.Chem import rdFingerprintGenerator
+from rdkit import Chem, DataStructs, RDLogger
+from rdkit.Chem import MACCSkeys, rdFingerprintGenerator
 from scipy.special import log_ndtr, logsumexp
 from torch import Tensor, nn
 from torch.nn import functional as F
@@ -33,6 +33,18 @@ UNK = "<unk>"
 
 PROPOSAL_BATCH_SIZE = 10
 FINGERPRINT_SIZE = 2048
+FINGERPRINT_VIEW_NAMES = (
+    "morgan_count_r3",
+    "morgan_bit_r2",
+    "rdkit_path_bit",
+    "atom_pair_count",
+    "topological_torsion_count",
+    "maccs_keys",
+)
+PROTECTED_MORGAN_INDEX = 0
+PROTECTED_MORGAN_WEIGHT = 0.20
+PREQUENTIAL_EVIDENCE_DECAY = 0.85
+PREQUENTIAL_LOG_LIKELIHOOD_CLIP = 8.0
 LATENT_DIM = 64
 PARTICLE_COUNT = 128
 ESS_RESAMPLE_FRACTION = 0.50
@@ -47,11 +59,31 @@ MAX_HEAVY_ATOMS = 45
 INITIALIZATION_ROUNDS = 16
 COMPLETION_ROUNDS = 16
 
-MORGAN_GENERATOR = rdFingerprintGenerator.GetMorganGenerator(
+MORGAN_COUNT_R3_GENERATOR = rdFingerprintGenerator.GetMorganGenerator(
     radius=3,
     fpSize=FINGERPRINT_SIZE,
     includeChirality=True,
 )
+MORGAN_BIT_R2_GENERATOR = rdFingerprintGenerator.GetMorganGenerator(
+    radius=2,
+    fpSize=FINGERPRINT_SIZE,
+    includeChirality=True,
+)
+RDKIT_PATH_GENERATOR = rdFingerprintGenerator.GetRDKitFPGenerator(
+    fpSize=FINGERPRINT_SIZE,
+    maxPath=7,
+)
+ATOM_PAIR_GENERATOR = rdFingerprintGenerator.GetAtomPairGenerator(
+    fpSize=FINGERPRINT_SIZE,
+    includeChirality=True,
+)
+TORSION_GENERATOR = rdFingerprintGenerator.GetTopologicalTorsionGenerator(
+    fpSize=FINGERPRINT_SIZE,
+    includeChirality=True,
+)
+
+FingerprintRow = tuple[np.ndarray, ...]
+FingerprintBatch = tuple[np.ndarray, ...]
 
 
 def diagnostic(message: str) -> None:
@@ -396,9 +428,32 @@ def parse_molecule(
     return canonical, molecule
 
 
-def morgan_count_fingerprint(molecule: Chem.Mol) -> np.ndarray:
-    values = MORGAN_GENERATOR.GetCountFingerprintAsNumPy(molecule)
-    return np.asarray(values, dtype=np.float64)
+def fingerprint_views(molecule: Chem.Mol) -> FingerprintRow:
+    """Complementary structure views, led by the parent's protected view."""
+
+    maccs = MACCSkeys.GenMACCSKeys(molecule)
+    maccs_values = np.zeros(maccs.GetNumBits(), dtype=np.float64)
+    DataStructs.ConvertToNumpyArray(maccs, maccs_values)
+    values = (
+        MORGAN_COUNT_R3_GENERATOR.GetCountFingerprintAsNumPy(molecule),
+        MORGAN_BIT_R2_GENERATOR.GetFingerprintAsNumPy(molecule),
+        RDKIT_PATH_GENERATOR.GetFingerprintAsNumPy(molecule),
+        ATOM_PAIR_GENERATOR.GetCountFingerprintAsNumPy(molecule),
+        TORSION_GENERATOR.GetCountFingerprintAsNumPy(molecule),
+        maccs_values,
+    )
+    return tuple(np.asarray(view, dtype=np.float64) for view in values)
+
+
+def stack_fingerprint_rows(rows: Sequence[FingerprintRow]) -> FingerprintBatch:
+    if not rows:
+        raise ValueError("cannot stack an empty fingerprint collection")
+    if any(len(row) != len(FINGERPRINT_VIEW_NAMES) for row in rows):
+        raise ValueError("fingerprint collection has an inconsistent view count")
+    return tuple(
+        np.stack([row[view_index] for row in rows])
+        for view_index in range(len(FINGERPRINT_VIEW_NAMES))
+    )
 
 
 def tanimoto_kernel(left: Tensor, right: Tensor) -> Tensor:
@@ -410,11 +465,12 @@ def tanimoto_kernel(left: Tensor, right: Tensor) -> Tensor:
 
 
 class TanimotoGP:
-    """Exact task-local GP using the COWBOYS Morgan-Tanimoto structure view."""
+    """One exact task-local GP component over a molecular fingerprint view."""
 
-    def __init__(self) -> None:
+    def __init__(self, view_name: str) -> None:
+        self.view_name = view_name
         self.device = torch.device("cpu")
-        self.train_x = torch.empty(0, FINGERPRINT_SIZE, dtype=torch.float64)
+        self.train_x = torch.empty(0, 0, dtype=torch.float64)
         self.cholesky = torch.empty(0, 0, dtype=torch.float64)
         self.alpha = torch.empty(0, 1, dtype=torch.float64)
         self.noise = 0.03
@@ -428,8 +484,9 @@ class TanimotoGP:
         features: np.ndarray,
         targets: np.ndarray,
         device: torch.device,
+        view_name: str,
     ) -> "TanimotoGP":
-        fitted = cls()
+        fitted = cls(view_name)
         fitted.device = device
         fitted.train_x = torch.as_tensor(
             features,
@@ -482,13 +539,12 @@ class TanimotoGP:
         if best is None:
             raise RuntimeError("Tanimoto GP covariance was not positive definite")
         _, fitted.noise, fitted.cholesky, fitted.alpha = best
-        diagnostic(
-            f"tanimoto_gp labels={len(targets)} noise={fitted.noise:.4f} "
-            f"incumbent={float(targets.max()):.6f}"
-        )
         return fitted
 
-    def log_probability_of_improvement(self, features: np.ndarray) -> np.ndarray:
+    def standardized_posterior(
+        self,
+        features: np.ndarray,
+    ) -> tuple[Tensor, Tensor]:
         query = torch.as_tensor(
             features,
             dtype=torch.float64,
@@ -502,6 +558,10 @@ class TanimotoGP:
             upper=False,
         )
         variance = (1.0 - solved.square().sum(dim=0)).clamp_min(1.0e-9)
+        return mean, variance
+
+    def log_probability_of_improvement(self, features: np.ndarray) -> np.ndarray:
+        mean, variance = self.standardized_posterior(features)
         standardized_improvement = (
             mean - self.best_standardized
         ) / torch.sqrt(variance)
@@ -514,18 +574,151 @@ class TanimotoGP:
             posinf=0.0,
         )
 
+    def average_predictive_log_likelihood(
+        self,
+        features: np.ndarray,
+        targets: np.ndarray,
+    ) -> float:
+        """Score a later feedback batch under this frozen prequential GP."""
+
+        mean, latent_variance = self.standardized_posterior(features)
+        standardized_targets = torch.as_tensor(
+            (targets - self.target_mean) / self.target_scale,
+            dtype=torch.float64,
+            device=self.device,
+        )
+        predictive_variance = (latent_variance + self.noise).clamp_min(1.0e-8)
+        log_likelihood = -0.5 * (
+            math.log(2.0 * math.pi)
+            + torch.log(predictive_variance)
+            + (standardized_targets - mean).square() / predictive_variance
+        )
+        value = float(log_likelihood.mean().item())
+        return value if math.isfinite(value) else -1.0e12
+
+
+def protected_likelihood_weights(log_evidence: np.ndarray) -> np.ndarray:
+    """Map predictive evidence to model weights without dropping Morgan."""
+
+    evidence = np.asarray(log_evidence, dtype=np.float64)
+    if evidence.shape != (len(FINGERPRINT_VIEW_NAMES),):
+        raise ValueError("ensemble evidence has an inconsistent view count")
+    finite = np.nan_to_num(evidence, nan=-1.0e12, neginf=-1.0e12, posinf=0.0)
+    probabilities = np.exp(finite - float(logsumexp(finite)))
+    if probabilities[PROTECTED_MORGAN_INDEX] < PROTECTED_MORGAN_WEIGHT:
+        remaining_indices = [
+            index
+            for index in range(len(probabilities))
+            if index != PROTECTED_MORGAN_INDEX
+        ]
+        remaining = probabilities[remaining_indices]
+        remaining_total = float(remaining.sum())
+        if remaining_total <= 0.0 or not math.isfinite(remaining_total):
+            remaining.fill(1.0 / len(remaining))
+        else:
+            remaining /= remaining_total
+        probabilities[PROTECTED_MORGAN_INDEX] = PROTECTED_MORGAN_WEIGHT
+        probabilities[remaining_indices] = (
+            1.0 - PROTECTED_MORGAN_WEIGHT
+        ) * remaining
+    probabilities /= probabilities.sum()
+    return probabilities
+
+
+class MultiFingerprintGP:
+    """Predictive-likelihood-weighted mixture of structural Tanimoto GPs."""
+
+    def __init__(
+        self,
+        components: Sequence[TanimotoGP],
+        weights: np.ndarray,
+        training_size: int,
+    ) -> None:
+        if len(components) != len(FINGERPRINT_VIEW_NAMES):
+            raise ValueError("ensemble has an inconsistent component count")
+        self.components = tuple(components)
+        self.weights = np.asarray(weights, dtype=np.float64)
+        self.weights /= self.weights.sum()
+        self.training_size = int(training_size)
+
+    @classmethod
+    def fit(
+        cls,
+        features: FingerprintBatch,
+        targets: np.ndarray,
+        device: torch.device,
+        weights: np.ndarray,
+    ) -> "MultiFingerprintGP":
+        if len(features) != len(FINGERPRINT_VIEW_NAMES):
+            raise ValueError("training fingerprints have an inconsistent view count")
+        components = [
+            TanimotoGP.fit(
+                view_features,
+                targets,
+                device,
+                view_name,
+            )
+            for view_name, view_features in zip(
+                FINGERPRINT_VIEW_NAMES,
+                features,
+            )
+        ]
+        return cls(components, weights, len(targets))
+
+    def log_probability_of_improvement(
+        self,
+        features: FingerprintBatch,
+    ) -> np.ndarray:
+        if len(features) != len(self.components):
+            raise ValueError("query fingerprints have an inconsistent view count")
+        component_log_pi = np.stack(
+            [
+                component.log_probability_of_improvement(view_features)
+                for component, view_features in zip(self.components, features)
+            ]
+        )
+        mixture = logsumexp(
+            np.log(np.clip(self.weights, 1.0e-300, 1.0))[:, None]
+            + component_log_pi,
+            axis=0,
+        )
+        return np.nan_to_num(
+            np.asarray(mixture, dtype=np.float64),
+            nan=-1.0e12,
+            neginf=-1.0e12,
+            posinf=0.0,
+        )
+
+    def component_predictive_log_likelihoods(
+        self,
+        features: FingerprintBatch,
+        targets: np.ndarray,
+    ) -> np.ndarray:
+        if len(features) != len(self.components):
+            raise ValueError("held-out fingerprints have an inconsistent view count")
+        return np.asarray(
+            [
+                component.average_predictive_log_likelihood(
+                    view_features,
+                    targets,
+                )
+                for component, view_features in zip(self.components, features)
+            ],
+            dtype=np.float64,
+        )
+
 
 @dataclass(frozen=True)
 class TemperedLogPITarget:
     """Geometric bridge between consecutive task-local GP likelihood tilts."""
 
-    previous_gp: TanimotoGP | None
-    current_gp: TanimotoGP
+    previous_gp: MultiFingerprintGP | None
+    current_gp: MultiFingerprintGP
     temperature: float
 
     def log_probability_of_improvement(
         self,
-        features: np.ndarray,
+        features: FingerprintBatch,
     ) -> np.ndarray:
         current = self.current_gp.log_probability_of_improvement(features)
         if self.previous_gp is None:
@@ -580,16 +773,17 @@ class TwistedSMCCowboys:
         self.history_scores: list[float] = []
         self.observed: set[str] = set()
         self.attempted: set[str] = set()
-        self.feature_cache: dict[str, np.ndarray] = {}
+        self.feature_cache: dict[str, FingerprintRow] = {}
 
         self.latents: Tensor | None = None
         self.particle_smiles: list[str] = []
-        self.particle_features = np.empty(
-            (0, FINGERPRINT_SIZE),
+        self.particle_features: FingerprintBatch | None = None
+        self.previous_log_pi = np.zeros(PARTICLE_COUNT, dtype=np.float64)
+        self.previous_gp: MultiFingerprintGP | None = None
+        self.ensemble_log_evidence = np.zeros(
+            len(FINGERPRINT_VIEW_NAMES),
             dtype=np.float64,
         )
-        self.previous_log_pi = np.zeros(PARTICLE_COUNT, dtype=np.float64)
-        self.previous_gp: TanimotoGP | None = None
         self.log_weights = np.full(
             PARTICLE_COUNT,
             -math.log(PARTICLE_COUNT),
@@ -608,13 +802,13 @@ class TwistedSMCCowboys:
         smiles: str,
         *,
         proposal_bounds: bool,
-    ) -> tuple[str, np.ndarray] | None:
+    ) -> tuple[str, FingerprintRow] | None:
         parsed = parse_molecule(smiles, proposal_bounds=proposal_bounds)
         if parsed is None:
             return None
         canonical, molecule = parsed
         if canonical not in self.feature_cache:
-            self.feature_cache[canonical] = morgan_count_fingerprint(molecule)
+            self.feature_cache[canonical] = fingerprint_views(molecule)
         return canonical, self.feature_cache[canonical]
 
     def add_observations(self, observations: Iterable[dict[str, Any]]) -> None:
@@ -635,7 +829,7 @@ class TwistedSMCCowboys:
     def decode_latents(
         self,
         latents: Tensor,
-    ) -> tuple[list[str | None], list[np.ndarray | None]]:
+    ) -> tuple[list[str | None], list[FingerprintRow | None]]:
         token_rows = self.model.decode_ids(
             latents,
             self.max_len,
@@ -649,7 +843,7 @@ class TwistedSMCCowboys:
             DECODER_TEMPERATURE,
         )
         smiles_output: list[str | None] = []
-        feature_output: list[np.ndarray | None] = []
+        feature_output: list[FingerprintRow | None] = []
         for row in token_rows:
             selfies_string = "".join(self.vocab[index] for index in row)
             try:
@@ -669,7 +863,7 @@ class TwistedSMCCowboys:
     def initialize_particles(self) -> None:
         latent_rows: list[Tensor] = []
         smiles_rows: list[str] = []
-        feature_rows: list[np.ndarray] = []
+        feature_rows: list[FingerprintRow] = []
         decoded_total = 0
         for _ in range(INITIALIZATION_ROUNDS):
             latents = torch.randn(
@@ -697,7 +891,7 @@ class TwistedSMCCowboys:
             )
         self.latents = torch.stack(latent_rows)
         self.particle_smiles = smiles_rows
-        self.particle_features = np.stack(feature_rows)
+        self.particle_features = stack_fingerprint_rows(feature_rows)
         self.previous_log_pi = np.zeros(PARTICLE_COUNT, dtype=np.float64)
         self.previous_gp = None
         self.log_weights.fill(-math.log(PARTICLE_COUNT))
@@ -708,14 +902,78 @@ class TwistedSMCCowboys:
             f"unique={len(set(smiles_rows))}"
         )
 
-    def fit_gp(self) -> TanimotoGP:
+    def fit_gp(self) -> MultiFingerprintGP:
         if len(self.history_scores) < 2:
             raise RuntimeError("at least two task-local observations are required")
-        training_features = np.stack(
-            [self.feature_cache[smiles] for smiles in self.history_smiles]
-        )
+        training_rows = [
+            self.feature_cache[smiles] for smiles in self.history_smiles
+        ]
+        training_features = stack_fingerprint_rows(training_rows)
         targets = np.asarray(self.history_scores, dtype=np.float64)
-        return TanimotoGP.fit(training_features, targets, self.device)
+
+        prequential_scores: np.ndarray | None = None
+        if self.previous_gp is not None:
+            held_out_start = self.previous_gp.training_size
+            if held_out_start > len(targets):
+                raise RuntimeError("GP history moved backwards between batches")
+            if held_out_start < len(targets):
+                held_out_features = stack_fingerprint_rows(
+                    training_rows[held_out_start:]
+                )
+                prequential_scores = (
+                    self.previous_gp.component_predictive_log_likelihoods(
+                        held_out_features,
+                        targets[held_out_start:],
+                    )
+                )
+                relative_scores = prequential_scores - float(
+                    np.max(prequential_scores)
+                )
+                relative_scores = np.clip(
+                    relative_scores,
+                    -PREQUENTIAL_LOG_LIKELIHOOD_CLIP,
+                    0.0,
+                )
+                self.ensemble_log_evidence = (
+                    PREQUENTIAL_EVIDENCE_DECAY * self.ensemble_log_evidence
+                    + relative_scores
+                )
+                self.ensemble_log_evidence -= float(
+                    np.max(self.ensemble_log_evidence)
+                )
+
+        weights = protected_likelihood_weights(self.ensemble_log_evidence)
+        fitted = MultiFingerprintGP.fit(
+            training_features,
+            targets,
+            self.device,
+            weights,
+        )
+        weight_report = ",".join(
+            f"{name}:{weight:.3f}"
+            for name, weight in zip(FINGERPRINT_VIEW_NAMES, weights)
+        )
+        noise_report = ",".join(
+            f"{component.view_name}:{component.noise:.3f}"
+            for component in fitted.components
+        )
+        if prequential_scores is None:
+            score_report = "initial"
+        else:
+            score_report = ",".join(
+                f"{name}:{score:.3f}"
+                for name, score in zip(
+                    FINGERPRINT_VIEW_NAMES,
+                    prequential_scores,
+                )
+            )
+        diagnostic(
+            f"multifingerprint_gp labels={len(targets)} "
+            f"incumbent={float(targets.max()):.6f} "
+            f"prequential={score_report} weights={weight_report} "
+            f"noise={noise_report}"
+        )
+        return fitted
 
     def systematic_draw(
         self,
@@ -879,7 +1137,7 @@ class TwistedSMCCowboys:
         return indices[self.rng.permutation(PARTICLE_COUNT)]
 
     def resample_population(self, indices: np.ndarray) -> None:
-        if self.latents is None:
+        if self.latents is None or self.particle_features is None:
             raise RuntimeError("particle population is not initialized")
         if len(indices) != PARTICLE_COUNT:
             raise RuntimeError("resampling requires one index per particle")
@@ -890,7 +1148,10 @@ class TwistedSMCCowboys:
         )
         self.latents = self.latents.index_select(0, tensor_indices).clone()
         self.particle_smiles = [self.particle_smiles[index] for index in indices]
-        self.particle_features = self.particle_features[indices].copy()
+        self.particle_features = tuple(
+            view_features[indices].copy()
+            for view_features in self.particle_features
+        )
         self.lineages = self.lineages[indices].copy()
         self.log_weights.fill(-math.log(PARTICLE_COUNT))
 
@@ -912,10 +1173,10 @@ class TwistedSMCCowboys:
 
     def pcn_step(
         self,
-        gp: TanimotoGP | TemperedLogPITarget,
+        gp: MultiFingerprintGP | TemperedLogPITarget,
         current_log_pi: np.ndarray,
     ) -> tuple[np.ndarray, int, int]:
-        if self.latents is None:
+        if self.latents is None or self.particle_features is None:
             raise RuntimeError("particle population is not initialized")
         innovations = torch.randn_like(self.latents)
         proposals = (
@@ -933,8 +1194,12 @@ class TwistedSMCCowboys:
         if not valid_indices:
             return current_log_pi, 0, 0
 
-        valid_feature_matrix = np.stack(
-            [proposal_features[index] for index in valid_indices]
+        valid_feature_matrix = stack_fingerprint_rows(
+            [
+                proposal_features[index]
+                for index in valid_indices
+                if proposal_features[index] is not None
+            ]
         )
         proposal_log_pi = gp.log_probability_of_improvement(
             valid_feature_matrix
@@ -969,14 +1234,17 @@ class TwistedSMCCowboys:
                 if smiles is None or features is None:
                     raise RuntimeError("accepted pCN state lost its decoded molecule")
                 self.particle_smiles[particle_index] = smiles
-                self.particle_features[particle_index] = features
+                for view_index, view_features in enumerate(
+                    self.particle_features
+                ):
+                    view_features[particle_index] = features[view_index]
                 current_log_pi[particle_index] = value
         return current_log_pi, len(accepted_indices), len(valid_indices)
 
     def complete_registry(
         self,
         registry: dict[str, CandidateRecord],
-        gp: TanimotoGP,
+        gp: MultiFingerprintGP,
     ) -> int:
         """Bounded de novo prior completion used only for protocol safety."""
 
@@ -1001,7 +1269,7 @@ class TwistedSMCCowboys:
             if not valid:
                 continue
             scores = gp.log_probability_of_improvement(
-                np.stack([features for _, features in valid])
+                stack_fingerprint_rows([features for _, features in valid])
             )
             for (smiles, _), score in zip(valid, scores):
                 current = registry.get(smiles)
@@ -1016,7 +1284,7 @@ class TwistedSMCCowboys:
         gp = self.fit_gp()
         if self.latents is None:
             self.initialize_particles()
-        if self.latents is None:
+        if self.latents is None or self.particle_features is None:
             raise RuntimeError("particle initialization failed")
 
         old_log_pi = self.previous_log_pi.copy()
