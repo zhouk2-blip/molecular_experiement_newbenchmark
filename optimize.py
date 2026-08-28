@@ -50,15 +50,16 @@ Method (InVirtuoGen family, arXiv:2509.26405 / github.com/invirtuolabs/InVirtuoG
   weights over complementary Tanimoto-kernel Gaussian processes (ECFP, FCFP,
   path, atom-pair, torsion, and MACCS views).  The next round decodes a broad
   pool from the same de novo flow channels.  Every original valid endpoint is
-  protected, then the final uniform-flow categorical state is branched at its
-  highest-probability compatible fragment-internal token positions.  Separator
-  and paired attachment tokens never change, so the appended one-hop siblings
-  are alternative terminal outcomes of the same costly trajectory rather than
-  new anchors or surrogate-steered paths.  The unchanged ensemble computes
-  uncertainty-aware expected improvement over the expanded union and greedily
-  local-penalizes similar choices before selecting the ten molecules that consume
-  oracle calls.  Thus the flow remains the proposal generator while score
-  feedback directly decides which of its generated molecules are evaluated.
+  protected, then a bounded one-hop branch re-noises and jointly re-refines one
+  complete non-clamped BRICS-fragment span.  All other fragments, separators,
+  and paired attachment tokens stay fixed, so each appended sibling is a
+  context-conditioned, attachment-compatible motif alternative rather than an
+  independent lexical atom substitution, a new anchor, or a surrogate-steered
+  path.  The unchanged ensemble computes uncertainty-aware expected improvement
+  over the expanded union and greedily local-penalizes similar choices before
+  selecting the ten molecules that consume oracle calls.  Thus the flow remains
+  the proposal generator while score feedback directly decides which of its
+  generated molecules are evaluated.
 * Fallback .......... if the flow cannot fill a batch, the bounded fallback is
   prior sampling from the same flow at a raised temperature; the last resort is
   attachment-typed recombination of fragments taken from the scored molecules,
@@ -78,6 +79,9 @@ Terminal branches obey the same ledger: every enumerated sibling is either
 ``sibling_raw`` (entered canonical validation) or ``sibling_screened`` (its
 protected baseline was unusable/unneeded or its inherited core was lost), and
 ``sibling_invariant_ok`` checks that partition on every batch.
+The ``fragment_branch_*`` fields separately expose how many protected states and
+whole-fragment spans entered conditional re-refinement, how many lexical tokens
+changed jointly, and whether every returned branch reached that sibling ledger.
 """
 from __future__ import annotations
 
@@ -130,7 +134,7 @@ MAX_PRIMARY_PASSES = 6
 MAX_FALLBACK_PASSES = 4
 MAX_RECOMBINATIONS = 400
 PRESCREEN_POOL = 64             # broad flow pool ranked before ten oracle calls
-SIBLINGS_PER_STATE = 2          # bounded alternative terminal branches per endpoint
+SIBLINGS_PER_STATE = 2          # bounded fragment-span re-refinements per endpoint
 GP_NOISE = 0.10                 # observation variance in standardized-score space
 GP_JITTER = 1e-6
 GP_FINGERPRINTS = ("ecfp", "fcfp", "rdk", "atom_pair", "torsion", "maccs")
@@ -140,12 +144,6 @@ LAST_RESORT_TAILS = ("O", "N", "OC", "C(=O)O", "C(=O)N", "OCC", "S", "F",
                      "c1ccccc1", "C1CCCCC1", "c1ccncc1", "C#N")
 FALLBACK_SOURCES = ("fallback", "recombination", "last_resort", "repeat")
 
-PLAIN_ALIPHATIC_ATOMS = frozenset((
-    "B", "C", "N", "O", "P", "S", "F", "Cl", "Br", "I", "Si", "Se", "As",
-))
-PLAIN_AROMATIC_ATOMS = frozenset(("b", "c", "n", "o", "p", "s", "se"))
-
-
 def log(msg: str) -> None:
     sys.stderr.write(msg + "\n")
     sys.stderr.flush()
@@ -154,31 +152,6 @@ def log(msg: str) -> None:
 def jlog(payload: Dict[str, Any]) -> None:
     sys.stderr.write(json.dumps(payload, separators=(",", ":"), sort_keys=True) + "\n")
     sys.stderr.flush()
-
-
-def sibling_token_class(token: str) -> Optional[str]:
-    """Compatibility class for a fragment-internal terminal branch.
-
-    The lexical flow vocabulary also contains attachment labels, fragment
-    separators, ring closures, branches, bonds, and stereochemical markers.  A
-    one-token alternative is chemically conservative only for atom tokens of the
-    same broad syntactic kind.  In particular, attachment labels and separators
-    return ``None`` and therefore remain bit-identical in every sibling.
-    """
-    if token in PLAIN_ALIPHATIC_ATOMS:
-        return "plain_aliphatic_atom"
-    if token in PLAIN_AROMATIC_ATOMS:
-        return "plain_aromatic_atom"
-    if not (token.startswith("[") and token.endswith("]")):
-        return None
-    if DUMMY_RE.fullmatch(token) or "*" in token:
-        return None
-    body = token[1:-1]
-    match = re.match(r"\d*(se|as|[bcnops]|[A-Z][a-z]?)", body)
-    if match is None:
-        return None
-    atom = match.group(1)
-    return "bracket_aromatic_atom" if atom[0].islower() else "bracket_aliphatic_atom"
 
 
 # ---------------------------------------------------------------------------
@@ -988,9 +961,13 @@ class Optimizer:
         self.seed = seed
         self.rng = random.Random(seed)
         self.np_rng = np.random.default_rng(seed)
+        # Appended branches have independent streams so their internal draws do
+        # not perturb the protected parent's subsequent endpoint sequence.
+        self.branch_np_rng = np.random.default_rng(seed + 880531)
+        self.branch_torch_generator = None
 
         self.vocab: Optional[Vocab] = None
-        self.sibling_ids_by_class: Dict[str, List[int]] = {}
+        self.fragment_content_ids: List[int] = []
         self.block = BLOCK
         self.model = None
         self.torch = None
@@ -1005,9 +982,9 @@ class Optimizer:
             self.vocab = Vocab(cfg["vocab"])
             self.block = int(cfg.get("block", BLOCK))
             for token_id, token in enumerate(self.vocab.itos):
-                token_class = sibling_token_class(token)
-                if token_class is not None:
-                    self.sibling_ids_by_class.setdefault(token_class, []).append(token_id)
+                if (token_id != PAD_ID and token != SEP
+                        and DUMMY_RE.fullmatch(token) is None):
+                    self.fragment_content_ids.append(token_id)
         except Exception as exc:            # pragma: no cover - degraded path
             cfg = None
             log("run: artifact config unavailable (%r); fragment recombination only" % (exc,))
@@ -1048,6 +1025,16 @@ class Optimizer:
                                                   betas=(0.9, 0.98), weight_decay=0.0)
                 anchor = np.load(os.path.join(artifact_dir, "anchor.npy"))
                 self.anchor = self.torch.from_numpy(anchor.astype(np.int64))
+                try:
+                    generator_device = "cuda" if self.dev.type == "cuda" else "cpu"
+                    self.branch_torch_generator = self.torch.Generator(
+                        device=generator_device
+                    )
+                    self.branch_torch_generator.manual_seed(seed + 880531)
+                except Exception as exc:    # protected baseline remains available
+                    self.branch_torch_generator = None
+                    log("run: independent fragment-branch RNG unavailable (%r); "
+                        "using protected baseline pool" % (exc,))
             except Exception as exc:        # pragma: no cover - degraded path
                 self.model = None
                 self.opt = None
@@ -1080,6 +1067,7 @@ class Optimizer:
         self._mcs_key: Tuple[str, ...] = ()
         self._mcs_query = None
         self.cum: collections.Counter = collections.Counter()
+        self.fragment_branch_stats: collections.Counter = collections.Counter()
         self.batch_index = 0
         self.dup_rate = 0.0
         self.optimizer_seconds = 0.0
@@ -1578,7 +1566,7 @@ class Optimizer:
     # -- flow sampling -----------------------------------------------------
 
     def generate(self, specs: List[Dict[str, Any]], noise: float, temperature: float):
-        """Return baseline rows and aligned terminal siblings for one flow pass."""
+        """Return protected endpoints and aligned fragment-refined siblings."""
         if self.model is None or self.vocab is None or not specs:
             return np.zeros((0, 0), dtype=np.int64), []
         try:
@@ -1656,10 +1644,9 @@ class Optimizer:
                     logits = self.model(x, t, token_mask)
                 logits = logits.float()
                 if step == steps - 1:
-                    # These are the generator's probabilities for counterfactual
-                    # outcomes of the same final categorical update.  Capture them
-                    # before incidental Gumbel noise so sibling ordering reflects
-                    # the learned flow rather than a second source of randomness.
+                    # Capture the learned uncertainty before incidental Gumbel
+                    # noise.  It chooses which complete fragment spans receive a
+                    # conditional one-hop re-refinement; it never chooses tokens.
                     terminal_logits = logits.detach()
                 if noise > 0:
                     u = torch.rand(logits.shape, device=dev).clamp_(1e-9, 1.0 - 1e-7)
@@ -1684,87 +1671,225 @@ class Optimizer:
             return rows, [[] for _ in range(len(rows))]
         try:
             logits_np = terminal_logits.cpu().numpy()
-            siblings = self._terminal_sibling_rows(rows, logits_np, clampn)
+            siblings = self._fragment_span_sibling_rows(
+                rows, logits_np, clampn, maskn, noise, temperature, steps
+            )
         except Exception as exc:             # baseline flow output stays protected
-            log("run: terminal sibling enumeration failed (%r); using baseline pool" % (exc,))
+            log("run: fragment sibling re-refinement failed (%r); using baseline pool"
+                % (exc,))
             siblings = [[] for _ in range(len(rows))]
         return rows, siblings
 
-    def _terminal_sibling_rows(self, rows: np.ndarray, logits: np.ndarray,
-                               immutable: Optional[np.ndarray] = None
-                               ) -> List[List[np.ndarray]]:
-        """Enumerate bounded high-probability branches of final flow states.
+    def _fragment_span_sibling_rows(
+        self,
+        rows: np.ndarray,
+        logits: np.ndarray,
+        immutable: np.ndarray,
+        active: np.ndarray,
+        noise: float,
+        temperature: float,
+        steps: int,
+    ) -> List[List[np.ndarray]]:
+        """Jointly re-refine one whole BRICS-fragment span per one-hop branch.
 
-        Each output differs from its protected baseline at one atom token.  The
-        replacement comes from the same syntactic class, while fragment
-        separators, paired attachment labels, ring closures, branches, bonds, and
-        stereochemical markers are immutable.  Taking the highest-probability
-        alternative under the pre-sampling final logits makes each row a genuine
-        counterfactual terminal outcome of the existing uniform-source path; no
-        oracle surrogate participates in this expansion.
+        A protected endpoint is first split at its explicit ``<sep>`` tokens.
+        Only a complete fragment untouched by the parent core clamp is eligible.
+        Every lexical position in that target fragment is re-noised together,
+        except its paired attachment tokens, while all other fragments and all
+        separators remain bit-identical to the endpoint.  The ordinary
+        uniform-source flow then refines those positions jointly under the full
+        molecular context.  This is deliberately not a beam of independent atom
+        substitutions: removing this pass removes the ability to propose a
+        context-conditioned whole-motif alternative.
         """
-        output: List[List[np.ndarray]] = []
-        if self.vocab is None or not self.sibling_ids_by_class:
-            return [[] for _ in range(len(rows))]
+        output: List[List[np.ndarray]] = [[] for _ in range(len(rows))]
+        if (self.vocab is None or not self.fragment_content_ids
+                or self.branch_torch_generator is None
+                or len(rows) == 0 or steps <= 0):
+            return output
+
+        allowed = np.asarray(self.fragment_content_ids, dtype=np.int64)
+        allowed_set = set(self.fragment_content_ids)
+        descriptors: List[Tuple[int, Tuple[int, ...]]] = []
+        eligible_states = 0
+
         for row_index, row in enumerate(rows):
-            fragment = 0
-            choices: List[Tuple[float, int, int, int]] = []
-            for position, raw_token_id in enumerate(row):
-                token_id = int(raw_token_id)
-                if token_id == PAD_ID:
+            length = int(np.count_nonzero(active[row_index]))
+            if length <= 0:
+                continue
+            ids = [int(value) for value in row[:length] if int(value) != PAD_ID]
+            # Branch only a chemically coherent protected endpoint.  The caller
+            # still owns canonical validation and all accounting for emitted rows.
+            if decode_sequence(ids, self.vocab) is None:
+                continue
+
+            spans: List[Tuple[int, int]] = []
+            start = 0
+            for position in range(length + 1):
+                at_boundary = position == length
+                if not at_boundary:
+                    token_id = int(row[position])
+                    at_boundary = self.vocab.itos[token_id] == SEP
+                if at_boundary:
+                    if start < position:
+                        spans.append((start, position))
+                    start = position + 1
+            # With no second fragment there is no fixed molecular context and a
+            # full-span redraw would be de novo sampling, not a one-hop sibling.
+            if len(spans) < 2:
+                continue
+
+            ranked_spans: List[Tuple[float, int, int, Tuple[int, ...]]] = []
+            for start, end in spans:
+                if bool(immutable[row_index, start:end].any()):
                     continue
-                token = self.vocab.itos[token_id]
-                if token == SEP:
-                    fragment += 1
+                attachment_positions = [
+                    position for position in range(start, end)
+                    if DUMMY_RE.fullmatch(
+                        self.vocab.itos[int(row[position])]
+                    ) is not None
+                ]
+                if not attachment_positions:
                     continue
-                if immutable is not None and bool(immutable[row_index, position]):
-                    continue
-                token_class = sibling_token_class(token)
-                if token_class is None:
-                    continue
-                allowed = [value for value in self.sibling_ids_by_class[token_class]
-                           if value != token_id]
-                if not allowed:
-                    continue
-                local = logits[row_index, position]
-                allowed_logits = local[np.asarray(allowed, dtype=np.int64)]
-                alternative_offset = int(np.argmax(allowed_logits))
-                alternative = int(allowed[alternative_offset])
-                maximum = float(np.max(local))
-                log_normalizer = maximum + math.log(
-                    max(1e-30, float(np.exp(local - maximum).sum()))
+                mutable_positions = tuple(
+                    position for position in range(start, end)
+                    if (not immutable[row_index, position]
+                        and int(row[position]) in allowed_set)
                 )
-                log_probability = float(local[alternative]) - log_normalizer
-                choices.append((log_probability, fragment, position, alternative))
-
-            choices.sort(key=lambda value: (-value[0], value[1], value[2], value[3]))
-            selected: List[Tuple[float, int, int, int]] = []
-            used_fragments: set = set()
-            # Prefer branches in distinct BRICS fragments, then fill the bounded
-            # quota from another position when a sequence has only one fragment.
-            for choice in choices:
-                if choice[1] in used_fragments:
+                # Requiring several jointly mutable positions prevents the old
+                # one-atom brancher from surviving as an ordinary special case.
+                if len(mutable_positions) < 2:
                     continue
-                selected.append(choice)
-                used_fragments.add(choice[1])
-                if len(selected) >= SIBLINGS_PER_STATE:
-                    break
-            if len(selected) < SIBLINGS_PER_STATE:
-                used_positions = {choice[2] for choice in selected}
-                for choice in choices:
-                    if choice[2] in used_positions:
-                        continue
-                    selected.append(choice)
-                    used_positions.add(choice[2])
-                    if len(selected) >= SIBLINGS_PER_STATE:
-                        break
 
-            siblings: List[np.ndarray] = []
-            for _score, _fragment, position, alternative in selected:
-                sibling = row.copy()
-                sibling[position] = alternative
-                siblings.append(sibling)
-            output.append(siblings)
+                alternative_mass: List[float] = []
+                for position in mutable_positions:
+                    local = logits[row_index, position, allowed]
+                    maximum = float(np.max(local))
+                    denom = max(1e-30, float(np.exp(local - maximum).sum()))
+                    baseline = int(row[position])
+                    probability = math.exp(
+                        float(logits[row_index, position, baseline]) - maximum
+                    ) / denom
+                    alternative_mass.append(max(0.0, 1.0 - probability))
+                uncertainty = float(np.mean(alternative_mass))
+                ranked_spans.append(
+                    (uncertainty, start, end, mutable_positions)
+                )
+
+            if not ranked_spans:
+                continue
+            eligible_states += 1
+            ranked_spans.sort(key=lambda item: (-item[0], item[1], item[2]))
+            targets = ranked_spans[:SIBLINGS_PER_STATE]
+            # A molecule with one eligible BRICS fragment still receives the
+            # same bounded number of independent uniform-source refinements.
+            while len(targets) < SIBLINGS_PER_STATE:
+                targets.append(ranked_spans[len(targets) % len(ranked_spans)])
+            descriptors.extend(
+                (row_index, target[3]) for target in targets
+            )
+
+        if not descriptors:
+            return output
+
+        branch_rows = np.stack(
+            [rows[row_index].copy() for row_index, _positions in descriptors],
+            axis=0,
+        )
+        branch_active = np.stack(
+            [active[row_index].copy() for row_index, _positions in descriptors],
+            axis=0,
+        )
+        branch_mutable = np.zeros_like(branch_active, dtype=bool)
+        tstart = np.zeros(len(descriptors), dtype=np.float32)
+        mutable_total = 0
+        for branch_index, (_row_index, positions) in enumerate(descriptors):
+            pos = np.asarray(positions, dtype=np.int64)
+            branch_mutable[branch_index, pos] = True
+            branch_rows[branch_index, pos] = self.branch_np_rng.choice(
+                allowed, size=len(pos), replace=True
+            )
+            n_active = max(1, int(branch_active[branch_index].sum()))
+            known_fraction = 1.0 - len(pos) / float(n_active)
+            tstart[branch_index] = min(0.92, max(0.0, known_fraction))
+            mutable_total += len(pos)
+
+        torch = self.torch
+        F = torch.nn.functional
+        dev = self.dev
+        V = self.vocab.size
+        x = torch.from_numpy(branch_rows).to(dev)
+        token_mask = torch.from_numpy(branch_active).to(dev)
+        mutable = torch.from_numpy(branch_mutable).to(dev)
+        t_start = torch.from_numpy(tstart).to(dev)
+        dt = (1.0 - t_start) / steps
+        t = t_start.clone()
+        allowed_mask = torch.zeros(V, dtype=torch.bool, device=dev)
+        allowed_mask[torch.as_tensor(allowed, dtype=torch.long, device=dev)] = True
+        use_amp = dev.type == "cuda"
+        amp_dtype = torch.bfloat16 if use_amp else torch.float32
+
+        with torch.no_grad():
+            for _step in range(steps):
+                with torch.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
+                    branch_logits = self.model(x, t, token_mask)
+                branch_logits = branch_logits.float()
+                # The fragment's existing attachment labels and separators are
+                # clamped, and no mutable position may invent another one.
+                branch_logits[..., ~allowed_mask] = -float("inf")
+                if noise > 0:
+                    u = torch.rand(
+                        branch_logits.shape,
+                        device=dev,
+                        generator=self.branch_torch_generator,
+                    ).clamp_(
+                        1e-9, 1.0 - 1e-7
+                    )
+                    gum = -torch.log(-torch.log(u))
+                    branch_logits = branch_logits + (
+                        gum * noise * (1.0 - t)[:, None, None]
+                    )
+                if temperature != 1.0:
+                    branch_logits = branch_logits / temperature
+                probs = torch.softmax(branch_logits, dim=-1)
+                remain = (1.0 - t).clamp_min(1e-6)
+                h = torch.minimum(ETA * dt, remain)
+                coef = (h / remain).clamp(0.0, 1.0)[:, None, None]
+                onehot = F.one_hot(x, V).float()
+                mixed = (onehot + coef * (probs - onehot)).clamp_min(0.0)
+                new = torch.multinomial(
+                    mixed.view(-1, V), 1,
+                    generator=self.branch_torch_generator,
+                ).view(len(descriptors), rows.shape[1])
+                x = torch.where(mutable, new, x)
+                t = t + dt
+            x = torch.where(token_mask, x, torch.full_like(x, PAD_ID))
+
+        refined = x.cpu().numpy()
+        seen_rows: List[set] = [set() for _ in range(len(rows))]
+        changed_total = 0
+        emitted_total = 0
+        for branch_index, (row_index, positions) in enumerate(descriptors):
+            sibling = refined[branch_index]
+            changed = sum(
+                int(sibling[position]) != int(rows[row_index, position])
+                for position in positions
+            )
+            if changed <= 0:
+                continue
+            key = sibling.tobytes()
+            if key in seen_rows[row_index]:
+                continue
+            seen_rows[row_index].add(key)
+            output[row_index].append(sibling.copy())
+            changed_total += changed
+            emitted_total += 1
+
+        self.fragment_branch_stats["states"] += eligible_states
+        self.fragment_branch_stats["spans"] += len(descriptors)
+        self.fragment_branch_stats["mutable_tokens"] += mutable_total
+        self.fragment_branch_stats["changed_tokens"] += changed_total
+        self.fragment_branch_stats["outputs"] += emitted_total
         return output
 
     # -- proposal construction --------------------------------------------
@@ -1836,6 +1961,7 @@ class Optimizer:
         regime, elites = self.regime()
         has_core = bool(elites) and regime in ("gated", "dense") and self.vocab is not None
         force_prior = (regime == "blind")
+        fragment_branch_before = self.fragment_branch_stats.copy()
 
         st: collections.Counter = collections.Counter()
         pool: List[str] = []
@@ -2059,6 +2185,10 @@ class Optimizer:
         sibling_selected = sum(
             count for src, count in sources.items() if src.startswith("sibling_")
         )
+        fragment_branch = {
+            key: int(self.fragment_branch_stats[key] - fragment_branch_before[key])
+            for key in ("states", "spans", "mutable_tokens", "changed_tokens", "outputs")
+        }
         bucket_sum = (st["invalid"] + st["within_batch"] + st["previously_seen"]
                       + st["prescreened_out"] + len(emitted))
         record = {
@@ -2123,6 +2253,19 @@ class Optimizer:
             "sibling_screened": int(st["sibling_screened"]),
             "sibling_pool": int(st["sibling_pool"]),
             "sibling_selected": int(sibling_selected),
+            "fragment_branch_states": fragment_branch["states"],
+            "fragment_branch_spans": fragment_branch["spans"],
+            "fragment_branch_mutable_tokens": fragment_branch["mutable_tokens"],
+            "fragment_branch_changed_tokens": fragment_branch["changed_tokens"],
+            "fragment_branch_outputs": fragment_branch["outputs"],
+            "fragment_branch_cumulative": {
+                key: int(self.fragment_branch_stats[key])
+                for key in ("states", "spans", "mutable_tokens",
+                            "changed_tokens", "outputs")
+            },
+            "fragment_branch_invariant_ok": bool(
+                fragment_branch["outputs"] == st["sibling_enumerated"]
+            ),
             "sibling_sources": {
                 key: int(value) for key, value in sorted(sources.items())
                 if key.startswith("sibling_")
