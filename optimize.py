@@ -48,12 +48,18 @@ Method (InVirtuoGen family, arXiv:2509.26405 / github.com/invirtuolabs/InVirtuoG
   prior-plus-length-diversity.
 * Acquisition ....... every accepted batch also updates predictive-likelihood
   weights over complementary Tanimoto-kernel Gaussian processes (ECFP, FCFP,
-  path, atom-pair, torsion, and MACCS views).  The next round decodes a broad
-  pool from the same de novo flow channels, computes uncertainty-aware expected
-  improvement under the weighted ensemble, and greedily local-penalizes similar
-  choices before selecting the ten molecules that consume oracle calls.  Thus
-  the flow remains the proposal generator while score feedback directly decides
-  which of its generated molecules are evaluated.
+  path, atom-pair, torsion, and MACCS views).  In the next round that frozen
+  posterior drives a Discrete Feynman--Kac sequential Monte Carlo controller:
+  partially re-noised elite, topology-core, and prior particles are advanced by
+  the unchanged uniform-source flow, stopped twice, and branched according to
+  reward-to-go estimated by repeated stochastic terminal rollouts and
+  uncertainty-aware expected improvement.  Resampled copies are rejuvenated by
+  method-native uniform re-noising before flow refinement continues.  A uniform
+  weight floor and source-support guard retain prior support, and the GP never
+  trains the generator on pseudo-labels.  The resulting terminal pool is still
+  greedily local-penalized before selecting the ten molecules that consume
+  oracle calls, so score feedback now redirects refinement upstream as well as
+  deciding which completed molecules are evaluated.
 * Fallback .......... if the flow cannot fill a batch, the bounded fallback is
   prior sampling from the same flow at a raised temperature; the last resort is
   attachment-typed recombination of fragments taken from the scored molecules,
@@ -63,12 +69,13 @@ Method (InVirtuoGen family, arXiv:2509.26405 / github.com/invirtuolabs/InVirtuoG
 Generation accounting: ``raw_generated`` counts every candidate that entered the
 local validation funnel and equals ``local_invalid + within_batch_duplicate +
 previously_seen + prescreened_out + emitted`` exactly.  Valid candidates not
-selected by the GP acquisition are ``prescreened_out``.  Sequences produced by
-a sampling pass after the pool was full, and core-losing constrained candidates
-that the pool never needed, never enter the funnel and are ``screened_out``, with
-``total_generated = raw_generated + screened_out``; the per-batch ``core_specs``
-/ ``core_kept`` / ``core_rejected`` / ``core_deferred_used`` fields keep the
-constrained channel's conversion rate directly readable.
+selected by the GP acquisition are ``prescreened_out``.  Terminal reward-to-go
+rollouts, sequences produced by a sampling pass after the pool was full, and
+core-losing constrained candidates that the pool never needed, never enter the
+funnel and are ``screened_out``, with ``total_generated = raw_generated +
+screened_out``; the per-batch ``core_specs`` / ``core_kept`` /
+``core_rejected`` / ``core_deferred_used`` and ``fk_*`` fields keep the two
+construction layers directly readable.
 """
 from __future__ import annotations
 
@@ -124,6 +131,12 @@ PRESCREEN_POOL = 64             # broad flow pool ranked before ten oracle calls
 GP_NOISE = 0.10                 # observation variance in standardized-score space
 GP_JITTER = 1e-6
 GP_FINGERPRINTS = ("ecfp", "fcfp", "rdk", "atom_pair", "torsion", "maccs")
+FK_CHECKPOINTS = (0.34, 0.67)   # fractions of each flow path used for SMC correction
+FK_BETAS = (0.45, 0.85)         # anneal from the flow prior toward GP reward-to-go
+FK_ROLLOUTS = 2                 # repeated terminal continuations per particle/checkpoint
+FK_PRIOR_MIX = 0.20             # uniform mass retains support of the learned prior
+FK_REJUVENATION = 0.20          # uniform-source refresh of duplicated path positions
+FK_REWARD_FLOOR = 1e-10         # finite support for invalid/zero-EI terminal rollouts
 TOKEN_RE = re.compile(r"(\[[^\]]+\]|Br|Cl|Si|Se|se|As|@@|%\d{2}|.)")
 DUMMY_RE = re.compile(r"\[(\d+)\*\]")
 LAST_RESORT_TAILS = ("O", "N", "OC", "C(=O)O", "C(=O)N", "OCC", "S", "F",
@@ -1318,16 +1331,28 @@ class Optimizer:
             for kind in self.gp_log_weights:
                 self.gp_log_weights[kind] -= offset
 
-    def gp_expected_improvement(self, pool: Sequence[str]
-                                ) -> Tuple[Optional[np.ndarray], Optional[np.ndarray]]:
-        """Likelihood-weighted EI and weighted structural similarity for a pool."""
-        models = self.fit_gp_models()
-        weights = self.gp_last_weights
+    def gp_acquisition(
+        self,
+        pool: Sequence[str],
+        models: Optional[Dict[str, Dict[str, Any]]] = None,
+        weights: Optional[Dict[str, float]] = None,
+        with_similarity: bool = True,
+    ) -> Tuple[Optional[np.ndarray], Optional[np.ndarray]]:
+        """Likelihood-weighted EI under one frozen task-local posterior.
+
+        Feynman--Kac reward-to-go rollouts and final-pool prescreening deliberately
+        share this calculation.  During a proposal round ``models`` and
+        ``weights`` predate every generated endpoint, so neither path steering nor
+        terminal selection can leak pseudo-labels back into the flow.
+        """
+        models = self.gp_models if models is None else models
+        weights = self.gp_last_weights if weights is None else weights
         if not models or not weights or not pool:
             return None, None
         best = max(self.scores())
         acquisition = np.zeros(len(pool), dtype=np.float64)
-        similarity = np.zeros((len(pool), len(pool)), dtype=np.float64)
+        similarity = (np.zeros((len(pool), len(pool)), dtype=np.float64)
+                      if with_similarity else None)
         used_weight = 0.0
         for kind, model in models.items():
             weight = weights.get(kind, 0.0)
@@ -1347,15 +1372,26 @@ class Optimizer:
                               for v in z], dtype=np.float64)
             pdf = np.exp(-0.5 * z * z) / math.sqrt(2.0 * math.pi)
             acquisition += weight * (gain * cdf + sigma * pdf)
-            matrix = np.stack(vectors, axis=0)
-            similarity += weight * self.tanimoto_matrix(matrix, matrix)
+            if similarity is not None:
+                matrix = np.stack(vectors, axis=0)
+                similarity += weight * self.tanimoto_matrix(matrix, matrix)
             used_weight += weight
         if used_weight <= 0.0:
             return None, None
         acquisition /= used_weight
-        similarity /= used_weight
+        if similarity is not None:
+            similarity /= used_weight
         acquisition = np.maximum(acquisition, 1e-15)
-        self.gp_last_ei = (float(acquisition.min()), float(acquisition.max()))
+        return acquisition, similarity
+
+    def gp_expected_improvement(self, pool: Sequence[str]
+                                ) -> Tuple[Optional[np.ndarray], Optional[np.ndarray]]:
+        """Fit once, then score the completed de novo pool with EI and diversity."""
+        if not self.gp_models:
+            self.fit_gp_models()
+        acquisition, similarity = self.gp_acquisition(pool, with_similarity=True)
+        if acquisition is not None:
+            self.gp_last_ei = (float(acquisition.min()), float(acquisition.max()))
         return acquisition, similarity
 
     def prescreen(self, pool: Sequence[str]) -> List[int]:
@@ -1533,19 +1569,162 @@ class Optimizer:
     # -- flow sampling -----------------------------------------------------
 
     def generate(self, specs: List[Dict[str, Any]], noise: float, temperature: float):
-        """One batched flow-refinement pass.  ``specs`` describe each sequence."""
+        """One Feynman--Kac controlled flow-refinement population."""
         if self.model is None or self.vocab is None or not specs:
-            return np.zeros((0, 0), dtype=np.int64)
+            return np.zeros((0, 0), dtype=np.int64), list(specs), {}
         try:
             return self._generate(specs, noise, temperature)
         except Exception as exc:            # pragma: no cover - degraded path
             log("run: flow sampling failed (%r); falling back to recombination" % (exc,))
             self.model = None
-            return np.zeros((0, 0), dtype=np.int64)
+            return np.zeros((0, 0), dtype=np.int64), list(specs), {}
+
+    def _flow_step(self, x, t, dt, token_mask, clamp, init,
+                   noise: float, temperature: float):
+        """Advance particles by one unchanged uniform-source flow transition."""
+        torch = self.torch
+        F = torch.nn.functional
+        use_amp = self.dev.type == "cuda"
+        amp_dtype = torch.bfloat16 if use_amp else torch.float32
+        with torch.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
+            logits = self.model(x, t, token_mask)
+        logits = logits.float()
+        if noise > 0:
+            u = torch.rand(logits.shape, device=self.dev).clamp_(1e-9, 1.0 - 1e-7)
+            gum = -torch.log(-torch.log(u))
+            logits = logits + gum * noise * (1.0 - t)[:, None, None]
+        if temperature != 1.0:
+            logits = logits / temperature
+        probs = torch.softmax(logits, dim=-1)
+        remain = (1.0 - t).clamp_min(1e-6)
+        h = torch.minimum(ETA * dt, remain)
+        coef = (h / remain).clamp(0.0, 1.0)[:, None, None]
+        onehot = F.one_hot(x, self.vocab.size).float()
+        mixed = (onehot + coef * (probs - onehot)).clamp_min(0.0)
+        new = torch.multinomial(mixed.reshape(-1, self.vocab.size), 1).view_as(x)
+        x = torch.where(token_mask, new, x)
+        if clamp is not None:
+            x = torch.where(clamp, init, x)
+        return x, torch.minimum(torch.ones_like(t), t + dt)
+
+    def _terminal_rollouts(self, x, t, dt, token_mask, clamp, init,
+                           remaining_steps: int, noise: float,
+                           temperature: float, n_rollouts: int):
+        """Repeated terminal continuations used only to estimate reward-to-go."""
+        torch = self.torch
+        b = int(x.shape[0])
+        index = torch.arange(b, device=self.dev).repeat_interleave(n_rollouts)
+        xr = x.index_select(0, index).clone()
+        tr = t.index_select(0, index).clone()
+        dtr = dt.index_select(0, index)
+        maskr = token_mask.index_select(0, index)
+        clampr = clamp.index_select(0, index) if clamp is not None else None
+        initr = init.index_select(0, index) if init is not None else None
+        for _ in range(remaining_steps):
+            xr, tr = self._flow_step(
+                xr, tr, dtr, maskr, clampr, initr, noise, temperature
+            )
+        xr = torch.where(maskr, xr, torch.full_like(xr, PAD_ID))
+        return xr.cpu().numpy()
+
+    def _fk_reward_to_go(
+        self,
+        terminal: np.ndarray,
+        specs: Sequence[Dict[str, Any]],
+        n_rollouts: int,
+    ) -> Tuple[np.ndarray, int]:
+        """Monte-Carlo expected improvement of each partial discrete path."""
+        b = len(specs)
+        rewards = np.full(b * n_rollouts, FK_REWARD_FLOOR, dtype=np.float64)
+        decoded: List[Optional[str]] = [None] * (b * n_rollouts)
+        unique: List[str] = []
+        unique_index: Dict[str, int] = {}
+        for flat, row in enumerate(terminal):
+            ids = [int(v) for v in row if int(v) != PAD_ID]
+            smi = decode_sequence(ids, self.vocab)
+            if smi is None or smi in self.seen:
+                continue
+            particle = flat // n_rollouts
+            query = specs[particle].get("core_query")
+            if query is not None and not self.core_ok(smi, query):
+                continue
+            decoded[flat] = smi
+            if smi not in unique_index:
+                unique_index[smi] = len(unique)
+                unique.append(smi)
+        if unique:
+            acquisition, _ = self.gp_acquisition(unique, with_similarity=False)
+            if acquisition is not None:
+                for flat, smi in enumerate(decoded):
+                    if smi is not None:
+                        rewards[flat] = max(
+                            FK_REWARD_FLOOR,
+                            float(acquisition[unique_index[smi]]),
+                        )
+        scored = sum(smi is not None for smi in decoded)
+        return rewards.reshape(b, n_rollouts).mean(axis=1), scored
+
+    def _systematic_ancestors(self, weights: np.ndarray) -> np.ndarray:
+        """Low-variance SMC resampling, deterministic under the supplied seed."""
+        n = int(weights.shape[0])
+        positions = (self.np_rng.random() + np.arange(n, dtype=np.float64)) / n
+        cumulative = np.cumsum(weights)
+        cumulative[-1] = 1.0
+        return np.searchsorted(cumulative, positions, side="right").astype(np.int64)
+
+    @staticmethod
+    def _retain_source_support(ancestors: np.ndarray, weights: np.ndarray,
+                               specs: Sequence[Dict[str, Any]]) -> np.ndarray:
+        """Keep at least one path from every elite/core/prior source present."""
+        out = ancestors.copy()
+        source = [str(spec.get("source", "prior")) for spec in specs]
+        counts = collections.Counter(int(i) for i in out)
+        represented = {source[int(i)] for i in out}
+        for wanted in sorted(set(source) - represented):
+            candidates = [i for i, value in enumerate(source) if value == wanted]
+            if not candidates:
+                continue
+            chosen = max(candidates, key=lambda i: (float(weights[i]), -i))
+            replaceable = [
+                pos for pos, old in enumerate(out) if counts[int(old)] > 1
+            ]
+            if not replaceable:
+                replaceable = list(range(len(out)))
+            pos = min(replaceable, key=lambda p: (float(weights[int(out[p])]), p))
+            counts[int(out[pos])] -= 1
+            out[pos] = chosen
+            counts[chosen] += 1
+            represented.add(wanted)
+        return out
+
+    def _rejuvenate_paths(self, x, t, token_mask, clamp,
+                          ancestors: np.ndarray) -> Tuple[Any, int]:
+        """Uniformly re-noise cloned, unclamped positions before continuing."""
+        torch = self.torch
+        duplicate = np.zeros(len(ancestors), dtype=bool)
+        first: set = set()
+        for pos, ancestor in enumerate(ancestors):
+            key = int(ancestor)
+            if key in first:
+                duplicate[pos] = True
+            else:
+                first.add(key)
+        if not bool(duplicate.any()):
+            return x, 0
+        duplicated = torch.from_numpy(duplicate).to(self.dev)[:, None]
+        eligible = token_mask & duplicated
+        if clamp is not None:
+            eligible = eligible & (~clamp)
+        probability = FK_REJUVENATION * (1.0 - t).clamp(0.0, 1.0)
+        refresh = eligible & (torch.rand(x.shape, device=self.dev) < probability[:, None])
+        replacements = torch.randint(
+            self.vocab.first_content, self.vocab.size, x.shape, device=self.dev
+        )
+        x = torch.where(refresh, replacements, x)
+        return x, int(refresh.sum().item())
 
     def _generate(self, specs: List[Dict[str, Any]], noise: float, temperature: float):
         torch = self.torch
-        F = torch.nn.functional
         b = len(specs)
         width = max(int(s["length"]) for s in specs)
         width = max(12, min(self.block, width))
@@ -1599,35 +1778,93 @@ class Optimizer:
         steps = self.flow_steps()
         dt = (1.0 - t_start) / steps
         t = t_start.clone()
-        use_amp = dev.type == "cuda"
-        amp_dtype = torch.bfloat16 if use_amp else torch.float32
+        lineage_specs = [dict(spec) for spec in specs]
+        checkpoint_steps = {
+            max(1, min(steps - 1, int(math.ceil(frac * steps)))): (pos, FK_BETAS[pos])
+            for pos, frac in enumerate(FK_CHECKPOINTS)
+        }
+        steer = bool(self.gp_models and self.gp_last_weights and b > 1)
+        previous_log_q = np.zeros(b, dtype=np.float64)
+        previous_beta = 0.0
+        fk: Dict[str, Any] = {
+            "active": steer,
+            "checkpoints": 0,
+            "rollout_generated": 0,
+            "rollout_scored": 0,
+            "branched_copies": 0,
+            "resampled_particles": 0,
+            "rejuvenated_tokens": 0,
+            "ess": [],
+            "reward_ranges": [],
+            "source_particles": [],
+        }
 
         # no_grad (not inference_mode): the rotary cache is populated here and is
         # reused by the fine-tuning forward, which needs ordinary autograd tensors.
         with torch.no_grad():
-            for _ in range(steps):
-                with torch.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
-                    logits = self.model(x, t, token_mask)
-                logits = logits.float()
-                if noise > 0:
-                    u = torch.rand(logits.shape, device=dev).clamp_(1e-9, 1.0 - 1e-7)
-                    gum = -torch.log(-torch.log(u))
-                    logits = logits + gum * noise * (1.0 - t)[:, None, None]
-                if temperature != 1.0:
-                    logits = logits / temperature
-                probs = torch.softmax(logits, dim=-1)
-                remain = (1.0 - t).clamp_min(1e-6)
-                h = torch.minimum(ETA * dt, remain)
-                coef = (h / remain).clamp(0.0, 1.0)[:, None, None]
-                onehot = F.one_hot(x, V).float()
-                mixed = (onehot + coef * (probs - onehot)).clamp_min(0.0)
-                new = torch.multinomial(mixed.view(-1, V), 1).view(b, width)
-                x = torch.where(token_mask, new, x)
+            for step_index in range(steps):
+                x, t = self._flow_step(
+                    x, t, dt, token_mask, clamp, init, noise, temperature
+                )
+                checkpoint = checkpoint_steps.get(step_index + 1)
+                if not steer or checkpoint is None:
+                    continue
+                _, beta = checkpoint
+                remaining = steps - step_index - 1
+                terminal = self._terminal_rollouts(
+                    x, t, dt, token_mask, clamp, init, remaining,
+                    noise, temperature, FK_ROLLOUTS,
+                )
+                reward, scored = self._fk_reward_to_go(
+                    terminal, lineage_specs, FK_ROLLOUTS
+                )
+                log_q = np.log(np.maximum(reward, FK_REWARD_FLOOR))
+                log_weight = beta * log_q - previous_beta * previous_log_q
+                log_weight = np.clip(log_weight - float(log_weight.max()), -20.0, 0.0)
+                posterior = np.exp(log_weight)
+                posterior /= max(float(posterior.sum()), 1e-300)
+                weights = ((1.0 - FK_PRIOR_MIX) * posterior
+                           + FK_PRIOR_MIX / b)
+                weights /= float(weights.sum())
+                ess = 1.0 / float(np.sum(weights * weights))
+                ancestors = self._systematic_ancestors(weights)
+                ancestors = self._retain_source_support(
+                    ancestors, weights, lineage_specs
+                )
+                index = torch.from_numpy(ancestors).to(dev)
+                x = x.index_select(0, index).clone()
+                t = t.index_select(0, index).clone()
+                dt = dt.index_select(0, index).clone()
+                token_mask = token_mask.index_select(0, index).clone()
                 if clamp is not None:
-                    x = torch.where(clamp, init, x)
-                t = t + dt
+                    clamp = clamp.index_select(0, index).clone()
+                    init = init.index_select(0, index).clone()
+                lineage_specs = [dict(lineage_specs[int(i)]) for i in ancestors]
+                previous_log_q = log_q[ancestors]
+                previous_beta = beta
+                x, refreshed = self._rejuvenate_paths(
+                    x, t, token_mask, clamp, ancestors
+                )
+                source_counts = collections.Counter(
+                    str(spec.get("source", "prior")) for spec in lineage_specs
+                )
+                fk["checkpoints"] += 1
+                fk["rollout_generated"] += int(terminal.shape[0])
+                fk["rollout_scored"] += int(scored)
+                fk["branched_copies"] += b - len(set(int(i) for i in ancestors))
+                fk["resampled_particles"] += int(
+                    np.count_nonzero(ancestors != np.arange(b))
+                )
+                fk["rejuvenated_tokens"] += int(refreshed)
+                fk["ess"].append(round(ess, 3))
+                fk["reward_ranges"].append([
+                    float(reward.min()), float(reward.max())
+                ])
+                fk["source_particles"].append({
+                    key: int(value) for key, value in sorted(source_counts.items())
+                })
             x = torch.where(token_mask, x, torch.full_like(x, PAD_ID))
-        return x.cpu().numpy()
+        return x.cpu().numpy(), lineage_specs, fk
 
     # -- proposal construction --------------------------------------------
 
@@ -1699,7 +1936,17 @@ class Optimizer:
         has_core = bool(elites) and regime in ("gated", "dense") and self.vocab is not None
         force_prior = (regime == "blind")
 
+        # Freeze one task-local posterior before any trajectory is generated.
+        # Both Feynman--Kac path steering and final terminal prescreening use this
+        # same pre-batch state; observe() later scores it out of sample.
+        self.fit_gp_models()
+
         st: collections.Counter = collections.Counter()
+        fk_counts: collections.Counter = collections.Counter()
+        fk_active = False
+        fk_ess: List[float] = []
+        fk_reward_ranges: List[List[float]] = []
+        fk_source_particles: List[Dict[str, int]] = []
         pool: List[str] = []
         pool_sources: List[str] = []
         pool_set: set = set()
@@ -1710,6 +1957,19 @@ class Optimizer:
         # cannot be filled with core-preserving proposals.
         deferred: List[str] = []
         deferred_used = 0
+
+        def merge_fk(info: Dict[str, Any]) -> None:
+            nonlocal fk_active
+            if not info:
+                return
+            fk_active = fk_active or bool(info.get("active", False))
+            for key in ("checkpoints", "rollout_generated", "rollout_scored",
+                        "branched_copies", "resampled_particles",
+                        "rejuvenated_tokens"):
+                fk_counts[key] += int(info.get(key, 0))
+            fk_ess.extend(float(value) for value in info.get("ess", []))
+            fk_reward_ranges.extend(info.get("reward_ranges", []))
+            fk_source_particles.extend(info.get("source_particles", []))
 
         def offer(smi: Optional[str], source: str, fallback: bool, cap: float,
                   allow_seen: bool = False) -> None:
@@ -1772,13 +2032,19 @@ class Optimizer:
                 break
             specs = self.make_specs(self.pool_size(), regime, elites, has_core,
                                     force_prior)
-            st["core_specs"] += sum(1 for s in specs if s.get("core_query") is not None)
-            rows = self.generate(specs, noise=1.0 if force_prior else noise,
-                                 temperature=1.0)
+            rows, evolved_specs, fk_info = self.generate(
+                specs, noise=1.0 if force_prior else noise, temperature=1.0
+            )
+            merge_fk(fk_info)
+            st["screened_out"] += int(fk_info.get("rollout_generated", 0))
             passes += 1
             if len(rows) == 0:
                 break
-            examined = consume(rows, specs, False, SIM_CAP)
+            st["core_specs"] += sum(
+                1 for spec in evolved_specs[:len(rows)]
+                if spec.get("core_query") is not None
+            )
+            examined = consume(rows, evolved_specs, False, SIM_CAP)
             st["screened_out"] += max(0, len(rows) - examined)
             if self.elapsed() > 3200:
                 break
@@ -1794,10 +2060,14 @@ class Optimizer:
         while len(pool) < PRESCREEN_POOL and fb_passes < MAX_FALLBACK_PASSES:
             fb_passes += 1
             specs = self.prior_specs(self.pool_size())
-            rows = self.generate(specs, noise=1.0, temperature=1.0 + 0.1 * fb_passes)
+            rows, evolved_specs, fk_info = self.generate(
+                specs, noise=1.0, temperature=1.0 + 0.1 * fb_passes
+            )
+            merge_fk(fk_info)
+            st["screened_out"] += int(fk_info.get("rollout_generated", 0))
             if len(rows) == 0:
                 break
-            examined = consume(rows, specs, True, 1.0)
+            examined = consume(rows, evolved_specs, True, 1.0)
             st["screened_out"] += max(0, len(rows) - examined)
             if self.elapsed() > 3400:
                 break
@@ -1893,6 +2163,19 @@ class Optimizer:
             "gp_weights": {k: round(v, 6)
                            for k, v in sorted(self.gp_last_weights.items())},
             "gp_ei_range": [round(v, 8) for v in self.gp_last_ei],
+            "fk_active": bool(fk_active),
+            "fk_checkpoints": int(fk_counts["checkpoints"]),
+            "fk_rollout_generated": int(fk_counts["rollout_generated"]),
+            "fk_rollout_scored": int(fk_counts["rollout_scored"]),
+            "fk_branched_copies": int(fk_counts["branched_copies"]),
+            "fk_resampled_particles": int(fk_counts["resampled_particles"]),
+            "fk_rejuvenated_tokens": int(fk_counts["rejuvenated_tokens"]),
+            "fk_ess": [round(value, 3) for value in fk_ess],
+            "fk_reward_ranges": [
+                [round(float(lo), 10), round(float(hi), 10)]
+                for lo, hi in fk_reward_ranges
+            ],
+            "fk_source_particles": fk_source_particles,
             "optimizer_seconds": round(self.optimizer_seconds, 2),
             "elapsed_s": round(self.elapsed(), 1),
             **record,
