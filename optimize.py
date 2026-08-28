@@ -843,7 +843,7 @@ def run_prepare(args) -> int:
         dev = torch.device("cuda:0")
         torch.cuda.manual_seed_all(seed)
         dim, layers, heads, batch = 384, 12, 6, 192
-        train_deadline = started + 3050.0
+        train_deadline = started + 2400.0
     else:
         dev = torch.device("cpu")
         dim, layers, heads, batch = 192, 4, 4, 64
