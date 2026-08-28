@@ -46,6 +46,13 @@ Method (InVirtuoGen family, arXiv:2509.26405 / github.com/invirtuolabs/InVirtuoG
   that is bit-identical to the modal label of a tie-saturated batch and, when
   the history carries no above-modal molecule at all, reverts sampling to
   prior-plus-length-diversity.
+* Flow experts ...... the prepared denoiser is retained as an immutable global
+  prior, while structurally distinct oracle-confirmed basins found a bounded
+  population of independently initialized task-local copies.  Proposal lineage
+  is retained through oracle feedback: each specialist ranks, fine-tunes, picks
+  elites, derives cores, and adapts its re-noising window only from its own
+  evaluated descendants.  Balanced pool compute and an irreducible protected
+  prior lane prevent one early basin from overwriting or starving the others.
 * Acquisition ....... every accepted batch also updates predictive-likelihood
   weights over complementary Tanimoto-kernel Gaussian processes (ECFP, FCFP,
   path, atom-pair, torsion, and MACCS views).  The next round decodes a broad
@@ -131,6 +138,10 @@ MAX_FALLBACK_PASSES = 4
 MAX_RECOMBINATIONS = 400
 PRESCREEN_POOL = 64             # broad flow pool ranked before ten oracle calls
 SIBLINGS_PER_STATE = 2          # bounded alternative terminal branches per endpoint
+MAX_FLOW_SPECIALISTS = 3        # independent task-local policies plus protected prior
+INITIAL_FLOW_SPECIALISTS = 2    # leave capacity for a feedback-discovered basin
+SPECIES_SIM_THRESHOLD = 0.42    # Morgan similarity defining a structural lineage
+PROTECTED_PRIOR_FRACTION = 0.20 # irreducible de novo share of each free flow pool
 GP_NOISE = 0.10                 # observation variance in standardized-score space
 GP_JITTER = 1e-6
 GP_FINGERPRINTS = ("ecfp", "fcfp", "rdk", "atom_pair", "torsion", "maccs")
@@ -972,13 +983,18 @@ def run_prepare(args) -> int:
 
 
 class Observation:
-    __slots__ = ("smiles", "score", "encodings", "frag_keys")
+    __slots__ = ("smiles", "score", "encodings", "frag_keys", "expert_id")
 
-    def __init__(self, smiles: str, score: float):
+    def __init__(self, smiles: str, score: float,
+                 expert_id: Optional[str] = None):
         self.smiles = smiles
         self.score = score
         self.encodings: List[List[int]] = []
         self.frag_keys: List[Tuple[str, int, int]] = []
+        # Initial observations have no lineage.  Generated observations retain
+        # the flow expert that produced them; protected-prior observations may
+        # seed a new specialist after their oracle value is known.
+        self.expert_id = expert_id
 
 
 class Optimizer:
@@ -995,8 +1011,10 @@ class Optimizer:
         self.model = None
         self.torch = None
         self.dev = None
-        self.opt = None
         self.anchor = None
+        self.flow_class = None
+        self.flow_config: Optional[Tuple[int, int, int]] = None
+        self.prior_state: Optional[Dict[str, Any]] = None
 
         cfg: Optional[Dict[str, Any]] = None
         try:
@@ -1043,14 +1061,24 @@ class Optimizer:
                                         map_location="cpu", weights_only=True)
                 model.load_state_dict(state)
                 model.eval()
+                # ``model`` is the protected global-prior expert.  It is never
+                # mutated by task feedback.  Every specialist is constructed
+                # from this immutable prepared state, so an early basin cannot
+                # overwrite either later specialists or the de novo fallback.
                 self.model = model
-                self.opt = self.torch.optim.AdamW(model.parameters(), lr=1e-4,
-                                                  betas=(0.9, 0.98), weight_decay=0.0)
+                self.flow_class = FlowNet
+                self.flow_config = (int(cfg["dim"]), int(cfg["layers"]),
+                                    int(cfg["heads"]))
+                self.prior_state = {
+                    key: value.detach().cpu().clone() for key, value in state.items()
+                }
                 anchor = np.load(os.path.join(artifact_dir, "anchor.npy"))
                 self.anchor = self.torch.from_numpy(anchor.astype(np.int64))
             except Exception as exc:        # pragma: no cover - degraded path
                 self.model = None
-                self.opt = None
+                self.flow_class = None
+                self.flow_config = None
+                self.prior_state = None
                 self.anchor = None
                 log("run: flow model unavailable (%r); fragment recombination only" % (exc,))
 
@@ -1079,6 +1107,14 @@ class Optimizer:
         self.block_cache: Dict[str, Any] = {}
         self._mcs_key: Tuple[str, ...] = ()
         self._mcs_query = None
+        self._mcs_cache: Dict[Tuple[str, ...], Any] = {}
+        # Specialists own independent weights, optimizers, lineage state, and
+        # exploration schedules.  The protected prior is represented by
+        # ``self.model`` and deliberately does not appear in this dictionary.
+        self.experts: Dict[str, Dict[str, Any]] = {}
+        self.next_expert_index = 0
+        self.pending_experts: Dict[str, str] = {}
+        self.species_events = 0
         self.cum: collections.Counter = collections.Counter()
         self.batch_index = 0
         self.dup_rate = 0.0
@@ -1105,11 +1141,14 @@ class Optimizer:
 
     # -- observation bookkeeping ------------------------------------------
 
-    def add_observation(self, smiles: str, score: float) -> Observation:
+    def add_observation(self, smiles: str, score: float,
+                        expert_id: Optional[str] = None) -> Observation:
         obs = self.by_smiles.get(smiles)
         if obs is not None:
+            if obs.expert_id is None and expert_id is not None:
+                obs.expert_id = expert_id
             return obs
-        obs = Observation(smiles, float(score))
+        obs = Observation(smiles, float(score), expert_id=expert_id)
         stable = int(hashlib.md5(smiles.encode("utf-8")).hexdigest()[:8], 16)
         det = random.Random(stable)
         frags = fragment_smiles(smiles, det)
@@ -1126,11 +1165,14 @@ class Optimizer:
         self.seen.add(smiles)
         return obs
 
-    def scores(self) -> List[float]:
-        return [o.score for o in self.observations]
+    def scores(self, observations: Optional[Sequence[Observation]] = None
+               ) -> List[float]:
+        source = self.observations if observations is None else observations
+        return [o.score for o in source]
 
-    def modal(self) -> Tuple[float, float]:
-        scores = self.scores()
+    def modal(self, observations: Optional[Sequence[Observation]] = None
+              ) -> Tuple[float, float]:
+        scores = self.scores(observations)
         if not scores:
             return 0.0, 1.0
         counts = collections.Counter(scores)
@@ -1139,10 +1181,12 @@ class Optimizer:
 
     # -- elite / regime logic ---------------------------------------------
 
-    def regime(self) -> Tuple[str, List[Observation]]:
+    def regime(self, observations: Optional[Sequence[Observation]] = None
+               ) -> Tuple[str, List[Observation]]:
         """Return (regime, elite pool).  Purely rank/tie based -- never an epsilon."""
-        modal_v, tie_frac = self.modal()
-        usable = [o for o in self.observations if o.encodings]
+        source = self.observations if observations is None else observations
+        modal_v, tie_frac = self.modal(source)
+        usable = [o for o in source if o.encodings]
         if not usable:
             return "blind", []
         if tie_frac >= 0.5:
@@ -1180,6 +1224,152 @@ class Optimizer:
             if mol is not None else None
         self.fp_cache[smiles] = fp
         return fp
+
+    # -- lineage-speciated flow experts ---------------------------------
+
+    def structural_similarity(self, left: Observation, right_smiles: str) -> float:
+        """Task-agnostic structural affinity used only to define a lineage."""
+        left_fp = self.fingerprint(left.smiles)
+        right_fp = self.fingerprint(right_smiles)
+        if left_fp is None or right_fp is None:
+            return 0.0
+        try:
+            return float(DataStructs.TanimotoSimilarity(left_fp, right_fp))
+        except Exception:
+            return 0.0
+
+    def spawn_expert(self, anchor: Observation) -> Optional[str]:
+        """Create an independent policy from the immutable prepared prior.
+
+        Specialists are never cloned from another task-adapted specialist.  This
+        is the causal isolation boundary: feedback in one structural lineage
+        cannot overwrite a competing lineage's denoising policy.
+        """
+        if (self.flow_class is None or self.flow_config is None
+                or self.prior_state is None or self.torch is None
+                or self.dev is None):
+            return None
+        if len(self.experts) >= MAX_FLOW_SPECIALISTS:
+            return None
+        expert_id = "species_%d" % self.next_expert_index
+        self.next_expert_index += 1
+        try:
+            dim, layers, heads = self.flow_config
+            model = self.flow_class(self.vocab.size, dim, layers, heads).to(self.dev)
+            model.load_state_dict(self.prior_state)
+            model.eval()
+            optimizer = self.torch.optim.AdamW(
+                model.parameters(), lr=1e-4, betas=(0.9, 0.98), weight_decay=0.0
+            )
+        except Exception as exc:            # pragma: no cover - degraded path
+            log("run: flow expert spawn failed (%r)" % (exc,))
+            return None
+        self.experts[expert_id] = {
+            "model": model,
+            "optimizer": optimizer,
+            "anchor_smiles": anchor.smiles,
+            "created_round": int(self.round),
+            "updates": 0,
+            "stagnation": 0,
+            "best_top10": [],
+            "degenerate_last": False,
+        }
+        anchor.expert_id = expert_id
+        self.species_events += 1
+        jlog({"event": "flow_expert_spawn", "expert": expert_id,
+              "round": int(self.round), "n_experts": len(self.experts)})
+        return expert_id
+
+    def expert_observations(self, expert_id: str) -> List[Observation]:
+        return [obs for obs in self.observations
+                if obs.expert_id == expert_id and obs.encodings]
+
+    def best_matching_expert(self, obs: Observation
+                             ) -> Tuple[Optional[str], float]:
+        best_id: Optional[str] = None
+        best_similarity = -1.0
+        for expert_id in sorted(self.experts):
+            anchor = self.experts[expert_id]["anchor_smiles"]
+            similarity = self.structural_similarity(obs, anchor)
+            if (similarity > best_similarity
+                    or (similarity == best_similarity
+                        and (best_id is None or expert_id < best_id))):
+                best_id = expert_id
+                best_similarity = similarity
+        return best_id, max(0.0, best_similarity)
+
+    def refresh_species(self) -> None:
+        """Assign observations to persistent structural lineages and speciate.
+
+        The first proposal starts with two distinct specialists.  Capacity is
+        deliberately left for a high-ranked molecule discovered by the
+        protected prior after feedback starts.  Once assigned, specialist
+        offspring retain their causal lineage; only unassigned/prior offspring
+        can seed or join another basin.
+        """
+        if self.model is None:
+            return
+        usable = sorted(
+            (obs for obs in self.observations if obs.encodings),
+            key=lambda obs: (-obs.score, obs.smiles),
+        )
+        if not usable:
+            return
+        capacity = (INITIAL_FLOW_SPECIALISTS if self.round == 0
+                    else MAX_FLOW_SPECIALISTS)
+
+        # Keep anchors coupled to the strongest oracle-confirmed member of their
+        # own lineage, never to a surrogate-only or cross-lineage molecule.
+        for expert_id in sorted(self.experts):
+            local = [obs for obs in usable if obs.expert_id == expert_id]
+            if local:
+                self.experts[expert_id]["anchor_smiles"] = local[0].smiles
+
+        upper = usable[:max(2, (len(usable) + 1) // 2)]
+        for obs in upper:
+            if obs.expert_id in self.experts:
+                continue
+            best_id, similarity = self.best_matching_expert(obs)
+            if (len(self.experts) < capacity
+                    and (best_id is None or similarity < SPECIES_SIM_THRESHOLD)):
+                spawned = self.spawn_expert(obs)
+                if spawned is not None:
+                    continue
+            if best_id is not None:
+                obs.expert_id = best_id
+
+        # Lower-ranked initial/prior observations provide local negatives and
+        # rank context, but cannot create a policy species by themselves.
+        for obs in usable:
+            if obs.expert_id in self.experts:
+                continue
+            best_id, _similarity = self.best_matching_expert(obs)
+            if best_id is None and len(self.experts) < capacity:
+                best_id = self.spawn_expert(obs)
+            if best_id is not None:
+                obs.expert_id = best_id
+
+        for expert_id in sorted(self.experts):
+            local = sorted(self.expert_observations(expert_id),
+                           key=lambda obs: (-obs.score, obs.smiles))
+            if local:
+                self.experts[expert_id]["anchor_smiles"] = local[0].smiles
+
+    def generation_quotas(self, total: int) -> List[Tuple[str, int]]:
+        """Balanced specialist compute plus an irreducible protected-prior lane."""
+        names = sorted(self.experts)
+        if not names:
+            return [("global_prior", total)]
+        shift = (self.batch_index + self.round) % len(names)
+        names = names[shift:] + names[:shift]
+        prior_n = max(1, int(round(total * PROTECTED_PRIOR_FRACTION)))
+        prior_n = min(prior_n, max(1, total - len(names)))
+        remaining = max(0, total - prior_n)
+        base, extra = divmod(remaining, len(names))
+        quotas = [("global_prior", prior_n)]
+        quotas.extend((name, base + (1 if i < extra else 0))
+                      for i, name in enumerate(names))
+        return [(name, count) for name, count in quotas if count > 0]
 
     # -- complementary-fingerprint structured GPs -----------------------
 
@@ -1458,7 +1648,9 @@ class Optimizer:
             self._mcs_key = key
             self._mcs_query = None
             return None
-        if key == self._mcs_key:
+        if key in self._mcs_cache:
+            self._mcs_key = key
+            self._mcs_query = self._mcs_cache[key]
             return self._mcs_query
         self._mcs_key = key
         self._mcs_query = None
@@ -1474,6 +1666,10 @@ class Optimizer:
         except Exception as exc:            # pragma: no cover - degraded path
             log("run: common-substructure search failed (%r)" % (exc,))
             self._mcs_query = None
+        # Expert-specific elite sets alternate during a batch.  Cache each one
+        # instead of repeatedly recomputing the same MCS when the next combined
+        # flow pass returns to that lineage.
+        self._mcs_cache[key] = self._mcs_query
         return self._mcs_query
 
     def core_constraint(self, elites: List[Observation]) -> Optional[Dict[str, Any]]:
@@ -1563,11 +1759,18 @@ class Optimizer:
 
     # -- t schedule --------------------------------------------------------
 
-    def t_window(self) -> Tuple[float, float]:
-        p = min(1.0, self.round / max(1.0, self.total_rounds))
+    def t_window(self, expert_id: Optional[str] = None) -> Tuple[float, float]:
+        if expert_id in self.experts:
+            state = self.experts[expert_id]
+            progress_round = int(state["updates"])
+            stagnation = int(state["stagnation"])
+        else:
+            progress_round = self.round
+            stagnation = self.stagnation
+        p = min(1.0, progress_round / max(1.0, self.total_rounds))
         lo = 0.35 + 0.15 * p
         hi = 0.70 + 0.15 * p
-        widen = 0.12 * min(3, self.stagnation)
+        widen = 0.12 * min(3, stagnation)
         lo = max(0.15, lo - widen)
         hi = max(lo + 0.10, hi - widen)
         return lo, hi
@@ -1577,18 +1780,27 @@ class Optimizer:
 
     # -- flow sampling -----------------------------------------------------
 
-    def generate(self, specs: List[Dict[str, Any]], noise: float, temperature: float):
+    def generate(self, specs: List[Dict[str, Any]], noise: float,
+                 temperature: float, expert_id: str = "global_prior"):
         """Return baseline rows and aligned terminal siblings for one flow pass."""
-        if self.model is None or self.vocab is None or not specs:
+        if expert_id == "global_prior":
+            model = self.model
+        else:
+            model = self.experts.get(expert_id, {}).get("model")
+        if model is None or self.vocab is None or not specs:
             return np.zeros((0, 0), dtype=np.int64), []
         try:
-            return self._generate(specs, noise, temperature)
+            return self._generate(model, specs, noise, temperature)
         except Exception as exc:            # pragma: no cover - degraded path
-            log("run: flow sampling failed (%r); falling back to recombination" % (exc,))
-            self.model = None
+            log("run: flow sampling failed for %s (%r)" % (expert_id, exc))
+            if expert_id == "global_prior":
+                self.model = None
+            elif expert_id in self.experts:
+                self.experts[expert_id]["model"] = None
             return np.zeros((0, 0), dtype=np.int64), []
 
-    def _generate(self, specs: List[Dict[str, Any]], noise: float, temperature: float):
+    def _generate(self, model, specs: List[Dict[str, Any]], noise: float,
+                  temperature: float):
         torch = self.torch
         F = torch.nn.functional
         b = len(specs)
@@ -1653,7 +1865,7 @@ class Optimizer:
         with torch.no_grad():
             for step in range(steps):
                 with torch.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
-                    logits = self.model(x, t, token_mask)
+                    logits = model(x, t, token_mask)
                 logits = logits.float()
                 if step == steps - 1:
                     # These are the generator's probabilities for counterfactual
@@ -1769,10 +1981,14 @@ class Optimizer:
 
     # -- proposal construction --------------------------------------------
 
-    def mixture(self, regime: str, has_core: bool) -> Dict[str, float]:
+    def mixture(self, regime: str, has_core: bool,
+                expert_id: Optional[str] = None) -> Dict[str, float]:
         if regime == "blind":
             return {"prior": 1.0}
-        if self.degenerate_last:
+        degenerate_last = (self.experts[expert_id]["degenerate_last"]
+                           if expert_id in self.experts
+                           else self.degenerate_last)
+        if degenerate_last:
             base = {"prior": 0.6, "constrained": 0.25, "renoise": 0.15}
         elif regime == "gated":
             base = {"constrained": 0.55, "renoise": 0.35, "prior": 0.10}
@@ -1784,21 +2000,24 @@ class Optimizer:
         return {k: v / total for k, v in base.items()}
 
     def make_specs(self, n: int, regime: str, elites: List[Observation],
-                   has_core: bool, force_prior: bool) -> List[Dict[str, Any]]:
+                   has_core: bool, force_prior: bool,
+                   expert_id: str) -> List[Dict[str, Any]]:
         specs: List[Dict[str, Any]] = []
-        lo, hi = self.t_window()
+        lo, hi = self.t_window(expert_id)
         lengths = self.sample_length(n)
         if force_prior or regime == "blind" or not elites:
             for i in range(n):
-                specs.append({"length": int(lengths[i]), "source": "prior"})
+                specs.append({"length": int(lengths[i]), "source": "prior",
+                              "expert_id": expert_id})
             return specs
-        weights = self.mixture(regime, has_core)
+        weights = self.mixture(regime, has_core, expert_id)
         keys = list(weights.keys())
         probs = [weights[k] for k in keys]
         for i in range(n):
             source = self.rng.choices(keys, weights=probs, k=1)[0]
             if source == "prior":
-                specs.append({"length": int(lengths[i]), "source": "prior"})
+                specs.append({"length": int(lengths[i]), "source": "prior",
+                              "expert_id": expert_id})
                 continue
             if source == "constrained":
                 con = self.core_constraint(elites)
@@ -1809,6 +2028,7 @@ class Optimizer:
                     length = min(self.block, max(room, len(prompt) + 8))
                     spec: Dict[str, Any] = {"length": length, "prompt": prompt,
                                             "source": "constrained",
+                                            "expert_id": expert_id,
                                             "core_query": con["query"],
                                             "core_kind": con["kind"]}
                     if tail:
@@ -1822,28 +2042,33 @@ class Optimizer:
             jitter = self.rng.randint(-6, 6)
             length = max(12, min(self.block, len(ids) + jitter))
             specs.append({"length": length, "data": ids, "keep_t": t_keep,
-                          "source": "renoise"})
+                          "source": "renoise", "expert_id": expert_id})
         return specs
 
     def prior_specs(self, n: int) -> List[Dict[str, Any]]:
         lengths = self.sample_length(n)
-        return [{"length": int(lengths[i]), "source": "fallback"} for i in range(n)]
+        return [{"length": int(lengths[i]), "source": "fallback",
+                 "expert_id": "global_prior"} for i in range(n)]
 
     # -- batch assembly ----------------------------------------------------
 
     def propose(self) -> List[str]:
         t_begin = time.monotonic()
+        self.refresh_species()
+        # The global regime is retained for diagnostics and the bounded fallback;
+        # normal specialist contexts below are computed from lineage-local labels.
         regime, elites = self.regime()
-        has_core = bool(elites) and regime in ("gated", "dense") and self.vocab is not None
-        force_prior = (regime == "blind")
 
         st: collections.Counter = collections.Counter()
         pool: List[str] = []
         pool_sources: List[str] = []
+        pool_experts: List[str] = []
         pool_set: set = set()
         pool_fps: List[Any] = []
         sibling_queue: List[Tuple[np.ndarray, Dict[str, Any], str]] = []
         kinds: collections.Counter = collections.Counter()
+        expert_specs: collections.Counter = collections.Counter()
+        expert_pool: collections.Counter = collections.Counter()
         # candidates from the constrained channel that lost the clamped core are
         # deferred, not thrown away: they enter the funnel only if the broad pool
         # cannot be filled with core-preserving proposals.
@@ -1851,6 +2076,7 @@ class Optimizer:
         deferred_used = 0
 
         def offer(smi: Optional[str], source: str, fallback: bool, cap: float,
+                  expert_id: str,
                   allow_seen: bool = False, sibling: bool = False) -> bool:
             """Push one raw candidate through the local validation funnel."""
             st["raw"] += 1
@@ -1889,6 +2115,8 @@ class Optimizer:
                     pool_fps.append(fp)
             pool.append(smi)
             pool_sources.append(source)
+            pool_experts.append(expert_id)
+            expert_pool[expert_id] += 1
             pool_set.add(smi)
             if sibling:
                 st["sibling_pool"] += 1
@@ -1926,8 +2154,10 @@ class Optimizer:
                     st["core_kept"] += 1
                     kinds[spec.get("core_kind", "core")] += 1
                 source = "fallback" if fallback else spec["source"]
+                expert_id = str(spec.get("expert_id", "global_prior"))
                 accepted = offer(smi, source, fallback,
-                                 CORE_SIM_CAP if query is not None else cap)
+                                 CORE_SIM_CAP if query is not None else cap,
+                                 expert_id)
                 if accepted:
                     queue_branches(branches, spec, source)
                 else:
@@ -1944,18 +2174,55 @@ class Optimizer:
         for _ in range(MAX_PRIMARY_PASSES):
             if len(pool) >= PRESCREEN_POOL:
                 break
-            specs = self.make_specs(self.pool_size(), regime, elites, has_core,
-                                    force_prior)
-            st["core_specs"] += sum(1 for s in specs if s.get("core_query") is not None)
-            rows, terminal_siblings = self.generate(
-                specs, noise=1.0 if force_prior else noise, temperature=1.0
-            )
-            st["sibling_enumerated"] += sum(len(value) for value in terminal_siblings)
             passes += 1
-            if len(rows) == 0:
+            made_rows = False
+            for expert_id, quota in self.generation_quotas(self.pool_size()):
+                if len(pool) >= PRESCREEN_POOL:
+                    break
+                if expert_id == "global_prior":
+                    local_regime, local_elites = "blind", []
+                    has_core = False
+                    force_prior = True
+                else:
+                    local_history = self.expert_observations(expert_id)
+                    local_regime, local_elites = self.regime(local_history)
+                    # A feedback-discovered species initially has one labeled
+                    # founder and therefore no within-lineage rank contrast yet.
+                    # When the task-global history is informative, let that
+                    # oracle-confirmed founder seed refinement while keeping the
+                    # specialist frozen until descendants establish local ranks.
+                    if (local_regime == "blind" and local_history
+                            and regime != "blind"):
+                        local_regime = "seeded"
+                        local_elites = sorted(
+                            local_history, key=lambda obs: (-obs.score, obs.smiles)
+                        )[:ELITE_K]
+                    has_core = (bool(local_elites)
+                                and local_regime in ("gated", "dense", "seeded")
+                                and self.vocab is not None)
+                    force_prior = (local_regime == "blind")
+                specs = self.make_specs(
+                    quota, local_regime, local_elites, has_core,
+                    force_prior, expert_id,
+                )
+                expert_specs[expert_id] += len(specs)
+                st["core_specs"] += sum(
+                    1 for spec in specs if spec.get("core_query") is not None
+                )
+                rows, terminal_siblings = self.generate(
+                    specs, noise=1.0 if force_prior else noise,
+                    temperature=1.0, expert_id=expert_id,
+                )
+                st["sibling_enumerated"] += sum(
+                    len(value) for value in terminal_siblings
+                )
+                if len(rows) == 0:
+                    continue
+                made_rows = True
+                examined = consume(rows, terminal_siblings, specs, False, SIM_CAP)
+                st["screened_out"] += max(0, len(rows) - examined)
+            if not made_rows:
                 break
-            examined = consume(rows, terminal_siblings, specs, False, SIM_CAP)
-            st["screened_out"] += max(0, len(rows) - examined)
             if self.elapsed() > 3200:
                 break
 
@@ -1964,7 +2231,9 @@ class Optimizer:
         while len(pool) < PRESCREEN_POOL and deferred_used < len(deferred):
             smi, branches, origin_spec = deferred[deferred_used]
             deferred_used += 1
-            accepted = offer(smi, "constrained_offcore", False, SIM_CAP)
+            expert_id = str(origin_spec.get("expert_id", "global_prior"))
+            accepted = offer(smi, "constrained_offcore", False, SIM_CAP,
+                             expert_id)
             if accepted:
                 offcore_spec = dict(origin_spec)
                 offcore_spec.pop("core_query", None)
@@ -1977,7 +2246,8 @@ class Optimizer:
             fb_passes += 1
             specs = self.prior_specs(self.pool_size())
             rows, terminal_siblings = self.generate(
-                specs, noise=1.0, temperature=1.0 + 0.1 * fb_passes
+                specs, noise=1.0, temperature=1.0 + 0.1 * fb_passes,
+                expert_id="global_prior",
             )
             st["sibling_enumerated"] += sum(len(value) for value in terminal_siblings)
             if len(rows) == 0:
@@ -1996,7 +2266,7 @@ class Optimizer:
             while len(pool) < BATCH_SIZE and recombinations < MAX_RECOMBINATIONS:
                 recombinations += 1
                 smi = recombine_fragments(pool1, pool2, self.rng) if pool1 else None
-                offer(smi, "recombination", True, 1.0)
+                offer(smi, "recombination", True, 1.0, "global_prior")
                 if not pool1:
                     break
 
@@ -2011,7 +2281,7 @@ class Optimizer:
                 mol = Chem.MolFromSmiles(text)
                 smi = Chem.MolToSmiles(mol, canonical=True, isomericSmiles=True) \
                     if mol is not None else None
-                offer(smi, "last_resort", True, 1.0)
+                offer(smi, "last_resort", True, 1.0, "global_prior")
 
         # absolute guarantee of a full 10-wide batch: resubmit already scored
         # molecules, which the evaluator rejects as duplicates without spending
@@ -2020,7 +2290,10 @@ class Optimizer:
             for obs in sorted(self.observations, key=lambda o: o.score, reverse=True):
                 if len(pool) >= BATCH_SIZE:
                     break
-                offer(obs.smiles, "repeat", True, 1.0, allow_seen=True)
+                expert_id = (obs.expert_id if obs.expert_id in self.experts
+                             else "global_prior")
+                offer(obs.smiles, "repeat", True, 1.0, expert_id,
+                      allow_seen=True)
 
         # Deferred baselines and their already-enumerated branches that were never
         # needed never entered the validation funnel.
@@ -2044,12 +2317,22 @@ class Optimizer:
                 continue
             sibling_source = "sibling_" + base_source
             fallback_sibling = base_source in FALLBACK_SOURCES
-            offer(smi, sibling_source, fallback_sibling, 1.0, sibling=True)
+            expert_id = str(origin_spec.get("expert_id", "global_prior"))
+            offer(smi, sibling_source, fallback_sibling, 1.0, expert_id,
+                  sibling=True)
 
         selected = self.prescreen(pool)
         emitted = [pool[index] for index in selected]
         selected_sources = [pool_sources[index] for index in selected]
+        selected_experts = [pool_experts[index] for index in selected]
+        # Oracle feedback is joined back to the exact generating policy after
+        # canonicalization.  This is the lineage boundary absent in the parent.
+        self.pending_experts = {
+            smiles: expert_id
+            for smiles, expert_id in zip(emitted, selected_experts)
+        }
         sources = collections.Counter(selected_sources)
+        emitted_by_expert = collections.Counter(selected_experts)
         all_sources = collections.Counter(pool_sources)
         st["prescreened_out"] = max(0, len(pool) - len(emitted))
         fb_emitted = sum(
@@ -2107,7 +2390,8 @@ class Optimizer:
             "core_rejected": int(st["core_rejected"]),
             "core_deferred_used": int(deferred_used),
             "core_kinds": {k: int(v) for k, v in sorted(kinds.items())},
-            "mcs_available": bool(self._mcs_query is not None),
+            "mcs_available": any(value is not None
+                                 for value in self._mcs_cache.values()),
             "n_elites": len(elites),
             "degenerate_previous": bool(self.degenerate_last),
             "near_duplicate": int(st["near_duplicate"]),
@@ -2138,6 +2422,23 @@ class Optimizer:
             "prescreen_pool": int(len(pool)),
             "pool_sources": {k: int(v) for k, v in sorted(all_sources.items())},
             "sources": {k: int(v) for k, v in sorted(sources.items())},
+            "flow_experts": ["global_prior"] + sorted(self.experts),
+            "protected_prior_active": bool(self.model is not None),
+            "species_events": int(self.species_events),
+            "expert_specs": {k: int(v) for k, v in sorted(expert_specs.items())},
+            "expert_pool": {k: int(v) for k, v in sorted(expert_pool.items())},
+            "expert_selected": {
+                k: int(v) for k, v in sorted(emitted_by_expert.items())
+            },
+            "expert_lineage_sizes": {
+                expert_id: len(self.expert_observations(expert_id))
+                for expert_id in sorted(self.experts)
+            },
+            "expert_t_windows": {
+                expert_id: [round(value, 3)
+                            for value in self.t_window(expert_id)]
+                for expert_id in sorted(self.experts)
+            },
             "gp_models": sorted(self.gp_models),
             "gp_weights": {k: round(v, 6)
                            for k, v in sorted(self.gp_last_weights.items())},
@@ -2157,6 +2458,7 @@ class Optimizer:
         t_begin = time.monotonic()
         batch_scores = [float(a["score"]) for a in accepted]
         labeled: List[Tuple[str, float]] = []
+        new_observations: List[Observation] = []
         for entry in accepted:
             smi = entry.get("canonical_smiles") or entry["smiles"]
             canon = Chem.MolFromSmiles(smi)
@@ -2168,7 +2470,11 @@ class Optimizer:
         # evidence for choosing among complementary molecular representations.
         self.update_gp_likelihood(labeled)
         for smi, score in labeled:
-            self.add_observation(smi, score)
+            origin = self.pending_experts.get(smi, "global_prior")
+            new_observations.append(self.add_observation(
+                smi, score, expert_id=origin
+            ))
+        self.pending_experts = {}
         self.gp_models = {}
 
         degenerate = False
@@ -2191,17 +2497,59 @@ class Optimizer:
         self.best_top10 = top10
         self.round += 1
 
-        if self.pressure() < 2:
-            self.finetune(degenerate, batch_modal)
+        # A protected-prior hit may now found a new policy; existing specialist
+        # offspring retain the exact policy lineage recorded at proposal time.
+        self.refresh_species()
+
+        touched: Dict[str, List[Observation]] = collections.defaultdict(list)
+        for obs in new_observations:
+            if obs.expert_id in self.experts:
+                touched[obs.expert_id].append(obs)
+
+        for expert_id in sorted(self.experts):
+            state = self.experts[expert_id]
+            fresh = touched.get(expert_id, [])
+            if not fresh:
+                jlog({"event": "finetune", "batch": self.batch_index,
+                      "expert": expert_id, "steps": 0,
+                      "reason": "no_new_lineage_labels",
+                      "lineage_size": len(self.expert_observations(expert_id))})
+                continue
+            values = [obs.score for obs in fresh]
+            counts = collections.Counter(values)
+            local_modal, local_modal_n = counts.most_common(1)[0]
+            local_degenerate = (len(values) >= 2
+                                and local_modal_n / len(values) >= 0.6)
+            state["degenerate_last"] = bool(local_degenerate)
+            local_history = self.expert_observations(expert_id)
+            local_top10 = sorted(
+                (obs.score for obs in local_history), reverse=True
+            )[:10]
+            if state["best_top10"] and local_top10 == state["best_top10"]:
+                state["stagnation"] += 1
+            else:
+                state["stagnation"] = 0
+            state["best_top10"] = local_top10
+            state["updates"] += 1
+            if self.pressure() < 2:
+                self.finetune(expert_id, local_history, local_degenerate,
+                              local_modal)
+            else:
+                jlog({"event": "finetune", "batch": self.batch_index,
+                      "expert": expert_id, "steps": 0,
+                      "reason": "runtime_pressure",
+                      "lineage_size": len(local_history)})
+
         self.optimizer_seconds += time.monotonic() - t_begin
 
-    def advantages(self) -> List[Tuple[Observation, float]]:
+    def advantages(self, observations: Sequence[Observation]
+                   ) -> List[Tuple[Observation, float]]:
         """Scale-free quantile-rank advantage; never a raw score or an epsilon."""
-        scores = self.scores()
+        scores = self.scores(observations)
         n = len(scores)
         if n < 2:
             return []
-        modal_v, tie_frac = self.modal()
+        modal_v, tie_frac = self.modal(observations)
         counts = collections.Counter(scores)
         below: Dict[float, int] = {}
         acc = 0
@@ -2209,7 +2557,7 @@ class Optimizer:
             below[value] = acc
             acc += counts[value]
         out = []
-        for obs in self.observations:
+        for obs in observations:
             if not obs.encodings:
                 continue
             quant = (below[obs.score] + 0.5 * counts[obs.score]) / n
@@ -2220,16 +2568,23 @@ class Optimizer:
                 out.append((obs, adv))
         return out
 
-    def finetune(self, degenerate: bool, batch_modal: Optional[float]) -> None:
-        if self.model is None or self.opt is None:
+    def finetune(self, expert_id: str, observations: Sequence[Observation],
+                 degenerate: bool, batch_modal: Optional[float]) -> None:
+        state = self.experts.get(expert_id)
+        if state is None:
+            return
+        model = state.get("model")
+        optimizer = state.get("optimizer")
+        if model is None or optimizer is None:
             return
         torch = self.torch
-        weighted = self.advantages()
+        weighted = self.advantages(observations)
         if degenerate and batch_modal is not None:
             weighted = [(o, a) for o, a in weighted if o.score > batch_modal]
         if not weighted:
             jlog({"event": "finetune", "batch": self.batch_index, "steps": 0,
-                  "reason": "zero_advantage"})
+                  "expert": expert_id, "reason": "zero_advantage",
+                  "lineage_size": len(observations)})
             return
         weighted.sort(key=lambda pair: pair[1], reverse=True)
         weighted = weighted[:ELITE_K]
@@ -2244,7 +2599,7 @@ class Optimizer:
         dev = self.dev
         use_amp = dev.type == "cuda"
         amp_dtype = torch.bfloat16 if use_amp else torch.float32
-        self.model.train()
+        model.train()
         losses = 0.0
         done = 0
         try:
@@ -2288,25 +2643,26 @@ class Optimizer:
                 xt, _ = sample_path(torch, t, x0, x1)
                 xt = torch.where(token_mask, xt, torch.full_like(xt, PAD_ID))
                 with torch.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
-                    logits = self.model(xt, t, token_mask)
+                    logits = model(xt, t, token_mask)
                 loss_tok = torch.nn.functional.cross_entropy(
                     logits.float().transpose(1, 2), x1, reduction="none")
                 tw = time_weight(torch, t)
                 per_seq = (loss_tok * token_mask.float()).sum(dim=1) / \
                     token_mask.float().sum(dim=1).clamp_min(1.0)
                 loss = (per_seq * weights * tw).sum() / weights.sum().clamp_min(1e-6)
-                self.opt.zero_grad(set_to_none=True)
+                optimizer.zero_grad(set_to_none=True)
                 loss.backward()
-                torch.nn.utils.clip_grad_norm_(self.model.parameters(), 1.0)
-                self.opt.step()
+                torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+                optimizer.step()
                 losses += float(loss.detach())
                 done += 1
         except Exception as exc:             # pragma: no cover - degraded path
-            log("run: fine-tuning failed (%r); continuing with the frozen flow" % (exc,))
-        self.model.eval()
+            log("run: fine-tuning failed for %s (%r)" % (expert_id, exc))
+        model.eval()
         jlog({"event": "finetune", "batch": self.batch_index, "steps": done,
+              "expert": expert_id, "lineage_size": len(observations),
               "elites": len(weighted), "loss": round(losses / max(1, done), 4),
-              "stagnation": self.stagnation})
+              "stagnation": int(state["stagnation"])})
 
 
 # ---------------------------------------------------------------------------
