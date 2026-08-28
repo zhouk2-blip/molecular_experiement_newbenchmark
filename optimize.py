@@ -36,6 +36,10 @@ FINGERPRINT_SIZE = 2048
 LATENT_DIM = 64
 PARTICLE_COUNT = 128
 ESS_RESAMPLE_FRACTION = 0.50
+TEMPERING_ESS_FRACTION = 0.75
+MAX_TEMPERING_STAGES = 24
+MIN_TEMPERING_INCREMENT = 0.02
+PROTECTED_LINEAGE_COUNT = 32
 PCN_REJUVENATION_STEPS = 3
 PCN_BETA = 0.20
 DECODER_TEMPERATURE = 0.82
@@ -511,6 +515,25 @@ class TanimotoGP:
         )
 
 
+@dataclass(frozen=True)
+class TemperedLogPITarget:
+    """Geometric bridge between consecutive task-local GP likelihood tilts."""
+
+    previous_gp: TanimotoGP | None
+    current_gp: TanimotoGP
+    temperature: float
+
+    def log_probability_of_improvement(
+        self,
+        features: np.ndarray,
+    ) -> np.ndarray:
+        current = self.current_gp.log_probability_of_improvement(features)
+        if self.previous_gp is None:
+            return self.temperature * current
+        previous = self.previous_gp.log_probability_of_improvement(features)
+        return previous + self.temperature * (current - previous)
+
+
 @dataclass
 class CandidateRecord:
     smiles: str
@@ -566,6 +589,7 @@ class TwistedSMCCowboys:
             dtype=np.float64,
         )
         self.previous_log_pi = np.zeros(PARTICLE_COUNT, dtype=np.float64)
+        self.previous_gp: TanimotoGP | None = None
         self.log_weights = np.full(
             PARTICLE_COUNT,
             -math.log(PARTICLE_COUNT),
@@ -573,6 +597,11 @@ class TwistedSMCCowboys:
         )
         self.lineages = np.arange(PARTICLE_COUNT, dtype=np.int64)
         self.batch_index = 0
+        self.total_tempering_stages = 0
+        self.total_resamples = 0
+        self.total_pcn_accepted = 0
+        self.total_pcn_valid = 0
+        self.total_completion_draws = 0
 
     def feature(
         self,
@@ -670,6 +699,7 @@ class TwistedSMCCowboys:
         self.particle_smiles = smiles_rows
         self.particle_features = np.stack(feature_rows)
         self.previous_log_pi = np.zeros(PARTICLE_COUNT, dtype=np.float64)
+        self.previous_gp = None
         self.log_weights.fill(-math.log(PARTICLE_COUNT))
         self.lineages = np.arange(PARTICLE_COUNT, dtype=np.int64)
         diagnostic(
@@ -687,14 +717,182 @@ class TwistedSMCCowboys:
         targets = np.asarray(self.history_scores, dtype=np.float64)
         return TanimotoGP.fit(training_features, targets, self.device)
 
-    def systematic_resample(self, probabilities: np.ndarray) -> np.ndarray:
+    def systematic_draw(
+        self,
+        probabilities: np.ndarray,
+        count: int,
+    ) -> np.ndarray:
+        """Draw a deterministic-size systematic sample using the task RNG."""
+
+        if count <= 0:
+            return np.empty(0, dtype=np.int64)
+        values = np.asarray(probabilities, dtype=np.float64)
+        total = float(values.sum())
+        if not math.isfinite(total) or total <= 0.0:
+            values = np.full(len(values), 1.0 / len(values), dtype=np.float64)
+        else:
+            values = values / total
         positions = (
-            self.rng.random() / PARTICLE_COUNT
-            + np.arange(PARTICLE_COUNT, dtype=np.float64) / PARTICLE_COUNT
+            self.rng.random() / count
+            + np.arange(count, dtype=np.float64) / count
         )
-        cumulative = np.cumsum(probabilities)
+        cumulative = np.cumsum(values)
         cumulative[-1] = 1.0
         return np.searchsorted(cumulative, positions, side="right")
+
+    def normalize_log_weights(
+        self,
+        log_weights: np.ndarray,
+    ) -> tuple[np.ndarray, np.ndarray, float]:
+        normalization = float(logsumexp(log_weights))
+        if not math.isfinite(normalization):
+            normalized = np.full(
+                PARTICLE_COUNT,
+                -math.log(PARTICLE_COUNT),
+                dtype=np.float64,
+            )
+        else:
+            normalized = np.asarray(
+                log_weights - normalization,
+                dtype=np.float64,
+            )
+        probabilities = np.exp(normalized)
+        total = float(probabilities.sum())
+        if not math.isfinite(total) or total <= 0.0:
+            probabilities = np.full(
+                PARTICLE_COUNT,
+                1.0 / PARTICLE_COUNT,
+                dtype=np.float64,
+            )
+            normalized = np.log(probabilities)
+        else:
+            probabilities /= total
+            normalized = np.log(np.clip(probabilities, 1.0e-300, 1.0))
+        ess = float(1.0 / np.square(probabilities).sum())
+        return normalized, probabilities, ess
+
+    def choose_next_temperature(
+        self,
+        temperature: float,
+        incremental_log_pi: np.ndarray,
+    ) -> float:
+        """Take the largest bridge step that retains useful weighted ESS."""
+
+        _, _, current_ess = self.normalize_log_weights(self.log_weights)
+        target_ess = max(
+            ESS_RESAMPLE_FRACTION * PARTICLE_COUNT,
+            TEMPERING_ESS_FRACTION * current_ess,
+        )
+
+        def projected_ess(next_temperature: float) -> float:
+            _, _, value = self.normalize_log_weights(
+                self.log_weights
+                + (next_temperature - temperature) * incremental_log_pi
+            )
+            return value
+
+        if projected_ess(1.0) >= target_ess:
+            return 1.0
+
+        lower = temperature
+        upper = 1.0
+        for _ in range(32):
+            midpoint = 0.5 * (lower + upper)
+            if projected_ess(midpoint) >= target_ess:
+                lower = midpoint
+            else:
+                upper = midpoint
+        minimum_progress = min(
+            1.0,
+            temperature + MIN_TEMPERING_INCREMENT,
+        )
+        return max(lower, minimum_progress)
+
+    def lineage_residual_resample(
+        self,
+        probabilities: np.ndarray,
+    ) -> np.ndarray:
+        """Residual-resample while reserving one child for strong lineages."""
+
+        lineage_ids = sorted(int(value) for value in np.unique(self.lineages))
+        members = {
+            lineage: np.flatnonzero(self.lineages == lineage)
+            for lineage in lineage_ids
+        }
+        masses = np.asarray(
+            [float(probabilities[members[lineage]].sum()) for lineage in lineage_ids],
+            dtype=np.float64,
+        )
+        mass_total = float(masses.sum())
+        if not math.isfinite(mass_total) or mass_total <= 0.0:
+            masses.fill(1.0 / len(masses))
+        else:
+            masses /= mass_total
+
+        protected_count = min(PROTECTED_LINEAGE_COUNT, len(lineage_ids))
+        ranked_lineages = sorted(
+            range(len(lineage_ids)),
+            key=lambda index: (-float(masses[index]), lineage_ids[index]),
+        )
+        protected = np.zeros(len(lineage_ids), dtype=np.int64)
+        protected[ranked_lineages[:protected_count]] = 1
+
+        remaining = PARTICLE_COUNT - int(protected.sum())
+        residual_mass = np.maximum(
+            masses - protected.astype(np.float64) / PARTICLE_COUNT,
+            0.0,
+        )
+        if float(residual_mass.sum()) <= 0.0:
+            residual_mass = masses.copy()
+        residual_mass /= residual_mass.sum()
+        expected = remaining * residual_mass
+        offspring_counts = protected + np.floor(expected).astype(np.int64)
+        residual_count = PARTICLE_COUNT - int(offspring_counts.sum())
+        if residual_count > 0:
+            residual = expected - np.floor(expected)
+            if float(residual.sum()) <= 0.0:
+                residual = residual_mass
+            residual_draws = self.systematic_draw(residual, residual_count)
+            offspring_counts += np.bincount(
+                residual_draws,
+                minlength=len(lineage_ids),
+            )
+
+        selected: list[int] = []
+        for lineage_index, count in enumerate(offspring_counts.tolist()):
+            if count <= 0:
+                continue
+            candidates = members[lineage_ids[lineage_index]]
+            conditional = probabilities[candidates]
+            if float(conditional.sum()) <= 0.0:
+                conditional = np.full(
+                    len(candidates),
+                    1.0 / len(candidates),
+                    dtype=np.float64,
+                )
+            local = self.systematic_draw(conditional, int(count))
+            selected.extend(int(candidates[index]) for index in local)
+
+        if len(selected) != PARTICLE_COUNT:
+            raise RuntimeError("lineage residual resampling changed population size")
+        indices = np.asarray(selected, dtype=np.int64)
+        return indices[self.rng.permutation(PARTICLE_COUNT)]
+
+    def resample_population(self, indices: np.ndarray) -> None:
+        if self.latents is None:
+            raise RuntimeError("particle population is not initialized")
+        if len(indices) != PARTICLE_COUNT:
+            raise RuntimeError("resampling requires one index per particle")
+        tensor_indices = torch.as_tensor(
+            indices,
+            dtype=torch.long,
+            device=self.device,
+        )
+        self.latents = self.latents.index_select(0, tensor_indices).clone()
+        self.particle_smiles = [self.particle_smiles[index] for index in indices]
+        self.particle_features = self.particle_features[indices].copy()
+        self.lineages = self.lineages[indices].copy()
+        self.log_weights.fill(-math.log(PARTICLE_COUNT))
 
     def consider_population(
         self,
@@ -714,7 +912,7 @@ class TwistedSMCCowboys:
 
     def pcn_step(
         self,
-        gp: TanimotoGP,
+        gp: TanimotoGP | TemperedLogPITarget,
         current_log_pi: np.ndarray,
     ) -> tuple[np.ndarray, int, int]:
         if self.latents is None:
@@ -821,64 +1019,89 @@ class TwistedSMCCowboys:
         if self.latents is None:
             raise RuntimeError("particle initialization failed")
 
+        old_log_pi = self.previous_log_pi.copy()
         new_log_pi = gp.log_probability_of_improvement(
             self.particle_features
         )
-        incremental = np.clip(
-            new_log_pi - self.previous_log_pi,
-            -1.0e9,
-            1.0e9,
-        )
-        unnormalized = self.log_weights + incremental
-        normalization = float(logsumexp(unnormalized))
-        if not math.isfinite(normalization):
-            normalized_log_weights = np.full(
-                PARTICLE_COUNT,
-                -math.log(PARTICLE_COUNT),
-                dtype=np.float64,
-            )
-        else:
-            normalized_log_weights = unnormalized - normalization
-        probabilities = np.exp(normalized_log_weights)
-        probabilities /= probabilities.sum()
-        ess = float(1.0 / np.square(probabilities).sum())
-
-        resampled = ess < ESS_RESAMPLE_FRACTION * PARTICLE_COUNT
-        if resampled:
-            indices = self.systematic_resample(probabilities)
-            tensor_indices = torch.as_tensor(
-                indices,
-                dtype=torch.long,
-                device=self.device,
-            )
-            self.latents = self.latents.index_select(0, tensor_indices).clone()
-            self.particle_smiles = [self.particle_smiles[index] for index in indices]
-            self.particle_features = self.particle_features[indices].copy()
-            new_log_pi = new_log_pi[indices].copy()
-            self.lineages = self.lineages[indices].copy()
-            self.log_weights = np.full(
-                PARTICLE_COUNT,
-                -math.log(PARTICLE_COUNT),
-                dtype=np.float64,
-            )
-        else:
-            self.log_weights = normalized_log_weights
-
         registry: dict[str, CandidateRecord] = {}
-        current_log_pi = new_log_pi
-        self.consider_population(registry, current_log_pi)
+        self.consider_population(registry, new_log_pi)
+        temperature = 0.0
+        tempering_stages = 0
+        resample_count = 0
         accepted_total = 0
         valid_total = 0
-        for _ in range(PCN_REJUVENATION_STEPS):
-            current_log_pi, accepted, valid = self.pcn_step(
-                gp,
-                current_log_pi,
-            )
-            accepted_total += accepted
-            valid_total += valid
-            self.consider_population(registry, current_log_pi)
+        minimum_ess = float(PARTICLE_COUNT)
 
-        self.previous_log_pi = current_log_pi.copy()
+        while temperature < 1.0 - 1.0e-12:
+            incremental = np.clip(
+                new_log_pi - old_log_pi,
+                -1.0e9,
+                1.0e9,
+            )
+            if tempering_stages + 1 >= MAX_TEMPERING_STAGES:
+                next_temperature = 1.0
+            else:
+                next_temperature = self.choose_next_temperature(
+                    temperature,
+                    incremental,
+                )
+            next_temperature = min(1.0, max(next_temperature, temperature))
+            if next_temperature <= temperature:
+                raise RuntimeError("adaptive tempering failed to advance")
+
+            updated_log_weights = self.log_weights + (
+                next_temperature - temperature
+            ) * incremental
+            normalized, probabilities, ess = self.normalize_log_weights(
+                updated_log_weights
+            )
+            minimum_ess = min(minimum_ess, ess)
+            self.log_weights = normalized
+            needs_resampling = (
+                next_temperature < 1.0 - 1.0e-12
+                or ess < ESS_RESAMPLE_FRACTION * PARTICLE_COUNT
+            )
+            if needs_resampling:
+                indices = self.lineage_residual_resample(probabilities)
+                self.resample_population(indices)
+                old_log_pi = old_log_pi[indices].copy()
+                new_log_pi = new_log_pi[indices].copy()
+                resample_count += 1
+
+            bridge = TemperedLogPITarget(
+                self.previous_gp,
+                gp,
+                next_temperature,
+            )
+            current_log_pi = old_log_pi + next_temperature * (
+                new_log_pi - old_log_pi
+            )
+            for _ in range(PCN_REJUVENATION_STEPS):
+                current_log_pi, accepted, valid = self.pcn_step(
+                    bridge,
+                    current_log_pi,
+                )
+                accepted_total += accepted
+                valid_total += valid
+                full_log_pi = gp.log_probability_of_improvement(
+                    self.particle_features
+                )
+                self.consider_population(registry, full_log_pi)
+
+            new_log_pi = gp.log_probability_of_improvement(
+                self.particle_features
+            )
+            if self.previous_gp is None:
+                old_log_pi = np.zeros(PARTICLE_COUNT, dtype=np.float64)
+            else:
+                old_log_pi = self.previous_gp.log_probability_of_improvement(
+                    self.particle_features
+                )
+            temperature = next_temperature
+            tempering_stages += 1
+
+        self.previous_log_pi = new_log_pi.copy()
+        self.previous_gp = gp
         completion_draws = self.complete_registry(registry, gp)
         if len(registry) < PROPOSAL_BATCH_SIZE:
             raise RuntimeError(
@@ -905,12 +1128,24 @@ class TwistedSMCCowboys:
             raise RuntimeError("suggestion batch contains an attempted molecule")
         self.attempted.update(suggestions)
 
+        _, _, final_ess = self.normalize_log_weights(self.log_weights)
+        self.total_tempering_stages += tempering_stages
+        self.total_resamples += resample_count
+        self.total_pcn_accepted += accepted_total
+        self.total_pcn_valid += valid_total
+        self.total_completion_draws += completion_draws
         diagnostic(
             f"twisted_smc batch={self.batch_index} labels={len(self.history_scores)} "
-            f"ess={ess:.2f}/{PARTICLE_COUNT} resampled={int(resampled)} "
+            f"ess={final_ess:.2f}/{PARTICLE_COUNT} min_ess={minimum_ess:.2f} "
+            f"tempering_stages={tempering_stages} resampled={int(resample_count > 0)} "
+            f"resamples={resample_count} "
             f"lineages={len(set(self.lineages.tolist()))} "
             f"pcn={accepted_total}/{valid_total} pool={len(registry)} "
-            f"completion_draws={completion_draws}"
+            f"completion_draws={completion_draws} "
+            f"cumulative_stages={self.total_tempering_stages} "
+            f"cumulative_resamples={self.total_resamples} "
+            f"cumulative_pcn={self.total_pcn_accepted}/{self.total_pcn_valid} "
+            f"cumulative_completion_draws={self.total_completion_draws}"
         )
         self.batch_index += 1
         return suggestions
