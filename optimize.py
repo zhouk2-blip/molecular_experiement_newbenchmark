@@ -48,17 +48,19 @@ Method (InVirtuoGen family, arXiv:2509.26405 / github.com/invirtuolabs/InVirtuoG
   prior-plus-length-diversity.
 * Acquisition ....... every accepted batch also updates predictive-likelihood
   weights over complementary Tanimoto-kernel Gaussian processes (ECFP, FCFP,
-  path, atom-pair, torsion, and MACCS views).  The next round decodes a broad
-  pool from the same de novo flow channels.  Every original valid endpoint is
-  protected, then the final uniform-flow categorical state is branched at its
-  highest-probability compatible fragment-internal token positions.  Separator
-  and paired attachment tokens never change, so the appended one-hop siblings
-  are alternative terminal outcomes of the same costly trajectory rather than
-  new anchors or surrogate-steered paths.  The unchanged ensemble computes
-  uncertainty-aware expected improvement over the expanded union and greedily
-  local-penalizes similar choices before selecting the ten molecules that consume
-  oracle calls.  Thus the flow remains the proposal generator while score
-  feedback directly decides which of its generated molecules are evaluated.
+  path, atom-pair, torsion, and MACCS views).  The next round constructs a
+  protected three-scale portfolio: original uniform-flow endpoints, the
+  parent's high-probability lexical terminal siblings, and context-clamped
+  siblings that jointly re-noise and re-refine one complete non-clamped BRICS
+  fragment while fixing all other fragments and paired attachment tokens.  A
+  task-local extreme-value posterior attributes every evaluated candidate to
+  its scale and separately models the probability and positive magnitude of
+  exceeding the pre-batch incumbent.  Tail Thompson draws allocate both broad
+  pool capacity and the ten oracle positions, subject to protected quotas for
+  every scale.  Within each quota the unchanged six-GP expected improvement and
+  local penalization select candidates.  Thus no edit scale can disappear, but
+  later budget concentrates on the scale producing exceptional candidates for
+  the current objective.
 * Fallback .......... if the flow cannot fill a batch, the bounded fallback is
   prior sampling from the same flow at a raised temperature; the last resort is
   attachment-typed recombination of fragments taken from the scored molecules,
@@ -74,10 +76,13 @@ that the pool never needed, never enter the funnel and are ``screened_out``, wit
 ``total_generated = raw_generated + screened_out``; the per-batch ``core_specs``
 / ``core_kept`` / ``core_rejected`` / ``core_deferred_used`` fields keep the
 constrained channel's conversion rate directly readable.
-Terminal branches obey the same ledger: every enumerated sibling is either
+Both terminal branch scales obey the same ledger: every enumerated sibling is either
 ``sibling_raw`` (entered canonical validation) or ``sibling_screened`` (its
 protected baseline was unusable/unneeded or its inherited core was lost), and
 ``sibling_invariant_ok`` checks that partition on every batch.
+The corresponding ``lexical_*`` and ``fragment_*`` partitions expose each
+operator independently; ``portfolio_*`` fields expose posterior evidence,
+Thompson draws, protected quotas, and realized generation/oracle allocation.
 """
 from __future__ import annotations
 
@@ -129,8 +134,11 @@ MAX_DEFERRED = 64
 MAX_PRIMARY_PASSES = 6
 MAX_FALLBACK_PASSES = 4
 MAX_RECOMBINATIONS = 400
-PRESCREEN_POOL = 64             # broad flow pool ranked before ten oracle calls
 SIBLINGS_PER_STATE = 2          # bounded alternative terminal branches per endpoint
+PORTFOLIO_OPERATORS = ("baseline", "lexical", "fragment")
+PORTFOLIO_POOL = 96             # tail-allocated de novo union before ten calls
+PORTFOLIO_POOL_MIN = {"baseline": 32, "lexical": 12, "fragment": 12}
+PORTFOLIO_BATCH_MIN = {"baseline": 2, "lexical": 1, "fragment": 1}
 GP_NOISE = 0.10                 # observation variance in standardized-score space
 GP_JITTER = 1e-6
 GP_FINGERPRINTS = ("ecfp", "fcfp", "rdk", "atom_pair", "torsion", "maccs")
@@ -988,9 +996,15 @@ class Optimizer:
         self.seed = seed
         self.rng = random.Random(seed)
         self.np_rng = np.random.default_rng(seed)
+        # Portfolio and fragment-branch draws use independent seeded streams so
+        # neither changes the protected parent's endpoint trajectory.
+        self.portfolio_np_rng = np.random.default_rng(seed + 314159)
+        self.branch_np_rng = np.random.default_rng(seed + 880531)
+        self.branch_torch_generator = None
 
         self.vocab: Optional[Vocab] = None
         self.sibling_ids_by_class: Dict[str, List[int]] = {}
+        self.fragment_content_ids: List[int] = []
         self.block = BLOCK
         self.model = None
         self.torch = None
@@ -1008,6 +1022,9 @@ class Optimizer:
                 token_class = sibling_token_class(token)
                 if token_class is not None:
                     self.sibling_ids_by_class.setdefault(token_class, []).append(token_id)
+                if (token_id != PAD_ID and token != SEP
+                        and DUMMY_RE.fullmatch(token) is None):
+                    self.fragment_content_ids.append(token_id)
         except Exception as exc:            # pragma: no cover - degraded path
             cfg = None
             log("run: artifact config unavailable (%r); fragment recombination only" % (exc,))
@@ -1048,6 +1065,16 @@ class Optimizer:
                                                   betas=(0.9, 0.98), weight_decay=0.0)
                 anchor = np.load(os.path.join(artifact_dir, "anchor.npy"))
                 self.anchor = self.torch.from_numpy(anchor.astype(np.int64))
+                try:
+                    generator_device = "cuda" if self.dev.type == "cuda" else "cpu"
+                    self.branch_torch_generator = self.torch.Generator(
+                        device=generator_device
+                    )
+                    self.branch_torch_generator.manual_seed(seed + 880531)
+                except Exception as exc:    # protected endpoints remain available
+                    self.branch_torch_generator = None
+                    log("run: independent fragment-branch RNG unavailable (%r); "
+                        "using endpoint and lexical portfolio only" % (exc,))
             except Exception as exc:        # pragma: no cover - degraded path
                 self.model = None
                 self.opt = None
@@ -1074,12 +1101,33 @@ class Optimizer:
         self.gp_models: Dict[str, Dict[str, Any]] = {}
         self.gp_last_weights: Dict[str, float] = {}
         self.gp_last_ei: Tuple[float, float] = (0.0, 0.0)
+        # Beta-Bernoulli exceedance probability plus a normal-inverse-gamma
+        # posterior over log positive exceedance magnitude.  State is task-local
+        # because every objective starts a fresh Optimizer process.
+        self.tail_posterior: Dict[str, Dict[str, float]] = {
+            source: {
+                "success_alpha": 1.0,
+                "failure_beta": 3.0,
+                "log_mean": math.log(0.05),
+                "log_kappa": 0.5,
+                "log_shape": 2.0,
+                "log_scale": 0.5,
+                "attempts": 0.0,
+                "exceedances": 0.0,
+                "max_excess": 0.0,
+            }
+            for source in PORTFOLIO_OPERATORS
+        }
+        self.pending_sources: Dict[str, str] = {}
+        self.pending_incumbent: Optional[float] = None
+        self.portfolio_cum: collections.Counter = collections.Counter()
         self.mol_cache: Dict[str, Any] = {}
         self.bond_cache: Dict[str, List[Any]] = {}
         self.block_cache: Dict[str, Any] = {}
         self._mcs_key: Tuple[str, ...] = ()
         self._mcs_query = None
         self.cum: collections.Counter = collections.Counter()
+        self.fragment_branch_stats: collections.Counter = collections.Counter()
         self.batch_index = 0
         self.dup_rate = 0.0
         self.optimizer_seconds = 0.0
@@ -1102,6 +1150,138 @@ class Optimizer:
 
     def pool_size(self) -> int:
         return (48, 32, 16)[self.pressure()]
+
+    # -- task-local extreme-value operator portfolio ---------------------
+
+    @staticmethod
+    def apportion(total: int, protected: Dict[str, int],
+                  draws: Dict[str, float]) -> Dict[str, int]:
+        """Largest-remainder allocation after immutable per-scale protection."""
+        quota = {source: int(protected[source]) for source in PORTFOLIO_OPERATORS}
+        remaining = max(0, int(total) - sum(quota.values()))
+        values = {
+            source: max(0.0, float(draws.get(source, 0.0)))
+            for source in PORTFOLIO_OPERATORS
+        }
+        normalizer = sum(values.values())
+        if normalizer <= 0.0:
+            values = {source: 1.0 for source in PORTFOLIO_OPERATORS}
+            normalizer = float(len(PORTFOLIO_OPERATORS))
+        exact = {
+            source: remaining * values[source] / normalizer
+            for source in PORTFOLIO_OPERATORS
+        }
+        for source in PORTFOLIO_OPERATORS:
+            quota[source] += int(math.floor(exact[source]))
+        left = int(total) - sum(quota.values())
+        order = sorted(
+            PORTFOLIO_OPERATORS,
+            key=lambda source: (-(exact[source] - math.floor(exact[source])), source),
+        )
+        for source in order[:left]:
+            quota[source] += 1
+        return quota
+
+    def tail_thompson_draws(self) -> Dict[str, float]:
+        """Sample expected extreme improvement for each proposal scale.
+
+        The Bernoulli draw is the probability that a candidate beats the
+        pre-batch incumbent.  Conditional positive magnitude is sampled from a
+        normal-inverse-gamma posterior on log excess, keeping both rare-event
+        frequency and exceptional size uncertain at low sample counts.
+        """
+        draws: Dict[str, float] = {}
+        for source in PORTFOLIO_OPERATORS:
+            state = self.tail_posterior[source]
+            probability = float(self.portfolio_np_rng.beta(
+                state["success_alpha"], state["failure_beta"]
+            ))
+            precision = float(self.portfolio_np_rng.gamma(
+                state["log_shape"], 1.0 / max(1e-9, state["log_scale"])
+            ))
+            variance = 1.0 / max(1e-9, precision)
+            log_magnitude = float(self.portfolio_np_rng.normal(
+                state["log_mean"],
+                math.sqrt(variance / max(1e-9, state["log_kappa"])),
+            ))
+            # Objective values in this suite are bounded, but a generous upper
+            # clip keeps malformed early posterior draws from monopolizing all
+            # unprotected quota while retaining order-of-magnitude differences.
+            magnitude = math.exp(min(math.log(2.0), max(math.log(1e-7),
+                                                        log_magnitude)))
+            draws[source] = max(1e-12, probability * magnitude)
+        return draws
+
+    def portfolio_posterior_view(self) -> Dict[str, Dict[str, float]]:
+        view: Dict[str, Dict[str, float]] = {}
+        for source in PORTFOLIO_OPERATORS:
+            state = self.tail_posterior[source]
+            probability = state["success_alpha"] / (
+                state["success_alpha"] + state["failure_beta"]
+            )
+            log_variance = state["log_scale"] / max(
+                1e-9, state["log_shape"] - 1.0
+            )
+            magnitude = math.exp(min(
+                math.log(2.0), state["log_mean"] + 0.5 * min(2.0, log_variance)
+            ))
+            view[source] = {
+                "attempts": int(state["attempts"]),
+                "exceedances": int(state["exceedances"]),
+                "exceedance_probability_mean": round(probability, 6),
+                "positive_magnitude_mean": round(magnitude, 8),
+                "max_excess": round(state["max_excess"], 8),
+            }
+        return view
+
+    def update_tail_portfolio(self, labeled: Sequence[Tuple[str, float]]) -> None:
+        """Attribute this oracle batch against its frozen pre-batch incumbent."""
+        incumbent = self.pending_incumbent
+        updates: Dict[str, collections.Counter] = {
+            source: collections.Counter() for source in PORTFOLIO_OPERATORS
+        }
+        if incumbent is None:
+            self.pending_sources = {}
+            return
+        for smiles, score in labeled:
+            source = self.pending_sources.get(smiles)
+            if source not in self.tail_posterior:
+                self.portfolio_cum["unattributed"] += 1
+                continue
+            state = self.tail_posterior[source]
+            state["attempts"] += 1.0
+            updates[source]["attempts"] += 1
+            self.portfolio_cum[source + "_attempts"] += 1
+            if float(score) > float(incumbent):
+                excess = max(1e-12, float(score) - float(incumbent))
+                state["success_alpha"] += 1.0
+                state["exceedances"] += 1.0
+                state["max_excess"] = max(state["max_excess"], excess)
+                updates[source]["exceedances"] += 1
+                self.portfolio_cum[source + "_exceedances"] += 1
+
+                value = math.log(excess)
+                kappa = state["log_kappa"]
+                mean = state["log_mean"]
+                next_kappa = kappa + 1.0
+                delta = value - mean
+                state["log_mean"] = mean + delta / next_kappa
+                state["log_scale"] += 0.5 * kappa * delta * delta / next_kappa
+                state["log_kappa"] = next_kappa
+                state["log_shape"] += 0.5
+            else:
+                state["failure_beta"] += 1.0
+        self.pending_sources = {}
+        self.pending_incumbent = None
+        jlog({
+            "event": "tail_portfolio_update",
+            "incumbent": round(float(incumbent), 8),
+            "updates": {
+                source: {key: int(value) for key, value in sorted(counts.items())}
+                for source, counts in updates.items()
+            },
+            "posterior": self.portfolio_posterior_view(),
+        })
 
     # -- observation bookkeeping ------------------------------------------
 
@@ -1430,6 +1610,70 @@ class Optimizer:
             available[chosen] = False
         return selected
 
+    def portfolio_prescreen(self, pool: Sequence[str], operators: Sequence[str],
+                            quotas: Dict[str, int],
+                            draws: Dict[str, float]) -> List[int]:
+        """Six-GP selection under tail-allocated per-scale oracle quotas."""
+        if len(pool) <= BATCH_SIZE:
+            self.fit_gp_models()
+            return list(range(len(pool)))
+        acquisition, similarity = self.gp_expected_improvement(pool)
+        if acquisition is None or similarity is None:
+            acquisition = np.ones(len(pool), dtype=np.float64)
+            similarity = np.zeros((len(pool), len(pool)), dtype=np.float64)
+
+        selected: List[int] = []
+        selected_by_source: collections.Counter = collections.Counter()
+        available = np.ones(len(pool), dtype=bool)
+        operator_array = np.asarray(list(operators), dtype=object)
+
+        while len(selected) < BATCH_SIZE and bool(available.any()):
+            eligible_sources = []
+            for source in PORTFOLIO_OPERATORS:
+                if selected_by_source[source] >= quotas[source]:
+                    continue
+                if bool(np.any(available & (operator_array == source))):
+                    eligible_sources.append(source)
+
+            source_choice: Optional[str] = None
+            if eligible_sources:
+                # Weighted round-robin realizes the quota without allowing a
+                # large source to consume the batch before protected scales get
+                # a candidate.  Tail draws resolve equal fractional progress.
+                source_choice = min(
+                    eligible_sources,
+                    key=lambda source: (
+                        (selected_by_source[source] + 1.0) / max(1, quotas[source]),
+                        -float(draws.get(source, 0.0)),
+                        source,
+                    ),
+                )
+
+            if selected:
+                nearest = np.max(similarity[:, selected], axis=1)
+                novelty = np.maximum(0.05, 1.0 - nearest)
+                utility = acquisition * novelty
+            else:
+                utility = acquisition.copy()
+            eligible = available.copy()
+            if source_choice is not None:
+                eligible &= operator_array == source_choice
+            utility[~eligible] = -np.inf
+            if not bool(np.isfinite(utility).any()):
+                # A quota whose generated pool was exhausted is redistributed
+                # to the strongest remaining de novo candidate.
+                utility = acquisition.copy()
+                if selected:
+                    utility *= np.maximum(
+                        0.05, 1.0 - np.max(similarity[:, selected], axis=1)
+                    )
+                utility[~available] = -np.inf
+            chosen = int(np.argmax(utility))
+            selected.append(chosen)
+            available[chosen] = False
+            selected_by_source[str(operator_array[chosen])] += 1
+        return selected
+
     def mol_for(self, smiles: str):
         if smiles not in self.mol_cache:
             self.mol_cache[smiles] = Chem.MolFromSmiles(smiles)
@@ -1577,18 +1821,20 @@ class Optimizer:
 
     # -- flow sampling -----------------------------------------------------
 
-    def generate(self, specs: List[Dict[str, Any]], noise: float, temperature: float):
-        """Return baseline rows and aligned terminal siblings for one flow pass."""
+    def generate(self, specs: List[Dict[str, Any]], noise: float, temperature: float,
+                 branch_limits: Optional[Dict[str, int]] = None):
+        """Return endpoints plus quota-bounded lexical and fragment siblings."""
         if self.model is None or self.vocab is None or not specs:
-            return np.zeros((0, 0), dtype=np.int64), []
+            return np.zeros((0, 0), dtype=np.int64), [], []
         try:
-            return self._generate(specs, noise, temperature)
+            return self._generate(specs, noise, temperature, branch_limits or {})
         except Exception as exc:            # pragma: no cover - degraded path
             log("run: flow sampling failed (%r); falling back to recombination" % (exc,))
             self.model = None
-            return np.zeros((0, 0), dtype=np.int64), []
+            return np.zeros((0, 0), dtype=np.int64), [], []
 
-    def _generate(self, specs: List[Dict[str, Any]], noise: float, temperature: float):
+    def _generate(self, specs: List[Dict[str, Any]], noise: float, temperature: float,
+                  branch_limits: Dict[str, int]):
         torch = self.torch
         F = torch.nn.functional
         b = len(specs)
@@ -1681,17 +1927,32 @@ class Optimizer:
             x = torch.where(token_mask, x, torch.full_like(x, PAD_ID))
         rows = x.cpu().numpy()
         if terminal_logits is None:
-            return rows, [[] for _ in range(len(rows))]
+            empty = [[] for _ in range(len(rows))]
+            return rows, empty, [list(value) for value in empty]
         try:
             logits_np = terminal_logits.cpu().numpy()
-            siblings = self._terminal_sibling_rows(rows, logits_np, clampn)
+            lexical = self._terminal_sibling_rows(
+                rows, logits_np, clampn,
+                limit=max(0, int(branch_limits.get("lexical", 0))),
+            )
         except Exception as exc:             # baseline flow output stays protected
-            log("run: terminal sibling enumeration failed (%r); using baseline pool" % (exc,))
-            siblings = [[] for _ in range(len(rows))]
-        return rows, siblings
+            log("run: lexical sibling enumeration failed (%r); using other scales"
+                % (exc,))
+            lexical = [[] for _ in range(len(rows))]
+        try:
+            fragment = self._fragment_span_sibling_rows(
+                rows, logits_np, clampn, maskn, noise, temperature, steps,
+                limit=max(0, int(branch_limits.get("fragment", 0))),
+            )
+        except Exception as exc:             # endpoint and lexical paths stay protected
+            log("run: fragment sibling re-refinement failed (%r); using other scales"
+                % (exc,))
+            fragment = [[] for _ in range(len(rows))]
+        return rows, lexical, fragment
 
     def _terminal_sibling_rows(self, rows: np.ndarray, logits: np.ndarray,
-                               immutable: Optional[np.ndarray] = None
+                               immutable: Optional[np.ndarray] = None,
+                               limit: Optional[int] = None,
                                ) -> List[List[np.ndarray]]:
         """Enumerate bounded high-probability branches of final flow states.
 
@@ -1703,9 +1964,10 @@ class Optimizer:
         counterfactual terminal outcome of the existing uniform-source path; no
         oracle surrogate participates in this expansion.
         """
-        output: List[List[np.ndarray]] = []
+        output: List[List[np.ndarray]] = [[] for _ in range(len(rows))]
         if self.vocab is None or not self.sibling_ids_by_class:
             return [[] for _ in range(len(rows))]
+        selected_by_row: List[List[Tuple[float, int, int, int]]] = []
         for row_index, row in enumerate(rows):
             fragment = 0
             choices: List[Tuple[float, int, int, int]] = []
@@ -1759,12 +2021,227 @@ class Optimizer:
                     if len(selected) >= SIBLINGS_PER_STATE:
                         break
 
-            siblings: List[np.ndarray] = []
-            for _score, _fragment, position, alternative in selected:
-                sibling = row.copy()
+            selected_by_row.append(selected)
+
+        maximum = (len(rows) * SIBLINGS_PER_STATE
+                   if limit is None else max(0, limit))
+        emitted = 0
+        # Spread a bounded source quota across endpoint contexts before taking a
+        # second lexical alternative from any one endpoint.
+        for branch_number in range(SIBLINGS_PER_STATE):
+            for row_index, selected in enumerate(selected_by_row):
+                if emitted >= maximum:
+                    break
+                if branch_number >= len(selected):
+                    continue
+                _score, _fragment, position, alternative = selected[branch_number]
+                sibling = rows[row_index].copy()
                 sibling[position] = alternative
-                siblings.append(sibling)
-            output.append(siblings)
+                output[row_index].append(sibling)
+                emitted += 1
+            if emitted >= maximum:
+                break
+        return output
+
+    def _fragment_span_sibling_rows(
+        self,
+        rows: np.ndarray,
+        logits: np.ndarray,
+        immutable: np.ndarray,
+        active: np.ndarray,
+        noise: float,
+        temperature: float,
+        steps: int,
+        limit: int,
+    ) -> List[List[np.ndarray]]:
+        """Jointly re-refine one attachment-compatible BRICS-fragment span.
+
+        Each branch fixes the protected endpoint's other fragments, every
+        separator, every paired attachment token, and any parent core clamp.
+        Removing this pass therefore removes a true whole-motif edit scale; it
+        cannot collapse back to the lexical one-token sibling mechanism.
+        """
+        output: List[List[np.ndarray]] = [[] for _ in range(len(rows))]
+        if (limit <= 0 or self.vocab is None or not self.fragment_content_ids
+                or self.branch_torch_generator is None
+                or len(rows) == 0 or steps <= 0):
+            return output
+
+        allowed = np.asarray(self.fragment_content_ids, dtype=np.int64)
+        allowed_set = set(self.fragment_content_ids)
+        row_targets: List[Tuple[int, List[Tuple[int, ...]]]] = []
+        eligible_states = 0
+
+        for row_index, row in enumerate(rows):
+            length = int(np.count_nonzero(active[row_index]))
+            if length <= 0:
+                continue
+            ids = [int(value) for value in row[:length] if int(value) != PAD_ID]
+            if decode_sequence(ids, self.vocab) is None:
+                continue
+
+            spans: List[Tuple[int, int]] = []
+            start = 0
+            for position in range(length + 1):
+                boundary = position == length
+                if not boundary:
+                    boundary = self.vocab.itos[int(row[position])] == SEP
+                if boundary:
+                    if start < position:
+                        spans.append((start, position))
+                    start = position + 1
+            # A single-fragment redraw has no protected molecular context and is
+            # de novo generation, not the registered context-clamped branch.
+            if len(spans) < 2:
+                continue
+
+            ranked: List[Tuple[float, int, int, Tuple[int, ...]]] = []
+            for start, end in spans:
+                if bool(immutable[row_index, start:end].any()):
+                    continue
+                attachment_positions = [
+                    position for position in range(start, end)
+                    if DUMMY_RE.fullmatch(
+                        self.vocab.itos[int(row[position])]
+                    ) is not None
+                ]
+                if not attachment_positions:
+                    continue
+                mutable_positions = tuple(
+                    position for position in range(start, end)
+                    if (not immutable[row_index, position]
+                        and int(row[position]) in allowed_set)
+                )
+                if len(mutable_positions) < 2:
+                    continue
+
+                alternative_mass: List[float] = []
+                for position in mutable_positions:
+                    local = logits[row_index, position, allowed]
+                    maximum = float(np.max(local))
+                    denominator = max(1e-30, float(np.exp(local - maximum).sum()))
+                    baseline = int(row[position])
+                    probability = math.exp(
+                        float(logits[row_index, position, baseline]) - maximum
+                    ) / denominator
+                    alternative_mass.append(max(0.0, 1.0 - probability))
+                ranked.append((float(np.mean(alternative_mass)), start, end,
+                               mutable_positions))
+
+            if not ranked:
+                continue
+            eligible_states += 1
+            ranked.sort(key=lambda item: (-item[0], item[1], item[2]))
+            targets = ranked[:SIBLINGS_PER_STATE]
+            while len(targets) < SIBLINGS_PER_STATE:
+                targets.append(ranked[len(targets) % len(ranked)])
+            row_targets.append((row_index, [target[3] for target in targets]))
+
+        # Round-robin across protected endpoints before giving one endpoint a
+        # second span.  This makes a tail generation quota cover more contexts.
+        descriptors: List[Tuple[int, Tuple[int, ...]]] = []
+        for branch_number in range(SIBLINGS_PER_STATE):
+            for row_index, targets in row_targets:
+                if len(descriptors) >= limit:
+                    break
+                descriptors.append((row_index, targets[branch_number]))
+            if len(descriptors) >= limit:
+                break
+        if not descriptors:
+            return output
+
+        branch_rows = np.stack(
+            [rows[row_index].copy() for row_index, _ in descriptors], axis=0
+        )
+        branch_active = np.stack(
+            [active[row_index].copy() for row_index, _ in descriptors], axis=0
+        )
+        branch_mutable = np.zeros_like(branch_active, dtype=bool)
+        tstart = np.zeros(len(descriptors), dtype=np.float32)
+        mutable_total = 0
+        for branch_index, (_row_index, positions) in enumerate(descriptors):
+            pos = np.asarray(positions, dtype=np.int64)
+            branch_mutable[branch_index, pos] = True
+            branch_rows[branch_index, pos] = self.branch_np_rng.choice(
+                allowed, size=len(pos), replace=True
+            )
+            n_active = max(1, int(branch_active[branch_index].sum()))
+            known_fraction = 1.0 - len(pos) / float(n_active)
+            tstart[branch_index] = min(0.92, max(0.0, known_fraction))
+            mutable_total += len(pos)
+
+        torch = self.torch
+        F = torch.nn.functional
+        dev = self.dev
+        vocab_size = self.vocab.size
+        x = torch.from_numpy(branch_rows).to(dev)
+        token_mask = torch.from_numpy(branch_active).to(dev)
+        mutable = torch.from_numpy(branch_mutable).to(dev)
+        t_start = torch.from_numpy(tstart).to(dev)
+        dt = (1.0 - t_start) / steps
+        t = t_start.clone()
+        allowed_mask = torch.zeros(vocab_size, dtype=torch.bool, device=dev)
+        allowed_mask[torch.as_tensor(allowed, dtype=torch.long, device=dev)] = True
+        use_amp = dev.type == "cuda"
+        amp_dtype = torch.bfloat16 if use_amp else torch.float32
+
+        with torch.no_grad():
+            for _step in range(steps):
+                with torch.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
+                    branch_logits = self.model(x, t, token_mask)
+                branch_logits = branch_logits.float()
+                branch_logits[..., ~allowed_mask] = -float("inf")
+                if noise > 0:
+                    u = torch.rand(
+                        branch_logits.shape,
+                        device=dev,
+                        generator=self.branch_torch_generator,
+                    ).clamp_(1e-9, 1.0 - 1e-7)
+                    gum = -torch.log(-torch.log(u))
+                    branch_logits = branch_logits + (
+                        gum * noise * (1.0 - t)[:, None, None]
+                    )
+                if temperature != 1.0:
+                    branch_logits = branch_logits / temperature
+                probabilities = torch.softmax(branch_logits, dim=-1)
+                remain = (1.0 - t).clamp_min(1e-6)
+                h = torch.minimum(ETA * dt, remain)
+                coefficient = (h / remain).clamp(0.0, 1.0)[:, None, None]
+                onehot = F.one_hot(x, vocab_size).float()
+                mixed = (onehot + coefficient * (probabilities - onehot)).clamp_min(0.0)
+                new = torch.multinomial(
+                    mixed.view(-1, vocab_size), 1,
+                    generator=self.branch_torch_generator,
+                ).view(len(descriptors), rows.shape[1])
+                x = torch.where(mutable, new, x)
+                t = t + dt
+            x = torch.where(token_mask, x, torch.full_like(x, PAD_ID))
+
+        refined = x.cpu().numpy()
+        seen_rows: List[set] = [set() for _ in range(len(rows))]
+        changed_total = 0
+        emitted_total = 0
+        for branch_index, (row_index, positions) in enumerate(descriptors):
+            sibling = refined[branch_index]
+            changed = sum(
+                int(sibling[position]) != int(rows[row_index, position])
+                for position in positions
+            )
+            if changed <= 0:
+                continue
+            key = sibling.tobytes()
+            if key in seen_rows[row_index]:
+                continue
+            seen_rows[row_index].add(key)
+            output[row_index].append(sibling.copy())
+            changed_total += changed
+            emitted_total += 1
+
+        self.fragment_branch_stats["states"] += eligible_states
+        self.fragment_branch_stats["spans"] += len(descriptors)
+        self.fragment_branch_stats["mutable_tokens"] += mutable_total
+        self.fragment_branch_stats["changed_tokens"] += changed_total
+        self.fragment_branch_stats["outputs"] += emitted_total
         return output
 
     # -- proposal construction --------------------------------------------
@@ -1837,41 +2314,60 @@ class Optimizer:
         has_core = bool(elites) and regime in ("gated", "dense") and self.vocab is not None
         force_prior = (regime == "blind")
 
+        generation_draws = self.tail_thompson_draws()
+        oracle_draws = self.tail_thompson_draws()
+        generation_quota = self.apportion(
+            PORTFOLIO_POOL, PORTFOLIO_POOL_MIN, generation_draws
+        )
+        oracle_quota = self.apportion(
+            BATCH_SIZE, PORTFOLIO_BATCH_MIN, oracle_draws
+        )
+        fragment_branch_before = self.fragment_branch_stats.copy()
+
         st: collections.Counter = collections.Counter()
         pool: List[str] = []
         pool_sources: List[str] = []
+        pool_operators: List[str] = []
+        pool_operator_counts: collections.Counter = collections.Counter()
         pool_set: set = set()
         pool_fps: List[Any] = []
-        sibling_queue: List[Tuple[np.ndarray, Dict[str, Any], str]] = []
+        sibling_queue: List[Tuple[np.ndarray, Dict[str, Any], str, str]] = []
         kinds: collections.Counter = collections.Counter()
         # candidates from the constrained channel that lost the clamped core are
         # deferred, not thrown away: they enter the funnel only if the broad pool
         # cannot be filled with core-preserving proposals.
-        deferred: List[Tuple[str, List[np.ndarray], Dict[str, Any]]] = []
+        deferred: List[
+            Tuple[str, List[Tuple[np.ndarray, str]], Dict[str, Any]]
+        ] = []
         deferred_used = 0
 
         def offer(smi: Optional[str], source: str, fallback: bool, cap: float,
-                  allow_seen: bool = False, sibling: bool = False) -> bool:
+                  operator: str = "baseline", allow_seen: bool = False,
+                  branch_kind: Optional[str] = None) -> bool:
             """Push one raw candidate through the local validation funnel."""
             st["raw"] += 1
             if fallback:
                 st["fb_raw"] += 1
-            if sibling:
+            if branch_kind is not None:
                 st["sibling_raw"] += 1
+                st[branch_kind + "_raw"] += 1
             if smi is None:
                 st["invalid"] += 1
-                if sibling:
+                if branch_kind is not None:
                     st["sibling_invalid"] += 1
+                    st[branch_kind + "_invalid"] += 1
                 return False
             if smi in self.seen and not allow_seen:
                 st["previously_seen"] += 1
-                if sibling:
+                if branch_kind is not None:
                     st["sibling_seen"] += 1
+                    st[branch_kind + "_seen"] += 1
                 return False
             if smi in pool_set:
                 st["within_batch"] += 1
-                if sibling:
+                if branch_kind is not None:
                     st["sibling_duplicate"] += 1
+                    st[branch_kind + "_duplicate"] += 1
                 return False
             if cap < 1.0 and pool_fps:
                 fp = self.fingerprint(smi)
@@ -1879,8 +2375,9 @@ class Optimizer:
                     if max(DataStructs.BulkTanimotoSimilarity(fp, pool_fps)) > cap:
                         st["within_batch"] += 1
                         st["near_duplicate"] += 1
-                        if sibling:
+                        if branch_kind is not None:
                             st["sibling_duplicate"] += 1
+                            st[branch_kind + "_duplicate"] += 1
                         return False
                     pool_fps.append(fp)
             elif cap < 1.0:
@@ -1889,101 +2386,139 @@ class Optimizer:
                     pool_fps.append(fp)
             pool.append(smi)
             pool_sources.append(source)
+            pool_operators.append(operator)
+            pool_operator_counts[operator] += 1
             pool_set.add(smi)
-            if sibling:
+            if branch_kind is not None:
                 st["sibling_pool"] += 1
+                st[branch_kind + "_pool"] += 1
             return True
 
-        def queue_branches(branches: Sequence[np.ndarray], spec: Dict[str, Any],
-                           source: str) -> None:
-            for branch in branches:
-                sibling_queue.append((branch, dict(spec), source))
+        def queue_branches(branches: Sequence[Tuple[np.ndarray, str]],
+                           spec: Dict[str, Any], source: str) -> None:
+            for branch, branch_kind in branches:
+                sibling_queue.append((branch, dict(spec), source, branch_kind))
 
-        def screen_branches(count: int) -> None:
+        def screen_branches(branch_kind: str, count: int) -> None:
             st["screened_out"] += int(count)
             st["sibling_screened"] += int(count)
+            st[branch_kind + "_screened"] += int(count)
 
-        def consume(rows, terminal_siblings, specs, fallback: bool, cap: float) -> int:
+        def screen_branch_list(branches: Sequence[Tuple[np.ndarray, str]]) -> None:
+            counts = collections.Counter(kind for _row, kind in branches)
+            for branch_kind, count in counts.items():
+                screen_branches(branch_kind, int(count))
+
+        def aligned_branches(row_index: int, lexical, fragment
+                             ) -> List[Tuple[np.ndarray, str]]:
+            out: List[Tuple[np.ndarray, str]] = []
+            if row_index < len(lexical):
+                out.extend((row, "lexical") for row in lexical[row_index])
+            if row_index < len(fragment):
+                out.extend((row, "fragment") for row in fragment[row_index])
+            return out
+
+        def account_generated(lexical, fragment) -> None:
+            lexical_n = sum(len(value) for value in lexical)
+            fragment_n = sum(len(value) for value in fragment)
+            st["lexical_enumerated"] += lexical_n
+            st["fragment_enumerated"] += fragment_n
+            st["sibling_enumerated"] += lexical_n + fragment_n
+
+        def branch_limits() -> Dict[str, int]:
+            return {
+                source: max(0, generation_quota[source]
+                            - int(st[source + "_enumerated"]))
+                for source in ("lexical", "fragment")
+            }
+
+        def consume(rows, lexical, fragment, specs, fallback: bool, cap: float) -> int:
             examined = 0
             for row_index, (row, spec) in enumerate(zip(rows, specs)):
-                if len(pool) >= PRESCREEN_POOL:
+                if pool_operator_counts["baseline"] >= generation_quota["baseline"]:
                     break
                 examined += 1
-                branches = terminal_siblings[row_index] \
-                    if row_index < len(terminal_siblings) else []
+                branches = aligned_branches(row_index, lexical, fragment)
                 ids = [int(v) for v in row if int(v) != PAD_ID]
                 smi = decode_sequence(ids, self.vocab) if self.vocab is not None else None
                 query = None if fallback else spec.get("core_query")
                 if query is not None and smi is not None and not self.core_ok(smi, query):
                     st["core_rejected"] += 1
                     if len(deferred) < MAX_DEFERRED:
-                        deferred.append((smi, list(branches), dict(spec)))
+                        deferred.append((smi, branches, dict(spec)))
                     else:
                         st["screened_out"] += 1
-                        screen_branches(len(branches))
+                        screen_branch_list(branches)
                     continue
                 if query is not None and smi is not None:
                     st["core_kept"] += 1
                     kinds[spec.get("core_kind", "core")] += 1
                 source = "fallback" if fallback else spec["source"]
-                accepted = offer(smi, source, fallback,
-                                 CORE_SIM_CAP if query is not None else cap)
+                accepted = offer(
+                    smi, source, fallback,
+                    CORE_SIM_CAP if query is not None else cap,
+                    operator="baseline",
+                )
                 if accepted:
                     queue_branches(branches, spec, source)
                 else:
-                    screen_branches(len(branches))
+                    screen_branch_list(branches)
             # Terminal alternatives belonging to an unexamined base row never
             # displace a protected endpoint when the original pool becomes full.
-            screen_branches(sum(
-                len(branches) for branches in terminal_siblings[examined:len(rows)]
-            ))
+            for row_index in range(examined, len(rows)):
+                screen_branch_list(aligned_branches(row_index, lexical, fragment))
+            st["screened_out"] += max(0, len(rows) - examined)
             return examined
 
         noise = 0.3 + 0.5 * min(1.0, self.dup_rate)
         passes = 0
         for _ in range(MAX_PRIMARY_PASSES):
-            if len(pool) >= PRESCREEN_POOL:
+            if pool_operator_counts["baseline"] >= generation_quota["baseline"]:
                 break
             specs = self.make_specs(self.pool_size(), regime, elites, has_core,
                                     force_prior)
             st["core_specs"] += sum(1 for s in specs if s.get("core_query") is not None)
-            rows, terminal_siblings = self.generate(
-                specs, noise=1.0 if force_prior else noise, temperature=1.0
+            rows, lexical, fragment = self.generate(
+                specs, noise=1.0 if force_prior else noise, temperature=1.0,
+                branch_limits=branch_limits(),
             )
-            st["sibling_enumerated"] += sum(len(value) for value in terminal_siblings)
+            account_generated(lexical, fragment)
             passes += 1
             if len(rows) == 0:
                 break
-            examined = consume(rows, terminal_siblings, specs, False, SIM_CAP)
-            st["screened_out"] += max(0, len(rows) - examined)
+            consume(rows, lexical, fragment, specs, False, SIM_CAP)
             if self.elapsed() > 3200:
                 break
 
         # core-losing constrained candidates are still valid flow proposals: use
         # them before falling back to the unconditional prior.
-        while len(pool) < PRESCREEN_POOL and deferred_used < len(deferred):
+        while (pool_operator_counts["baseline"] < generation_quota["baseline"]
+               and deferred_used < len(deferred)):
             smi, branches, origin_spec = deferred[deferred_used]
             deferred_used += 1
-            accepted = offer(smi, "constrained_offcore", False, SIM_CAP)
+            accepted = offer(
+                smi, "constrained_offcore", False, SIM_CAP, operator="baseline"
+            )
             if accepted:
                 offcore_spec = dict(origin_spec)
                 offcore_spec.pop("core_query", None)
                 queue_branches(branches, offcore_spec, "constrained_offcore")
             else:
-                screen_branches(len(branches))
+                screen_branch_list(branches)
 
         fb_passes = 0
-        while len(pool) < PRESCREEN_POOL and fb_passes < MAX_FALLBACK_PASSES:
+        while (pool_operator_counts["baseline"] < generation_quota["baseline"]
+               and fb_passes < MAX_FALLBACK_PASSES):
             fb_passes += 1
             specs = self.prior_specs(self.pool_size())
-            rows, terminal_siblings = self.generate(
-                specs, noise=1.0, temperature=1.0 + 0.1 * fb_passes
+            rows, lexical, fragment = self.generate(
+                specs, noise=1.0, temperature=1.0 + 0.1 * fb_passes,
+                branch_limits=branch_limits(),
             )
-            st["sibling_enumerated"] += sum(len(value) for value in terminal_siblings)
+            account_generated(lexical, fragment)
             if len(rows) == 0:
                 break
-            examined = consume(rows, terminal_siblings, specs, True, 1.0)
-            st["screened_out"] += max(0, len(rows) - examined)
+            consume(rows, lexical, fragment, specs, True, 1.0)
             if self.elapsed() > 3400:
                 break
 
@@ -1991,19 +2526,21 @@ class Optimizer:
         # fragments carried by the scored molecules (same fragment representation,
         # constructed, never a corpus row).
         recombinations = 0
-        if len(pool) < BATCH_SIZE:
+        if pool_operator_counts["baseline"] < generation_quota["baseline"]:
             pool1, pool2 = self.recombination_pools()
-            while len(pool) < BATCH_SIZE and recombinations < MAX_RECOMBINATIONS:
+            while (pool_operator_counts["baseline"] < generation_quota["baseline"]
+                   and recombinations < MAX_RECOMBINATIONS):
                 recombinations += 1
                 smi = recombine_fragments(pool1, pool2, self.rng) if pool1 else None
-                offer(smi, "recombination", True, 1.0)
+                offer(smi, "recombination", True, 1.0, operator="baseline")
                 if not pool1:
                     break
 
-        if len(pool) < BATCH_SIZE:
+        if pool_operator_counts["baseline"] < generation_quota["baseline"]:
             index = 0
             limit = len(LAST_RESORT_TAILS) * 28
-            while len(pool) < BATCH_SIZE and index < limit:
+            while (pool_operator_counts["baseline"] < generation_quota["baseline"]
+                   and index < limit):
                 chain = 1 + (index // len(LAST_RESORT_TAILS)) % 14
                 tail = LAST_RESORT_TAILS[index % len(LAST_RESORT_TAILS)]
                 index += 1
@@ -2011,7 +2548,7 @@ class Optimizer:
                 mol = Chem.MolFromSmiles(text)
                 smi = Chem.MolToSmiles(mol, canonical=True, isomericSmiles=True) \
                     if mol is not None else None
-                offer(smi, "last_resort", True, 1.0)
+                offer(smi, "last_resort", True, 1.0, operator="baseline")
 
         # absolute guarantee of a full 10-wide batch: resubmit already scored
         # molecules, which the evaluator rejects as duplicates without spending
@@ -2020,45 +2557,64 @@ class Optimizer:
             for obs in sorted(self.observations, key=lambda o: o.score, reverse=True):
                 if len(pool) >= BATCH_SIZE:
                     break
-                offer(obs.smiles, "repeat", True, 1.0, allow_seen=True)
+                offer(obs.smiles, "repeat", True, 1.0, operator="baseline",
+                      allow_seen=True)
 
         # Deferred baselines and their already-enumerated branches that were never
         # needed never entered the validation funnel.
         for _smi, branches, _spec in deferred[deferred_used:]:
             st["screened_out"] += 1
-            screen_branches(len(branches))
+            screen_branch_list(branches)
 
-        # The complete parent pool is now protected.  Only after it has been
-        # assembled do counterfactual terminal branches enter the same canonical
-        # validation funnel.  They are a single bounded hop: siblings are never
-        # queued again or surrogate-steered during this proposal; any sibling that
-        # is actually evaluated joins later feedback through the inherited path.
-        protected_pool = len(pool)
-        for branch, origin_spec, base_source in sibling_queue:
+        # Only after the tail-allocated endpoint pool is protected may either
+        # one-hop branch scale enter its own generation quota.
+        protected_pool = int(pool_operator_counts["baseline"])
+        for branch, origin_spec, base_source, branch_kind in sibling_queue:
+            if pool_operator_counts[branch_kind] >= generation_quota[branch_kind]:
+                screen_branches(branch_kind, 1)
+                continue
             ids = [int(value) for value in branch if int(value) != PAD_ID]
             smi = decode_sequence(ids, self.vocab) if self.vocab is not None else None
             query = origin_spec.get("core_query")
             if query is not None and smi is not None and not self.core_ok(smi, query):
                 st["sibling_core_rejected"] += 1
-                screen_branches(1)
+                st[branch_kind + "_core_rejected"] += 1
+                screen_branches(branch_kind, 1)
                 continue
-            sibling_source = "sibling_" + base_source
+            sibling_source = branch_kind + "_" + base_source
             fallback_sibling = base_source in FALLBACK_SOURCES
-            offer(smi, sibling_source, fallback_sibling, 1.0, sibling=True)
+            offer(
+                smi, sibling_source, fallback_sibling, 1.0,
+                operator=branch_kind, branch_kind=branch_kind,
+            )
 
-        selected = self.prescreen(pool)
+        selected = self.portfolio_prescreen(
+            pool, pool_operators, oracle_quota, oracle_draws
+        )
         emitted = [pool[index] for index in selected]
         selected_sources = [pool_sources[index] for index in selected]
+        selected_operators = [pool_operators[index] for index in selected]
         sources = collections.Counter(selected_sources)
+        operators = collections.Counter(selected_operators)
         all_sources = collections.Counter(pool_sources)
+        all_operators = collections.Counter(pool_operators)
         st["prescreened_out"] = max(0, len(pool) - len(emitted))
         fb_emitted = sum(
             count for src, count in sources.items()
-            if src in FALLBACK_SOURCES or src.startswith("sibling_fallback")
+            if (src in FALLBACK_SOURCES
+                or any(src.endswith("_" + fallback) for fallback in FALLBACK_SOURCES))
         )
-        sibling_selected = sum(
-            count for src, count in sources.items() if src.startswith("sibling_")
-        )
+        sibling_selected = int(operators["lexical"] + operators["fragment"])
+        self.pending_incumbent = max(self.scores()) if self.observations else 0.0
+        self.pending_sources = {}
+        for index in selected:
+            key = pool[index]
+            mol = self.mol_for(key)
+            if mol is not None:
+                key = Chem.MolToSmiles(
+                    mol, canonical=True, isomericSmiles=True
+                )
+            self.pending_sources[key] = pool_operators[index]
         bucket_sum = (st["invalid"] + st["within_batch"] + st["previously_seen"]
                       + st["prescreened_out"] + len(emitted))
         record = {
@@ -2082,6 +2638,16 @@ class Optimizer:
         for key in sibling_fields:
             self.cum[key] += int(st[key])
         self.cum["sibling_selected"] += int(sibling_selected)
+        operator_fields = (
+            "enumerated", "raw", "invalid", "seen", "duplicate",
+            "core_rejected", "screened", "pool",
+        )
+        for source in ("lexical", "fragment"):
+            for field in operator_fields:
+                self.cum[source + "_" + field] += int(st[source + "_" + field])
+        for source in PORTFOLIO_OPERATORS:
+            self.portfolio_cum[source + "_generated_pool"] += int(all_operators[source])
+            self.portfolio_cum[source + "_selected"] += int(operators[source])
         self.batch_index += 1
         # Keep the parent's adaptive flow-noise signal protected as well.  Local
         # collisions among appended siblings should not silently retune the next
@@ -2093,6 +2659,10 @@ class Optimizer:
         )
         self.dup_rate = baseline_duplicates / max(1, baseline_raw)
         self.optimizer_seconds += time.monotonic() - t_begin
+        fragment_branch = {
+            key: int(self.fragment_branch_stats[key] - fragment_branch_before[key])
+            for key in ("states", "spans", "mutable_tokens", "changed_tokens", "outputs")
+        }
         jlog({
             "event": "generation_stats",
             "batch": self.batch_index,
@@ -2123,9 +2693,35 @@ class Optimizer:
             "sibling_screened": int(st["sibling_screened"]),
             "sibling_pool": int(st["sibling_pool"]),
             "sibling_selected": int(sibling_selected),
+            "lexical_enumerated": int(st["lexical_enumerated"]),
+            "lexical_raw": int(st["lexical_raw"]),
+            "lexical_invalid": int(st["lexical_invalid"]),
+            "lexical_seen": int(st["lexical_seen"]),
+            "lexical_duplicate": int(st["lexical_duplicate"]),
+            "lexical_core_rejected": int(st["lexical_core_rejected"]),
+            "lexical_screened": int(st["lexical_screened"]),
+            "lexical_pool": int(st["lexical_pool"]),
+            "lexical_selected": int(operators["lexical"]),
+            "fragment_enumerated": int(st["fragment_enumerated"]),
+            "fragment_raw": int(st["fragment_raw"]),
+            "fragment_invalid": int(st["fragment_invalid"]),
+            "fragment_seen": int(st["fragment_seen"]),
+            "fragment_duplicate": int(st["fragment_duplicate"]),
+            "fragment_core_rejected": int(st["fragment_core_rejected"]),
+            "fragment_screened": int(st["fragment_screened"]),
+            "fragment_pool": int(st["fragment_pool"]),
+            "fragment_selected": int(operators["fragment"]),
+            "fragment_branch_states": fragment_branch["states"],
+            "fragment_branch_spans": fragment_branch["spans"],
+            "fragment_branch_mutable_tokens": fragment_branch["mutable_tokens"],
+            "fragment_branch_changed_tokens": fragment_branch["changed_tokens"],
+            "fragment_branch_outputs": fragment_branch["outputs"],
+            "fragment_branch_invariant_ok": bool(
+                fragment_branch["outputs"] == st["fragment_enumerated"]
+            ),
             "sibling_sources": {
                 key: int(value) for key, value in sorted(sources.items())
-                if key.startswith("sibling_")
+                if key.startswith("lexical_") or key.startswith("fragment_")
             },
             "cumulative_siblings": {
                 key: int(self.cum[key]) for key in sibling_fields
@@ -2134,10 +2730,52 @@ class Optimizer:
                 st["sibling_enumerated"]
                 == st["sibling_raw"] + st["sibling_screened"]
             ),
+            "lexical_invariant_ok": bool(
+                st["lexical_enumerated"]
+                == st["lexical_raw"] + st["lexical_screened"]
+            ),
+            "fragment_invariant_ok": bool(
+                st["fragment_enumerated"]
+                == st["fragment_raw"] + st["fragment_screened"]
+            ),
             "invariant_ok": bool(bucket_sum == st["raw"]),
             "prescreen_pool": int(len(pool)),
             "pool_sources": {k: int(v) for k, v in sorted(all_sources.items())},
             "sources": {k: int(v) for k, v in sorted(sources.items())},
+            "portfolio_generation_draws": {
+                source: round(generation_draws[source], 10)
+                for source in PORTFOLIO_OPERATORS
+            },
+            "portfolio_generation_quota": {
+                source: int(generation_quota[source])
+                for source in PORTFOLIO_OPERATORS
+            },
+            "portfolio_generation_pool": {
+                source: int(all_operators[source])
+                for source in PORTFOLIO_OPERATORS
+            },
+            "portfolio_oracle_draws": {
+                source: round(oracle_draws[source], 10)
+                for source in PORTFOLIO_OPERATORS
+            },
+            "portfolio_oracle_quota": {
+                source: int(oracle_quota[source])
+                for source in PORTFOLIO_OPERATORS
+            },
+            "portfolio_oracle_selected": {
+                source: int(operators[source])
+                for source in PORTFOLIO_OPERATORS
+            },
+            "portfolio_posterior": self.portfolio_posterior_view(),
+            "portfolio_cumulative": {
+                source: {
+                    "generated_pool": int(self.portfolio_cum[source + "_generated_pool"]),
+                    "selected": int(self.portfolio_cum[source + "_selected"]),
+                    "attempts": int(self.portfolio_cum[source + "_attempts"]),
+                    "exceedances": int(self.portfolio_cum[source + "_exceedances"]),
+                }
+                for source in PORTFOLIO_OPERATORS
+            },
             "gp_models": sorted(self.gp_models),
             "gp_weights": {k: round(v, 6)
                            for k, v in sorted(self.gp_last_weights.items())},
@@ -2167,6 +2805,9 @@ class Optimizer:
         # The fitted models predate this batch, so this is honest predictive
         # evidence for choosing among complementary molecular representations.
         self.update_gp_likelihood(labeled)
+        # The operator threshold is also frozen before this batch.  Update the
+        # rare-event portfolio before any accepted score changes the incumbent.
+        self.update_tail_portfolio(labeled)
         for smi, score in labeled:
             self.add_observation(smi, score)
         self.gp_models = {}
