@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""De novo SELFIES transformer search with prequential Bayesian PUCT."""
+"""De novo Bayesian SELFIES PUCT with exact-GP terminal acquisition."""
 
 from __future__ import annotations
 
@@ -54,6 +54,12 @@ PW_BETA = 1.0
 MIN_TERMINAL_TOKENS = 5
 ROLLOUTS_PER_TREE = 24
 ROLLOUT_TOP_P = 0.995
+
+SURROGATE_FP_SIZE = 1024
+N_SURROGATE_VIEWS = 6
+SURROGATE_BATCH_SIZE = 10
+# Preserve the parent's two novelty-guided and two prior-only search sources.
+EXPLORATION_SOURCE_IDS = (6, 7, 8, 9)
 
 
 def log(message: str) -> None:
@@ -437,6 +443,354 @@ class PrefixValuePosterior:
 
 
 @dataclass
+class ExactTanimotoGPState:
+    """Factorized exact GP posterior for one molecular fingerprint view."""
+
+    mean: torch.Tensor
+    signal_variance: torch.Tensor
+    noise_variance: torch.Tensor
+    cholesky: torch.Tensor
+    alpha: torch.Tensor
+
+
+class MultiFingerprintTanimotoGP:
+    """Online exact-GP ensemble over six complementary structure views."""
+
+    def __init__(self, device: torch.device) -> None:
+        self.device = device
+        feature_invariants = rdFingerprintGenerator.GetMorganFeatureAtomInvGen()
+        self.generators = (
+            rdFingerprintGenerator.GetMorganGenerator(
+                radius=2,
+                fpSize=SURROGATE_FP_SIZE,
+                includeChirality=True,
+            ),
+            rdFingerprintGenerator.GetMorganGenerator(
+                radius=3,
+                fpSize=SURROGATE_FP_SIZE,
+                includeChirality=True,
+            ),
+            rdFingerprintGenerator.GetMorganGenerator(
+                radius=2,
+                fpSize=SURROGATE_FP_SIZE,
+                atomInvariantsGenerator=feature_invariants,
+            ),
+            rdFingerprintGenerator.GetRDKitFPGenerator(
+                minPath=1,
+                maxPath=7,
+                fpSize=SURROGATE_FP_SIZE,
+            ),
+            rdFingerprintGenerator.GetAtomPairGenerator(
+                fpSize=SURROGATE_FP_SIZE,
+                includeChirality=True,
+            ),
+            rdFingerprintGenerator.GetTopologicalTorsionGenerator(
+                fpSize=SURROGATE_FP_SIZE,
+                includeChirality=True,
+            ),
+        )
+        if len(self.generators) != N_SURROGATE_VIEWS:
+            raise RuntimeError("surrogate fingerprint-view invariant failed")
+        empty = torch.empty(
+            (0, SURROGATE_FP_SIZE), dtype=torch.float64, device=self.device
+        )
+        self.train_views = [empty.clone() for _ in self.generators]
+        self.train_kernels = [
+            torch.empty((0, 0), dtype=torch.float64, device=self.device)
+            for _ in self.generators
+        ]
+        self.scores = torch.empty(0, dtype=torch.float64, device=self.device)
+        self.states: list[ExactTanimotoGPState | None] = [
+            None for _ in self.generators
+        ]
+        self.heldout_log_likelihood = torch.zeros(
+            N_SURROGATE_VIEWS, dtype=torch.float64, device=self.device
+        )
+        self.heldout_count = torch.zeros(
+            N_SURROGATE_VIEWS, dtype=torch.float64, device=self.device
+        )
+
+    def _fingerprint_views(self, smiles_batch: Sequence[str]) -> list[torch.Tensor]:
+        arrays = [
+            np.zeros(
+                (len(smiles_batch), SURROGATE_FP_SIZE), dtype=np.float64
+            )
+            for _ in self.generators
+        ]
+        for row, smiles in enumerate(smiles_batch):
+            molecule = Chem.MolFromSmiles(smiles)
+            if molecule is None:
+                raise RuntimeError("surrogate received an invalid canonical molecule")
+            for view_index, generator in enumerate(self.generators):
+                fingerprint = generator.GetFingerprint(molecule)
+                DataStructs.ConvertToNumpyArray(
+                    fingerprint, arrays[view_index][row]
+                )
+        return [
+            torch.from_numpy(array).to(device=self.device)
+            for array in arrays
+        ]
+
+    @staticmethod
+    def _tanimoto(left: torch.Tensor, right: torch.Tensor) -> torch.Tensor:
+        intersections = left @ right.T
+        denominator = (
+            left.sum(dim=1, keepdim=True)
+            + right.sum(dim=1).unsqueeze(0)
+            - intersections
+        )
+        return torch.where(
+            denominator > 0.0,
+            intersections / denominator.clamp_min(1.0),
+            torch.ones_like(denominator),
+        )
+
+    @staticmethod
+    def _log_predictive_density(
+        targets: torch.Tensor,
+        means: torch.Tensor,
+        variances: torch.Tensor,
+    ) -> torch.Tensor:
+        safe_variance = variances.clamp_min(1.0e-10)
+        values = -0.5 * (
+            (targets - means).square() / safe_variance
+            + torch.log(2.0 * math.pi * safe_variance)
+        )
+        # One surprising observation must not permanently eliminate a view.
+        return values.clamp(min=-20.0, max=5.0)
+
+    def _predict_view(
+        self,
+        view_index: int,
+        candidates: torch.Tensor,
+        include_noise: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        state = self.states[view_index]
+        if state is None:
+            raise RuntimeError("surrogate prediction requested before fitting")
+        similarities = self._tanimoto(candidates, self.train_views[view_index])
+        cross_covariance = state.signal_variance * similarities
+        means = state.mean + cross_covariance @ state.alpha
+        solved = torch.linalg.solve_triangular(
+            state.cholesky,
+            cross_covariance.T,
+            upper=False,
+        )
+        variances = state.signal_variance - solved.square().sum(dim=0)
+        if include_noise:
+            variances = variances + state.noise_variance
+        return means.clamp(0.0, 1.0), variances.clamp_min(1.0e-10)
+
+    def _fit(self) -> None:
+        if len(self.scores) == 0:
+            return
+        mean = self.scores.mean()
+        residual = self.scores - mean
+        empirical_std = residual.square().mean().sqrt()
+        signal_std = empirical_std.clamp(min=0.03, max=0.35)
+        noise_std = torch.maximum(
+            torch.tensor(0.01, dtype=torch.float64, device=self.device),
+            0.12 * signal_std,
+        )
+        signal_variance = signal_std.square()
+        noise_variance = noise_std.square()
+        identity = torch.eye(
+            len(self.scores), dtype=torch.float64, device=self.device
+        )
+        fitted: list[ExactTanimotoGPState] = []
+        for kernel in self.train_kernels:
+            covariance = signal_variance * kernel + noise_variance * identity
+            cholesky = torch.linalg.cholesky(covariance + 1.0e-10 * identity)
+            alpha = torch.cholesky_solve(
+                residual.unsqueeze(1), cholesky
+            ).squeeze(1)
+            fitted.append(
+                ExactTanimotoGPState(
+                    mean=mean,
+                    signal_variance=signal_variance,
+                    noise_variance=noise_variance,
+                    cholesky=cholesky,
+                    alpha=alpha,
+                )
+            )
+        self.states = fitted
+
+    def _initialize_loo_evidence(self) -> None:
+        for view_index, state in enumerate(self.states):
+            if state is None:
+                continue
+            inverse_diagonal = torch.diagonal(
+                torch.cholesky_inverse(state.cholesky)
+            ).clamp_min(1.0e-12)
+            loo_variance = inverse_diagonal.reciprocal()
+            loo_mean = self.scores - state.alpha / inverse_diagonal
+            evidence = self._log_predictive_density(
+                self.scores,
+                loo_mean.clamp(0.0, 1.0),
+                loo_variance,
+            )
+            self.heldout_log_likelihood[view_index] += evidence.sum()
+            self.heldout_count[view_index] += len(evidence)
+
+    def observe(self, smiles_batch: Sequence[str], score_batch: Sequence[float]) -> None:
+        if len(smiles_batch) != len(score_batch):
+            raise ValueError("surrogate observation cardinality mismatch")
+        if not smiles_batch:
+            return
+        with torch.inference_mode():
+            new_views = self._fingerprint_views(smiles_batch)
+            new_scores = torch.tensor(
+                score_batch, dtype=torch.float64, device=self.device
+            )
+            previous_count = len(self.scores)
+            if previous_count:
+                for view_index, view in enumerate(new_views):
+                    means, variances = self._predict_view(
+                        view_index, view, include_noise=True
+                    )
+                    evidence = self._log_predictive_density(
+                        new_scores, means, variances
+                    )
+                    self.heldout_log_likelihood[view_index] += evidence.sum()
+                    self.heldout_count[view_index] += len(evidence)
+            for view_index, new_view in enumerate(new_views):
+                old_view = self.train_views[view_index]
+                if previous_count:
+                    cross = self._tanimoto(old_view, new_view)
+                    new_kernel = self._tanimoto(new_view, new_view)
+                    old_kernel = self.train_kernels[view_index]
+                    top = torch.cat((old_kernel, cross), dim=1)
+                    bottom = torch.cat((cross.T, new_kernel), dim=1)
+                    self.train_kernels[view_index] = torch.cat(
+                        (top, bottom), dim=0
+                    )
+                    self.train_views[view_index] = torch.cat(
+                        (old_view, new_view), dim=0
+                    )
+                else:
+                    self.train_views[view_index] = new_view
+                    self.train_kernels[view_index] = self._tanimoto(
+                        new_view, new_view
+                    )
+            self.scores = torch.cat((self.scores, new_scores), dim=0)
+            self._fit()
+            if not previous_count:
+                self._initialize_loo_evidence()
+
+    def ensemble_weights(self) -> torch.Tensor:
+        mean_log_likelihood = self.heldout_log_likelihood / self.heldout_count.clamp_min(
+            1.0
+        )
+        predictive_weights = torch.softmax(
+            mean_log_likelihood - mean_log_likelihood.max(), dim=0
+        )
+        # Retain a small Bayesian model-averaging prior so no view is irreversible.
+        return 0.90 * predictive_weights + 0.10 / N_SURROGATE_VIEWS
+
+    def select_batch(
+        self,
+        candidates: Sequence[GeneratedCandidate],
+        source_membership: Sequence[set[int]],
+        batch_size: int,
+    ) -> tuple[list[GeneratedCandidate], dict[str, Any]]:
+        if len(candidates) != len(source_membership):
+            raise ValueError("candidate source-membership mismatch")
+        if len(candidates) < batch_size:
+            raise RuntimeError("surrogate terminal union is too small")
+        if any(state is None for state in self.states):
+            raise RuntimeError("surrogate acquisition requested before fitting")
+        with torch.inference_mode():
+            candidate_views = self._fingerprint_views(
+                [candidate.smiles for candidate in candidates]
+            )
+            weights = self.ensemble_weights()
+            incumbent = self.scores.max()
+            expected_improvements: list[torch.Tensor] = []
+            for view_index, view in enumerate(candidate_views):
+                means, variances = self._predict_view(
+                    view_index, view, include_noise=False
+                )
+                standard_deviation = variances.sqrt().clamp_min(1.0e-8)
+                standardized = (means - incumbent) / standard_deviation
+                cdf = 0.5 * (
+                    1.0 + torch.erf(standardized / math.sqrt(2.0))
+                )
+                density = torch.exp(-0.5 * standardized.square()) / math.sqrt(
+                    2.0 * math.pi
+                )
+                expected_improvements.append(
+                    (means - incumbent) * cdf + standard_deviation * density
+                )
+            base_acquisition = torch.stack(expected_improvements, dim=0)
+            base_acquisition = (
+                weights.unsqueeze(1) * base_acquisition.clamp_min(0.0)
+            ).sum(dim=0)
+            local_penalty = torch.ones(
+                len(candidates), dtype=torch.float64, device=self.device
+            )
+            remaining = torch.ones(
+                len(candidates), dtype=torch.bool, device=self.device
+            )
+            chosen_indices: list[int] = []
+
+            def choose(eligible_indices: Sequence[int]) -> None:
+                if not eligible_indices:
+                    return
+                index_tensor = torch.tensor(
+                    eligible_indices, dtype=torch.long, device=self.device
+                )
+                scores = base_acquisition[index_tensor] * local_penalty[index_tensor]
+                chosen = int(index_tensor[int(torch.argmax(scores).item())].item())
+                chosen_indices.append(chosen)
+                remaining[chosen] = False
+                weighted_similarity = torch.zeros(
+                    len(candidates), dtype=torch.float64, device=self.device
+                )
+                for view_index, view in enumerate(candidate_views):
+                    similarities = self._tanimoto(
+                        view, view[chosen : chosen + 1]
+                    ).squeeze(1)
+                    weighted_similarity += weights[view_index] * similarities
+                # Greedy local penalization uses the closest selected structure.
+                exclusion = (1.0 - weighted_similarity).clamp_min(0.02)
+                local_penalty.copy_(torch.minimum(local_penalty, exclusion))
+
+            # The four exploration sources retain one oracle-call path; all
+            # other calls compete globally instead of inheriting one per lane.
+            for source in EXPLORATION_SOURCE_IDS:
+                eligible = [
+                    index
+                    for index, memberships in enumerate(source_membership)
+                    if bool(remaining[index].item()) and source in memberships
+                ]
+                choose(eligible)
+            while len(chosen_indices) < batch_size:
+                eligible = torch.nonzero(remaining, as_tuple=False).flatten().tolist()
+                if not eligible:
+                    break
+                choose(eligible)
+            if len(chosen_indices) != batch_size:
+                raise RuntimeError("surrogate could not select a complete batch")
+            selected = [candidates[index] for index in chosen_indices]
+            statistics = {
+                "weights": weights.cpu().tolist(),
+                "candidate_count": len(candidates),
+                "selected_sources": [
+                    sorted(source_membership[index]) for index in chosen_indices
+                ],
+                "exploration_source_coverage": sum(
+                    any(
+                        source in source_membership[index]
+                        for index in chosen_indices
+                    )
+                    for source in EXPLORATION_SOURCE_IDS
+                ),
+                "maximum_ei": float(base_acquisition.max().item()),
+            }
+            return selected, statistics
+
+
+@dataclass
 class TreeNode:
     tokens: tuple[int, ...]
     prior: float = 1.0
@@ -607,6 +961,7 @@ class SelfiesPUCTOptimizer:
         self.model.to(self.device).eval()
         self.use_bfloat16 = torch.cuda.is_bf16_supported()
         self.posterior = PrefixValuePosterior(self.model.d_model, self.device)
+        self.surrogate = MultiFingerprintTanimotoGP(self.device)
         self.score_history: list[float] = []
         self.seen: set[str] = set()
         self.novelty_fingerprints: list[Any] = []
@@ -759,13 +1114,19 @@ class SelfiesPUCTOptimizer:
     def observe_scored(self, observations: Sequence[dict[str, Any]]) -> None:
         encoded: list[tuple[int, ...]] = []
         targets: list[tuple[float, float]] = []
+        surrogate_smiles: list[str] = []
+        surrogate_scores: list[float] = []
         for observation in observations:
             smiles = str(observation.get("canonical_smiles", observation["smiles"]))
             score = float(observation["score"])
             target = self._prequential_target(score)
             self.score_history.append(score)
-            self._add_seen(smiles)
-            token_ids = self._encode_smiles(smiles)
+            canonical = self._add_seen(smiles)
+            if canonical is None:
+                raise RuntimeError("oracle returned an invalid accepted molecule")
+            surrogate_smiles.append(canonical)
+            surrogate_scores.append(score)
+            token_ids = self._encode_smiles(canonical)
             if token_ids:
                 encoded.append(token_ids)
                 targets.append(target)
@@ -773,6 +1134,7 @@ class SelfiesPUCTOptimizer:
         for hidden, target in zip(hidden_batches, targets):
             self.posterior.update(hidden, target)
         self.posterior.refit()
+        self.surrogate.observe(surrogate_smiles, surrogate_scores)
 
     def _augmented_features(self, hidden: torch.Tensor) -> torch.Tensor:
         normalized = hidden / math.sqrt(self.model.d_model)
@@ -978,31 +1340,23 @@ class SelfiesPUCTOptimizer:
         similarities = DataStructs.BulkTanimotoSimilarity(fingerprint, references)
         return 1.0 - max(float(value) for value in similarities)
 
-    def _choose_from_pool(
-        self,
-        pool: Sequence[GeneratedCandidate],
-        source: int,
-        chosen_smiles: set[str],
-        selected_fingerprints: Sequence[Any],
-    ) -> GeneratedCandidate | None:
-        best: GeneratedCandidate | None = None
-        best_score = -float("inf")
-        for candidate in pool:
-            if candidate.smiles in chosen_smiles:
-                continue
-            novelty = self._novelty(candidate.fingerprint, selected_fingerprints)
-            if source < 6:
-                score = 0.85 * candidate.predicted_value + 0.15 * novelty
-            elif source < N_GUIDED_TREES:
-                # Two posterior-guided terminal slots explicitly reserve novelty.
-                score = 0.35 * candidate.predicted_value + 0.65 * novelty
-            else:
-                # The two untouched-prior lanes are exploration reservations.
-                score = 0.15 * candidate.prior_quality + 0.85 * novelty
-            if score > best_score:
-                best = candidate
-                best_score = score
-        return best
+    @staticmethod
+    def _terminal_union(
+        pools: Sequence[Sequence[GeneratedCandidate]],
+    ) -> tuple[list[GeneratedCandidate], list[set[int]]]:
+        union: list[GeneratedCandidate] = []
+        source_membership: list[set[int]] = []
+        index_by_smiles: dict[str, int] = {}
+        for source, pool in enumerate(pools):
+            for candidate in pool:
+                known_index = index_by_smiles.get(candidate.smiles)
+                if known_index is not None:
+                    source_membership[known_index].add(source)
+                    continue
+                index_by_smiles[candidate.smiles] = len(union)
+                union.append(candidate)
+                source_membership.append({source})
+        return union, source_membership
 
     def _prior_fill(
         self,
@@ -1099,36 +1453,33 @@ class SelfiesPUCTOptimizer:
         self.current_draws = draws
         trees, expansions = self._run_search(draws)
         pools = self._candidate_pools(trees, draws)
-        selected_by_source: dict[int, GeneratedCandidate] = {}
-        chosen_smiles: set[str] = set()
-        selected_fingerprints: list[Any] = []
-        # Select explicit exploration reservations first, then exploitative lanes.
-        lane_order = [8, 9, 6, 7, 0, 1, 2, 3, 4, 5]
-        for source in lane_order:
-            candidate = self._choose_from_pool(
-                pools[source], source, chosen_smiles, selected_fingerprints
-            )
-            if candidate is None:
-                continue
-            selected_by_source[source] = candidate
-            chosen_smiles.add(candidate.smiles)
-            selected_fingerprints.append(candidate.fingerprint)
-        missing_sources = [source for source in range(N_TREES) if source not in selected_by_source]
-        if missing_sources:
+        terminal_union, source_membership = self._terminal_union(pools)
+        if len(terminal_union) < SURROGATE_BATCH_SIZE:
+            chosen_smiles = {candidate.smiles for candidate in terminal_union}
+            selected_fingerprints = [
+                candidate.fingerprint for candidate in terminal_union
+            ]
+            needed = SURROGATE_BATCH_SIZE - len(terminal_union)
             fillers = self._prior_fill(
-                len(missing_sources), draws, chosen_smiles, selected_fingerprints
+                needed, draws, chosen_smiles, selected_fingerprints
             )
-            if len(fillers) < len(missing_sources):
+            if len(fillers) < needed:
                 fillers.extend(
                     self._constructed_fill(
-                        len(missing_sources) - len(fillers),
+                        needed - len(fillers),
                         chosen_smiles,
                         selected_fingerprints,
                     )
                 )
-            for source, candidate in zip(missing_sources, fillers):
-                selected_by_source[source] = candidate
-        batch = [selected_by_source[source].smiles for source in range(N_TREES)]
+            for candidate in fillers:
+                terminal_union.append(candidate)
+                source_membership.append({candidate.source})
+        selected, surrogate_stats = self.surrogate.select_batch(
+            terminal_union,
+            source_membership,
+            SURROGATE_BATCH_SIZE,
+        )
+        batch = [candidate.smiles for candidate in selected]
         if len(batch) != 10 or len(set(batch)) != 10:
             raise RuntimeError("internal batch cardinality invariant failed")
         for smiles in batch:
@@ -1136,11 +1487,24 @@ class SelfiesPUCTOptimizer:
             if canonical is None:
                 raise RuntimeError("a locally validated proposal became invalid")
         pool_sizes = ",".join(str(len(pool)) for pool in pools)
+        gp_weights = ",".join(
+            f"{float(weight):.3f}" for weight in surrogate_stats["weights"]
+        )
+        selected_sources = ";".join(
+            "+".join(str(source) for source in memberships)
+            for memberships in surrogate_stats["selected_sources"]
+        )
         log(
             f"round={self.round_index} expansions={expansions}/{MAX_PREFIX_EXPANSIONS} "
-            f"guided_slots=8 prior_slots=2 novelty_reserved_slots=4 "
+            f"guided_trees=8 prior_trees=2 "
+            f"exploration_source_coverage="
+            f"{surrogate_stats['exploration_source_coverage']} "
             f"posterior_labels={self.posterior.label_count} "
             f"prefix_backups={self.posterior.prefix_count} pools={pool_sizes} "
+            f"terminal_union={surrogate_stats['candidate_count']} "
+            f"gp_labels={len(self.surrogate.scores)} gp_weights={gp_weights} "
+            f"maximum_ei={surrogate_stats['maximum_ei']:.6g} "
+            f"selected_sources={selected_sources} "
             f"prior_fill_total={self.fallback_prior_count} "
             f"constructed_fill_total={self.fallback_constructed_count}"
         )
