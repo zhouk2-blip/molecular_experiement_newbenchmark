@@ -54,11 +54,15 @@ Method (InVirtuoGen family, arXiv:2509.26405 / github.com/invirtuolabs/InVirtuoG
   highest-probability compatible fragment-internal token positions.  Separator
   and paired attachment tokens never change, so the appended one-hop siblings
   are alternative terminal outcomes of the same costly trajectory rather than
-  new anchors or surrogate-steered paths.  The unchanged ensemble computes
-  uncertainty-aware expected improvement over the expanded union and greedily
-  local-penalizes similar choices before selecting the ten molecules that consume
-  oracle calls.  Thus the flow remains the proposal generator while score
-  feedback directly decides which of its generated molecules are evaluated.
+  new anchors or surrogate-steered paths.  The unchanged ensemble first selects
+  a counterfactual ten-wide *shadow batch* from original endpoints alone.  A
+  sibling may enter only beside its own shadow-selected origin, replacing a
+  lower-priority shadow member while leaving a protected baseline backbone.
+  Directly observed within-batch sibling-minus-origin rank gains update a
+  skeptical task-local posterior; one calibration pair gathers evidence and
+  additional paired lanes unlock only when the posterior conservatively supports
+  them.  Thus task-specific branch value controls branch oracle share instead of
+  allowing the expanded pool to displace the proven flow policy by default.
 * Fallback .......... if the flow cannot fill a batch, the bounded fallback is
   prior sampling from the same flow at a raised temperature; the last resort is
   attachment-typed recombination of fragments taken from the scored molecules,
@@ -131,6 +135,10 @@ MAX_FALLBACK_PASSES = 4
 MAX_RECOMBINATIONS = 400
 PRESCREEN_POOL = 64             # broad flow pool ranked before ten oracle calls
 SIBLINGS_PER_STATE = 2          # bounded alternative terminal branches per endpoint
+MIN_SHADOW_BACKBONE = 7         # original endpoints retained in every oracle batch
+MAX_SIBLING_PAIR_SLOTS = BATCH_SIZE - MIN_SHADOW_BACKBONE
+PAIR_CALIBRATION_TRIALS = 4     # direct pairs before evidence may suppress probing
+PAIR_POSTERIOR_Z = 1.2815515655446004  # one-sided 90% conservative bound
 GP_NOISE = 0.10                 # observation variance in standardized-score space
 GP_JITTER = 1e-6
 GP_FINGERPRINTS = ("ecfp", "fcfp", "rdk", "atom_pair", "torsion", "maccs")
@@ -1074,6 +1082,20 @@ class Optimizer:
         self.gp_models: Dict[str, Dict[str, Any]] = {}
         self.gp_last_weights: Dict[str, float] = {}
         self.gp_last_ei: Tuple[float, float] = (0.0, 0.0)
+        # Terminal siblings are deliberately not allowed to compete
+        # exchangeably with their original endpoints.  Each task starts from a
+        # skeptical Beta posterior over the event that a directly paired sibling
+        # outranks its own origin.  Signed within-batch rank gains provide a
+        # second guard against expanding on frequent but negligible wins.
+        self.sibling_pair_alpha = 1.0
+        self.sibling_pair_beta = 2.0
+        self.sibling_pair_trials = 0
+        self.sibling_pair_wins = 0
+        self.sibling_pair_losses = 0
+        self.sibling_pair_ties = 0
+        self.sibling_pair_gain_sum = 0.0
+        self.sibling_pair_missing = 0
+        self.pending_sibling_pairs: List[Tuple[str, str, str]] = []
         self.mol_cache: Dict[str, Any] = {}
         self.bond_cache: Dict[str, List[Any]] = {}
         self.block_cache: Dict[str, Any] = {}
@@ -1363,10 +1385,11 @@ class Optimizer:
             for kind in self.gp_log_weights:
                 self.gp_log_weights[kind] -= offset
 
-    def gp_expected_improvement(self, pool: Sequence[str]
+    def gp_expected_improvement(self, pool: Sequence[str], refit: bool = True,
+                                record_range: bool = True
                                 ) -> Tuple[Optional[np.ndarray], Optional[np.ndarray]]:
         """Likelihood-weighted EI and weighted structural similarity for a pool."""
-        models = self.fit_gp_models()
+        models = self.fit_gp_models() if refit else self.gp_models
         weights = self.gp_last_weights
         if not models or not weights or not pool:
             return None, None
@@ -1400,7 +1423,8 @@ class Optimizer:
         acquisition /= used_weight
         similarity /= used_weight
         acquisition = np.maximum(acquisition, 1e-15)
-        self.gp_last_ei = (float(acquisition.min()), float(acquisition.max()))
+        if record_range:
+            self.gp_last_ei = (float(acquisition.min()), float(acquisition.max()))
         return acquisition, similarity
 
     def prescreen(self, pool: Sequence[str]) -> List[int]:
@@ -1429,6 +1453,121 @@ class Optimizer:
             selected.append(chosen)
             available[chosen] = False
         return selected
+
+    # -- safe terminal-sibling arbitration --------------------------------
+
+    def sibling_pair_posterior(self) -> Dict[str, float]:
+        """Conservative task-local evidence for sibling-over-origin rank gain.
+
+        The Beta posterior models the probability of a positive directly
+        observed paired rank gain.  Ties contribute half an observation to each
+        side.  The signed-gain mean is separately shrunk toward zero, preventing
+        many vanishing wins from unlocking more branch lanes.
+        """
+        alpha = float(self.sibling_pair_alpha)
+        beta = float(self.sibling_pair_beta)
+        total = alpha + beta
+        mean = alpha / total
+        variance = alpha * beta / (total * total * (total + 1.0))
+        lower = max(0.0, mean - PAIR_POSTERIOR_Z * math.sqrt(max(0.0, variance)))
+        shrunk_gain = self.sibling_pair_gain_sum / (self.sibling_pair_trials + 4.0)
+        return {
+            "alpha": alpha,
+            "beta": beta,
+            "mean": mean,
+            "lower": lower,
+            "shrunk_rank_gain": shrunk_gain,
+        }
+
+    def sibling_pair_budget(self, available_origins: int) -> int:
+        """How many shadow-selected origins may receive an evaluated sibling.
+
+        One lane initially measures the causal contrast.  After calibration,
+        adverse evidence can shut ordinary branching off (with a sparse probe to
+        remain responsive), while extra lanes require a conservative positive
+        posterior and positive signed rank gain.  The hard upper bound preserves
+        ``MIN_SHADOW_BACKBONE`` original flow endpoints in every batch.
+        """
+        available = max(0, int(available_origins))
+        if available == 0:
+            return 0
+        trials = int(self.sibling_pair_trials)
+        if trials < PAIR_CALIBRATION_TRIALS:
+            return 1
+        posterior = self.sibling_pair_posterior()
+        lower = posterior["lower"]
+        gain = posterior["shrunk_rank_gain"]
+        if lower < 0.35 or gain < -0.02:
+            # Negative tasks retain only a sparse paired probe so later flow
+            # updates can overturn stale evidence without surrendering the
+            # protected baseline in every batch.
+            return 1 if (self.round % 5 == 0) else 0
+        slots = 1
+        if trials >= 6 and lower > 0.50 and gain > 0.0:
+            slots = 2
+        if trials >= 12 and lower > 0.58 and gain > 0.03:
+            slots = 3
+        return min(available, MAX_SIBLING_PAIR_SLOTS, slots)
+
+    def update_sibling_pair_posterior(self,
+                                      labeled: Sequence[Tuple[str, float]]) -> None:
+        """Update sibling credit only when both members were directly evaluated."""
+        pending = self.pending_sibling_pairs
+        self.pending_sibling_pairs = []
+        if not pending:
+            return
+        scores = {smi: float(score) for smi, score in labeled}
+        counts = collections.Counter(scores.values())
+        below: Dict[float, int] = {}
+        acc = 0
+        for value in sorted(counts):
+            below[value] = acc
+            acc += counts[value]
+        denom = float(max(1, len(scores)))
+        ranks = {
+            smi: (below[score] + 0.5 * counts[score]) / denom
+            for smi, score in scores.items()
+        }
+        completed = 0
+        source_gains: Dict[str, List[float]] = collections.defaultdict(list)
+        for origin, sibling, source in pending:
+            if origin not in ranks or sibling not in ranks:
+                self.sibling_pair_missing += 1
+                continue
+            gain = float(ranks[sibling] - ranks[origin])
+            completed += 1
+            self.sibling_pair_trials += 1
+            self.sibling_pair_gain_sum += gain
+            source_gains[source].append(gain)
+            if gain > 0.0:
+                self.sibling_pair_alpha += 1.0
+                self.sibling_pair_wins += 1
+            elif gain < 0.0:
+                self.sibling_pair_beta += 1.0
+                self.sibling_pair_losses += 1
+            else:
+                self.sibling_pair_alpha += 0.5
+                self.sibling_pair_beta += 0.5
+                self.sibling_pair_ties += 1
+        posterior = self.sibling_pair_posterior()
+        jlog({
+            "event": "sibling_pair_feedback",
+            "batch": self.batch_index,
+            "pending": len(pending),
+            "completed": completed,
+            "missing": int(self.sibling_pair_missing),
+            "trials": int(self.sibling_pair_trials),
+            "wins": int(self.sibling_pair_wins),
+            "losses": int(self.sibling_pair_losses),
+            "ties": int(self.sibling_pair_ties),
+            "source_rank_gains": {
+                source: round(float(sum(values) / len(values)), 6)
+                for source, values in sorted(source_gains.items()) if values
+            },
+            "posterior_mean": round(posterior["mean"], 6),
+            "posterior_lower": round(posterior["lower"], 6),
+            "shrunk_rank_gain": round(posterior["shrunk_rank_gain"], 6),
+        })
 
     def mol_for(self, smiles: str):
         if smiles not in self.mol_cache:
@@ -1840,9 +1979,13 @@ class Optimizer:
         st: collections.Counter = collections.Counter()
         pool: List[str] = []
         pool_sources: List[str] = []
+        # ``pool_origins`` is aligned with ``pool``.  Original flow endpoints
+        # carry ``None``; a terminal sibling carries the canonical endpoint from
+        # whose final categorical state it was branched.
+        pool_origins: List[Optional[str]] = []
         pool_set: set = set()
         pool_fps: List[Any] = []
-        sibling_queue: List[Tuple[np.ndarray, Dict[str, Any], str]] = []
+        sibling_queue: List[Tuple[np.ndarray, Dict[str, Any], str, str]] = []
         kinds: collections.Counter = collections.Counter()
         # candidates from the constrained channel that lost the clamped core are
         # deferred, not thrown away: they enter the funnel only if the broad pool
@@ -1851,7 +1994,8 @@ class Optimizer:
         deferred_used = 0
 
         def offer(smi: Optional[str], source: str, fallback: bool, cap: float,
-                  allow_seen: bool = False, sibling: bool = False) -> bool:
+                  allow_seen: bool = False, sibling: bool = False,
+                  origin: Optional[str] = None) -> bool:
             """Push one raw candidate through the local validation funnel."""
             st["raw"] += 1
             if fallback:
@@ -1889,15 +2033,16 @@ class Optimizer:
                     pool_fps.append(fp)
             pool.append(smi)
             pool_sources.append(source)
+            pool_origins.append(origin)
             pool_set.add(smi)
             if sibling:
                 st["sibling_pool"] += 1
             return True
 
         def queue_branches(branches: Sequence[np.ndarray], spec: Dict[str, Any],
-                           source: str) -> None:
+                           source: str, origin: str) -> None:
             for branch in branches:
-                sibling_queue.append((branch, dict(spec), source))
+                sibling_queue.append((branch, dict(spec), source, origin))
 
         def screen_branches(count: int) -> None:
             st["screened_out"] += int(count)
@@ -1929,7 +2074,7 @@ class Optimizer:
                 accepted = offer(smi, source, fallback,
                                  CORE_SIM_CAP if query is not None else cap)
                 if accepted:
-                    queue_branches(branches, spec, source)
+                    queue_branches(branches, spec, source, smi)
                 else:
                     screen_branches(len(branches))
             # Terminal alternatives belonging to an unexamined base row never
@@ -1968,7 +2113,7 @@ class Optimizer:
             if accepted:
                 offcore_spec = dict(origin_spec)
                 offcore_spec.pop("core_query", None)
-                queue_branches(branches, offcore_spec, "constrained_offcore")
+                queue_branches(branches, offcore_spec, "constrained_offcore", smi)
             else:
                 screen_branches(len(branches))
 
@@ -2034,7 +2179,7 @@ class Optimizer:
         # queued again or surrogate-steered during this proposal; any sibling that
         # is actually evaluated joins later feedback through the inherited path.
         protected_pool = len(pool)
-        for branch, origin_spec, base_source in sibling_queue:
+        for branch, origin_spec, base_source, origin_smi in sibling_queue:
             ids = [int(value) for value in branch if int(value) != PAD_ID]
             smi = decode_sequence(ids, self.vocab) if self.vocab is not None else None
             query = origin_spec.get("core_query")
@@ -2044,9 +2189,81 @@ class Optimizer:
                 continue
             sibling_source = "sibling_" + base_source
             fallback_sibling = base_source in FALLBACK_SOURCES
-            offer(smi, sibling_source, fallback_sibling, 1.0, sibling=True)
+            offer(smi, sibling_source, fallback_sibling, 1.0, sibling=True,
+                  origin=origin_smi)
 
-        selected = self.prescreen(pool)
+        # First make the exact counterfactual decision the successful parent
+        # would have made before terminal siblings existed.  This shadow batch
+        # is the protected baseline policy for the current task state.
+        shadow_selected = self.prescreen(pool[:protected_pool])
+        shadow_set = set(shadow_selected)
+        baseline_index = {
+            pool[index]: index for index in range(protected_pool)
+        }
+
+        # Only siblings whose own origin is present in the shadow batch are
+        # eligible: whenever a branch spends an oracle call, the same batch
+        # directly evaluates the origin needed for unconfounded rank-gain credit.
+        pair_candidates: List[Tuple[int, int]] = []
+        for index in range(protected_pool, len(pool)):
+            origin = pool_origins[index]
+            origin_index = baseline_index.get(origin) if origin is not None else None
+            if origin_index is not None and origin_index in shadow_set:
+                pair_candidates.append((index, origin_index))
+        available_origins = len({origin for _, origin in pair_candidates})
+        pair_budget = self.sibling_pair_budget(available_origins)
+        posterior_before = self.sibling_pair_posterior()
+
+        # The absolute six-GP EI remains useful for deciding *which* admissible
+        # experimental branch to pair.  It no longer decides how much of the
+        # batch branches may occupy; that share is controlled only by direct
+        # paired oracle evidence.
+        candidate_utility: Dict[int, float] = {}
+        if pair_candidates and pair_budget > 0:
+            candidate_smiles = [pool[index] for index, _ in pair_candidates]
+            acquisition, _similarity = self.gp_expected_improvement(
+                candidate_smiles, refit=False, record_range=False
+            )
+            if acquisition is not None:
+                candidate_utility = {
+                    index: float(acquisition[pos])
+                    for pos, (index, _origin) in enumerate(pair_candidates)
+                }
+        pair_candidates.sort(
+            key=lambda value: (-candidate_utility.get(value[0], 0.0),
+                               value[1], value[0])
+        )
+        chosen_pairs: List[Tuple[int, int]] = []
+        used_origins: set = set()
+        for sibling_index, origin_index in pair_candidates:
+            if len(chosen_pairs) >= pair_budget:
+                break
+            if origin_index in used_origins:
+                continue
+            chosen_pairs.append((sibling_index, origin_index))
+            used_origins.add(origin_index)
+
+        # Adding a sibling replaces the lowest-priority unpaired shadow member,
+        # never its own origin.  Because the shadow selector returns indices in
+        # greedy acquisition order, reverse order is the least damaging removal.
+        paired_origins = {origin for _sibling, origin in chosen_pairs}
+        removable = [index for index in reversed(shadow_selected)
+                     if index not in paired_origins]
+        admitted = min(len(chosen_pairs), len(removable),
+                       max(0, len(shadow_selected) - MIN_SHADOW_BACKBONE))
+        chosen_pairs = chosen_pairs[:admitted]
+        dropped = set(removable[:admitted])
+        selected = [index for index in shadow_selected if index not in dropped]
+        selected.extend(sibling for sibling, _origin in chosen_pairs)
+        if len(selected) != len(shadow_selected):  # bounded defensive fallback
+            chosen_pairs = []
+            dropped = set()
+            selected = list(shadow_selected)
+        self.pending_sibling_pairs = [
+            (pool[origin_index], pool[sibling_index], pool_sources[sibling_index])
+            for sibling_index, origin_index in chosen_pairs
+        ]
+
         emitted = [pool[index] for index in selected]
         selected_sources = [pool_sources[index] for index in selected]
         sources = collections.Counter(selected_sources)
@@ -2082,6 +2299,7 @@ class Optimizer:
         for key in sibling_fields:
             self.cum[key] += int(st[key])
         self.cum["sibling_selected"] += int(sibling_selected)
+        self.cum["sibling_pair_admitted"] += int(len(chosen_pairs))
         self.batch_index += 1
         # Keep the parent's adaptive flow-noise signal protected as well.  Local
         # collisions among appended siblings should not silently retune the next
@@ -2123,13 +2341,45 @@ class Optimizer:
             "sibling_screened": int(st["sibling_screened"]),
             "sibling_pool": int(st["sibling_pool"]),
             "sibling_selected": int(sibling_selected),
+            "shadow_batch": int(len(shadow_selected)),
+            "shadow_retained": int(sum(1 for index in selected
+                                         if index < protected_pool)),
+            "shadow_dropped": int(len(dropped)),
+            "pair_candidates": int(len(pair_candidates)),
+            "pair_candidate_origins": int(available_origins),
+            "pair_budget": int(pair_budget),
+            "pair_admitted": int(len(chosen_pairs)),
+            "pair_sources": dict(sorted(collections.Counter(
+                pool_sources[sibling] for sibling, _origin in chosen_pairs
+            ).items())),
+            "pair_posterior": {
+                "trials": int(self.sibling_pair_trials),
+                "wins": int(self.sibling_pair_wins),
+                "losses": int(self.sibling_pair_losses),
+                "ties": int(self.sibling_pair_ties),
+                "mean": round(posterior_before["mean"], 6),
+                "lower": round(posterior_before["lower"], 6),
+                "shrunk_rank_gain": round(
+                    posterior_before["shrunk_rank_gain"], 6
+                ),
+            },
+            "pair_invariant_ok": bool(
+                sibling_selected == len(chosen_pairs)
+                and len(shadow_selected) == len(emitted)
+                and sum(1 for index in selected if index < protected_pool)
+                    >= min(MIN_SHADOW_BACKBONE, len(shadow_selected))
+                and all(origin in selected for _sibling, origin in chosen_pairs)
+            ),
             "sibling_sources": {
                 key: int(value) for key, value in sorted(sources.items())
                 if key.startswith("sibling_")
             },
             "cumulative_siblings": {
                 key: int(self.cum[key]) for key in sibling_fields
-            } | {"sibling_selected": int(self.cum["sibling_selected"])},
+            } | {
+                "sibling_selected": int(self.cum["sibling_selected"]),
+                "sibling_pair_admitted": int(self.cum["sibling_pair_admitted"]),
+            },
             "sibling_invariant_ok": bool(
                 st["sibling_enumerated"]
                 == st["sibling_raw"] + st["sibling_screened"]
@@ -2163,6 +2413,10 @@ class Optimizer:
             if canon is not None:
                 smi = Chem.MolToSmiles(canon, canonical=True, isomericSmiles=True)
             labeled.append((smi, float(entry["score"])))
+
+        # Credit terminal branching only from causal same-batch comparisons.
+        # This runs before observations enter either the GP or flow updates.
+        self.update_sibling_pair_posterior(labeled)
 
         # The fitted models predate this batch, so this is honest predictive
         # evidence for choosing among complementary molecular representations.
