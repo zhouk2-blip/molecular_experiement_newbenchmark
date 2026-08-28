@@ -42,10 +42,20 @@ Method (InVirtuoGen family, arXiv:2509.26405 / github.com/invirtuolabs/InVirtuoG
 * Feedback .......... after every accepted batch the flow denoiser is fine-tuned
   with scale-free quantile-rank advantages (no raw score magnitude, no absolute
   epsilon) plus an unlabeled-corpus anchor term that keeps the generator on the
-  drug-like manifold.  A tie-fraction guard zeroes the advantage of every label
-  that is bit-identical to the modal label of a tie-saturated batch and, when
-  the history carries no above-modal molecule at all, reverts sampling to
+  drug-like manifold.  In parallel, a task-local residual path in every
+  denoiser block is trained on the *pre-update* empirical-rank condition of the
+  scored molecules.  The inherited rank update is the classifier-free null
+  branch; only the small conditional residual path receives the conditioned
+  reconstruction loss.  A tie-fraction guard zeroes the advantage of every
+  label that is bit-identical to the modal label of a tie-saturated batch and,
+  when the history carries no above-modal molecule at all, reverts sampling to
   prior-plus-length-diversity.
+* Guidance .......... after the first informative feedback update, most
+  elite/core/prior particles use classifier-free upper-quantile guidance at
+  *every* uniform-source refinement step: conditional logits minus null logits
+  change the transition distribution before a molecule is complete.  A
+  protected fraction of prior particles always follows the null pretrained
+  flow, preserving genuinely de novo support and a calibrated null branch.
 * Acquisition ....... every accepted batch also updates predictive-likelihood
   weights over complementary Tanimoto-kernel Gaussian processes (ECFP, FCFP,
   path, atom-pair, torsion, and MACCS views).  The next round decodes a broad
@@ -124,6 +134,11 @@ PRESCREEN_POOL = 64             # broad flow pool ranked before ten oracle calls
 GP_NOISE = 0.10                 # observation variance in standardized-score space
 GP_JITTER = 1e-6
 GP_FINGERPRINTS = ("ecfp", "fcfp", "rdk", "atom_pair", "torsion", "maccs")
+RANK_REPLAY_MAX = 96            # balanced task-local conditional replay
+RANK_TARGET = 0.95              # request an upper empirical-quantile trajectory
+RANK_GUIDANCE_SCALE = 1.6       # conditional-minus-null logit interpolation
+RANK_CONDITIONAL_WEIGHT = 0.75  # auxiliary residual loss beside inherited loss
+PRIOR_NULL_FRACTION = 0.25      # protected unconditional prior particles
 TOKEN_RE = re.compile(r"(\[[^\]]+\]|Br|Cl|Si|Se|se|As|@@|%\d{2}|.)")
 DUMMY_RE = re.compile(r"\[(\d+)\*\]")
 LAST_RESORT_TAILS = ("O", "N", "OC", "C(=O)O", "C(=O)N", "OCC", "S", "F",
@@ -657,7 +672,24 @@ def make_model_classes(torch):
             self.ada.bias.data.zero_()
             self.dropout = dropout
 
-        def forward(self, x, rot, c, mask):
+            # Task-local rank conditioning is deliberately a residual adapter,
+            # not a replacement for the corpus-pretrained flow block.  It is
+            # bypassed for the classifier-free null branch and during prepare,
+            # so the inherited denoiser remains the exact unconditional path.
+            # A zero-initialized up projection also makes every rank condition
+            # identical to null until genuine task feedback trains the adapter.
+            rank_width = max(32, dim // 8)
+            rng_state = torch.random.get_rng_state()
+            self.rank_norm = WeightNorm(dim)
+            self.rank_down = nn.Linear(dim, rank_width, bias=False)
+            self.rank_affine = nn.Linear(cond, 2 * rank_width)
+            self.rank_up = nn.Linear(rank_width, dim, bias=False)
+            self.rank_up.weight.data.zero_()
+            # Adapter initialization must not perturb the inherited base
+            # transformer's exact seeded parameter stream.
+            torch.random.set_rng_state(rng_state)
+
+        def forward(self, x, rot, c, mask, rank_c=None):
             b, s, d = x.shape
             shift1, scale1, gate1, shift2, scale2, gate2 = self.ada(c)[:, None].chunk(6, dim=2)
             h = self.norm1(x) * (1 + scale1) + shift1
@@ -672,7 +704,30 @@ def make_model_classes(torch):
             x = x + gate1 * F.dropout(self.proj(att), self.dropout, self.training)
             h = self.norm2(x) * (1 + scale2) + shift2
             x = x + gate2 * F.dropout(self.mlp(h), self.dropout, self.training)
+            if rank_c is not None:
+                r_shift, r_scale = self.rank_affine(rank_c)[:, None].chunk(2, dim=2)
+                r = self.rank_down(self.rank_norm(x))
+                r = F.silu(r * (1.0 + r_scale) + r_shift)
+                x = x + self.rank_up(r)
             return x
+
+    class RankEmbed(nn.Module):
+        """Continuous empirical-quantile condition, shared by all adapters."""
+
+        def __init__(self, cond: int):
+            super().__init__()
+            self.mlp = nn.Sequential(
+                nn.Linear(6, cond), nn.SiLU(), nn.Linear(cond, cond)
+            )
+
+        def forward(self, rank):
+            q = rank.float().clamp(0.0, 1.0)
+            piq = math.pi * q
+            features = torch.stack(
+                [q, q * q, torch.sin(piq), torch.cos(piq),
+                 torch.sin(2.0 * piq), torch.cos(2.0 * piq)], dim=-1
+            )
+            return self.mlp(features)
 
     class FlowNet(nn.Module):
         def __init__(self, vocab_size: int, dim: int, layers: int, heads: int,
@@ -680,6 +735,9 @@ def make_model_classes(torch):
             super().__init__()
             self.embed = nn.Embedding(vocab_size, dim)
             self.time = TimeEmbed(cond)
+            rng_state = torch.random.get_rng_state()
+            self.rank_embed = RankEmbed(cond)
+            torch.random.set_rng_state(rng_state)
             self.rotary = Rotary(dim // heads)
             self.blocks = nn.ModuleList(
                 [Block(dim, heads, cond, dropout) for _ in range(layers)]
@@ -692,13 +750,15 @@ def make_model_classes(torch):
             self.head.weight.data.zero_()
             self.head.bias.data.zero_()
 
-        def forward(self, x, t, mask):
+        def forward(self, x, t, mask, rank_condition=None):
             h = self.embed(x)
             c = F.silu(self.time(t))
+            rank_c = (F.silu(self.rank_embed(rank_condition))
+                      if rank_condition is not None else None)
             rot = self.rotary(x.shape[1], x.device, h.dtype)
             attn = mask[:, None, None, :]
             for block in self.blocks:
-                h = block(h, rot, c, attn)
+                h = block(h, rot, c, attn, rank_c)
             shift, scale = self.ada_out(c)[:, None].chunk(2, dim=2)
             h = self.norm_out(h) * (1 + scale) + shift
             return self.head(h)
@@ -999,8 +1059,22 @@ class Optimizer:
                 model.load_state_dict(state)
                 model.eval()
                 self.model = model
-                self.opt = self.torch.optim.AdamW(model.parameters(), lr=1e-4,
-                                                  betas=(0.9, 0.98), weight_decay=0.0)
+                rank_named = [(name, param) for name, param in model.named_parameters()
+                              if "rank_" in name]
+                rank_ids = {id(param) for _, param in rank_named}
+                self.rank_params = [param for _, param in rank_named]
+                self.base_params = [param for param in model.parameters()
+                                    if id(param) not in rank_ids]
+                # The inherited model keeps its original learning rate.  The
+                # zero-start residual path receives a separate, modestly faster
+                # group so it becomes behaviorally active within 300 labels.
+                self.opt = self.torch.optim.AdamW(
+                    [
+                        {"params": self.base_params, "lr": 1e-4},
+                        {"params": self.rank_params, "lr": 3e-4},
+                    ],
+                    betas=(0.9, 0.98), weight_decay=0.0,
+                )
                 anchor = np.load(os.path.join(artifact_dir, "anchor.npy"))
                 self.anchor = self.torch.from_numpy(anchor.astype(np.int64))
             except Exception as exc:        # pragma: no cover - degraded path
@@ -1008,6 +1082,10 @@ class Optimizer:
                 self.opt = None
                 self.anchor = None
                 log("run: flow model unavailable (%r); fragment recombination only" % (exc,))
+
+        if self.model is None:
+            self.rank_params = []
+            self.base_params = []
 
         self.observations: List[Observation] = []
         self.by_smiles: Dict[str, Observation] = {}
@@ -1029,6 +1107,8 @@ class Optimizer:
         self.gp_models: Dict[str, Dict[str, Any]] = {}
         self.gp_last_weights: Dict[str, float] = {}
         self.gp_last_ei: Tuple[float, float] = (0.0, 0.0)
+        self.rank_guidance_ready = False
+        self.rank_feedback_updates = 0
         self.mol_cache: Dict[str, Any] = {}
         self.bond_cache: Dict[str, List[Any]] = {}
         self.block_cache: Dict[str, Any] = {}
@@ -1557,9 +1637,11 @@ class Optimizer:
         initn = np.zeros((b, width), dtype=np.int64)
         clampn = np.zeros((b, width), dtype=bool)
         maskn = np.zeros((b, width), dtype=bool)
+        guidedn = np.zeros(b, dtype=bool)
         tstartn = np.zeros(b, dtype=np.float32)
 
         for i, spec in enumerate(specs):
+            guidedn[i] = bool(spec.get("rank_guided", False))
             length = max(12, min(width, int(spec["length"])))
             maskn[i, :length] = True
             n_data = 0
@@ -1593,6 +1675,7 @@ class Optimizer:
         x = torch.from_numpy(xn).to(dev)
         token_mask = torch.from_numpy(maskn).to(dev)
         t_start = torch.from_numpy(tstartn).to(dev)
+        guided = torch.from_numpy(guidedn).to(dev)
         clamp = torch.from_numpy(clampn).to(dev) if has_clamp else None
         init = torch.from_numpy(initn).to(dev) if has_clamp else None
 
@@ -1601,14 +1684,30 @@ class Optimizer:
         t = t_start.clone()
         use_amp = dev.type == "cuda"
         amp_dtype = torch.bfloat16 if use_amp else torch.float32
+        guide_active = bool(self.rank_guidance_ready and guidedn.any())
+        rank_target = (torch.full((b,), RANK_TARGET, device=dev,
+                                  dtype=torch.float32)
+                       if guide_active else None)
 
         # no_grad (not inference_mode): the rotary cache is populated here and is
         # reused by the fine-tuning forward, which needs ordinary autograd tensors.
         with torch.no_grad():
             for _ in range(steps):
                 with torch.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
-                    logits = self.model(x, t, token_mask)
-                logits = logits.float()
+                    null_logits = self.model(x, t, token_mask)
+                    if guide_active:
+                        conditional_logits = self.model(
+                            x, t, token_mask, rank_condition=rank_target
+                        )
+                null_logits = null_logits.float()
+                if guide_active:
+                    conditional_logits = conditional_logits.float()
+                    steered = null_logits + RANK_GUIDANCE_SCALE * (
+                        conditional_logits - null_logits
+                    )
+                    logits = torch.where(guided[:, None, None], steered, null_logits)
+                else:
+                    logits = null_logits
                 if noise > 0:
                     u = torch.rand(logits.shape, device=dev).clamp_(1e-9, 1.0 - 1e-7)
                     gum = -torch.log(-torch.log(u))
@@ -1645,6 +1744,29 @@ class Optimizer:
         total = sum(base.values())
         return {k: v / total for k, v in base.items()}
 
+    def assign_rank_guidance(self, specs: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        """Guide most flow particles while reserving null-prior support.
+
+        Elite re-noising and core-constrained particles are always eligible for
+        upper-rank guidance.  Prior particles are also guided in the majority,
+        but a deterministic ordered subset remains strictly classifier-free
+        null sampling.  The flag is carried even before the first conditional
+        update; ``_generate`` activates it only once rank feedback is trained.
+        """
+        for spec in specs:
+            spec["rank_guided"] = True
+        prior = [i for i, spec in enumerate(specs)
+                 if spec.get("source") in ("prior", "fallback")]
+        if prior:
+            protected_n = max(1, int(math.ceil(PRIOR_NULL_FRACTION * len(prior))))
+            # Source assignment already randomized the locations; taking an
+            # ordered slice avoids consuming additional RNG state merely for a
+            # routing flag, preserving exact seeded proposal construction.
+            protected = set(prior[:protected_n])
+            for index in protected:
+                specs[index]["rank_guided"] = False
+        return specs
+
     def make_specs(self, n: int, regime: str, elites: List[Observation],
                    has_core: bool, force_prior: bool) -> List[Dict[str, Any]]:
         specs: List[Dict[str, Any]] = []
@@ -1652,7 +1774,11 @@ class Optimizer:
         lengths = self.sample_length(n)
         if force_prior or regime == "blind" or not elites:
             for i in range(n):
-                specs.append({"length": int(lengths[i]), "source": "prior"})
+                specs.append({"length": int(lengths[i]), "source": "prior",
+                              "rank_guided": False})
+            # A blind/tie-saturated history carries no defensible upper-rank
+            # condition.  Preserve the inherited all-prior tie fallback even if
+            # an adapter was trained during an earlier informative phase.
             return specs
         weights = self.mixture(regime, has_core)
         keys = list(weights.keys())
@@ -1685,11 +1811,13 @@ class Optimizer:
             length = max(12, min(self.block, len(ids) + jitter))
             specs.append({"length": length, "data": ids, "keep_t": t_keep,
                           "source": "renoise"})
-        return specs
+        return self.assign_rank_guidance(specs)
 
     def prior_specs(self, n: int) -> List[Dict[str, Any]]:
         lengths = self.sample_length(n)
-        return [{"length": int(lengths[i]), "source": "fallback"} for i in range(n)]
+        specs = [{"length": int(lengths[i]), "source": "fallback"}
+                 for i in range(n)]
+        return self.assign_rank_guidance(specs)
 
     # -- batch assembly ----------------------------------------------------
 
@@ -1710,6 +1838,17 @@ class Optimizer:
         # cannot be filled with core-preserving proposals.
         deferred: List[str] = []
         deferred_used = 0
+
+        def account_guidance(specs: Sequence[Dict[str, Any]]) -> None:
+            active = bool(self.rank_guidance_ready)
+            st["rank_guided_specs"] += sum(
+                1 for spec in specs if active and spec.get("rank_guided", False)
+            )
+            st["rank_unguided_prior_specs"] += sum(
+                1 for spec in specs
+                if spec.get("source") in ("prior", "fallback")
+                and not spec.get("rank_guided", False)
+            )
 
         def offer(smi: Optional[str], source: str, fallback: bool, cap: float,
                   allow_seen: bool = False) -> None:
@@ -1772,6 +1911,7 @@ class Optimizer:
                 break
             specs = self.make_specs(self.pool_size(), regime, elites, has_core,
                                     force_prior)
+            account_guidance(specs)
             st["core_specs"] += sum(1 for s in specs if s.get("core_query") is not None)
             rows = self.generate(specs, noise=1.0 if force_prior else noise,
                                  temperature=1.0)
@@ -1794,6 +1934,7 @@ class Optimizer:
         while len(pool) < PRESCREEN_POOL and fb_passes < MAX_FALLBACK_PASSES:
             fb_passes += 1
             specs = self.prior_specs(self.pool_size())
+            account_guidance(specs)
             rows = self.generate(specs, noise=1.0, temperature=1.0 + 0.1 * fb_passes)
             if len(rows) == 0:
                 break
@@ -1863,6 +2004,8 @@ class Optimizer:
         }
         for key, value in record.items():
             self.cum[key] += value
+        self.cum["rank_guided_specs"] += st["rank_guided_specs"]
+        self.cum["rank_unguided_prior_specs"] += st["rank_unguided_prior_specs"]
         self.batch_index += 1
         self.dup_rate = (st["previously_seen"] + st["within_batch"]) / max(1, st["raw"])
         self.optimizer_seconds += time.monotonic() - t_begin
@@ -1893,6 +2036,14 @@ class Optimizer:
             "gp_weights": {k: round(v, 6)
                            for k, v in sorted(self.gp_last_weights.items())},
             "gp_ei_range": [round(v, 8) for v in self.gp_last_ei],
+            "rank_guidance_ready": bool(self.rank_guidance_ready),
+            "rank_feedback_updates": int(self.rank_feedback_updates),
+            "rank_guided_specs": int(st["rank_guided_specs"]),
+            "rank_unguided_prior_specs": int(st["rank_unguided_prior_specs"]),
+            "rank_guided_specs_cumulative": int(self.cum["rank_guided_specs"]),
+            "rank_unguided_prior_specs_cumulative": int(
+                self.cum["rank_unguided_prior_specs"]
+            ),
             "optimizer_seconds": round(self.optimizer_seconds, 2),
             "elapsed_s": round(self.elapsed(), 1),
             **record,
@@ -1971,16 +2122,59 @@ class Optimizer:
                 out.append((obs, adv))
         return out
 
+    def rank_conditioned_examples(self) -> List[Tuple[Observation, float]]:
+        """Freeze task-local empirical-rank conditions before a model update.
+
+        Every returned value is a mid-quantile computed from the real labeled
+        history available at entry.  The list is constructed once per feedback
+        batch and reused for all gradient steps, so later steps cannot relabel
+        their own training data.  Modal labels in a tie-saturated history carry
+        no condition, matching the inherited zero-advantage guard.
+        """
+        usable = [obs for obs in self.observations if obs.encodings]
+        if len(usable) < 2:
+            return []
+        counts = collections.Counter(obs.score for obs in usable)
+        if len(counts) < 2:
+            return []
+        modal_v, modal_n = counts.most_common(1)[0]
+        tie_saturated = (modal_n / len(usable)) >= 0.6
+        below: Dict[float, int] = {}
+        offset = 0
+        for value in sorted(counts):
+            below[value] = offset
+            offset += counts[value]
+        total = float(len(usable))
+        examples = [
+            (obs, (below[obs.score] + 0.5 * counts[obs.score]) / total)
+            for obs in usable
+            if not (tie_saturated and obs.score == modal_v)
+        ]
+        examples.sort(key=lambda item: (item[1], item[0].smiles))
+        if len({round(rank, 12) for _, rank in examples}) < 2:
+            return []
+        if len(examples) > RANK_REPLAY_MAX:
+            positions = np.linspace(
+                0, len(examples) - 1, RANK_REPLAY_MAX, dtype=np.int64
+            )
+            examples = [examples[int(index)] for index in positions]
+        return examples
+
     def finetune(self, degenerate: bool, batch_modal: Optional[float]) -> None:
         if self.model is None or self.opt is None:
             return
         torch = self.torch
+        # Both label transforms are frozen before the first gradient step.  The
+        # inherited advantages train the classifier-free null branch, while the
+        # full rank spectrum trains only the residual conditional path.
         weighted = self.advantages()
+        conditioned = self.rank_conditioned_examples()
         if degenerate and batch_modal is not None:
             weighted = [(o, a) for o, a in weighted if o.score > batch_modal]
         if not weighted:
             jlog({"event": "finetune", "batch": self.batch_index, "steps": 0,
-                  "reason": "zero_advantage"})
+                  "reason": "zero_advantage", "rank_conditioned": 0,
+                  "rank_guidance_ready": bool(self.rank_guidance_ready)})
             return
         weighted.sort(key=lambda pair: pair[1], reverse=True)
         weighted = weighted[:ELITE_K]
@@ -1997,9 +2191,13 @@ class Optimizer:
         amp_dtype = torch.bfloat16 if use_amp else torch.float32
         self.model.train()
         losses = 0.0
+        rank_losses = 0.0
         done = 0
+        rank_done = 0
         try:
             for _ in range(steps):
+                # Inherited null-branch update: positive empirical-rank replay
+                # plus the unchanged corpus anchor.
                 rows: List[List[int]] = []
                 w: List[float] = []
                 for obs, adv in weighted:
@@ -2048,15 +2246,76 @@ class Optimizer:
                 loss = (per_seq * weights * tw).sum() / weights.sum().clamp_min(1e-6)
                 self.opt.zero_grad(set_to_none=True)
                 loss.backward()
+
+                # Conditional branch: all available score ranks (balanced over
+                # the current history) supervise a residual path in every
+                # denoiser block.  Freeze base parameters for this backward so
+                # the additional loss cannot replace or dilute the inherited
+                # rank-imitation update above.
+                conditional_loss = None
+                if conditioned and self.rank_params:
+                    c_rows = [self.rng.choice(obs.encodings)
+                              for obs, _ in conditioned]
+                    c_rank = [rank for _, rank in conditioned]
+                    c_width = max(8, min(max(len(row) for row in c_rows), self.block))
+                    cx1 = torch.zeros((len(c_rows), c_width), dtype=torch.long)
+                    for i, row in enumerate(c_rows):
+                        segment = row[:c_width]
+                        cx1[i, :len(segment)] = torch.tensor(segment, dtype=torch.long)
+                    cx1 = cx1.to(dev)
+                    c_mask = cx1 != PAD_ID
+                    cb = int(cx1.shape[0])
+                    cu0 = torch.rand(1, device=dev)
+                    coffs = (torch.arange(1, cb + 1, device=dev,
+                                          dtype=torch.float32) / cb)
+                    ct = ((cu0 + coffs) % 1.0) * 0.98
+                    cx0 = torch.randint(self.vocab.first_content, self.vocab.size,
+                                        cx1.shape, device=dev)
+                    cxt, _ = sample_path(torch, ct, cx0, cx1)
+                    cxt = torch.where(c_mask, cxt, torch.full_like(cxt, PAD_ID))
+                    rank_tensor = torch.tensor(c_rank, dtype=torch.float32,
+                                               device=dev)
+                    for param in self.base_params:
+                        param.requires_grad_(False)
+                    try:
+                        with torch.autocast("cuda", dtype=amp_dtype,
+                                            enabled=use_amp):
+                            c_logits = self.model(
+                                cxt, ct, c_mask, rank_condition=rank_tensor
+                            )
+                        c_loss_tok = torch.nn.functional.cross_entropy(
+                            c_logits.float().transpose(1, 2), cx1, reduction="none"
+                        )
+                        c_per_seq = (
+                            (c_loss_tok * c_mask.float()).sum(dim=1)
+                            / c_mask.float().sum(dim=1).clamp_min(1.0)
+                        )
+                        conditional_loss = (c_per_seq * time_weight(torch, ct)).mean()
+                        (RANK_CONDITIONAL_WEIGHT * conditional_loss).backward()
+                    finally:
+                        for param in self.base_params:
+                            param.requires_grad_(True)
                 torch.nn.utils.clip_grad_norm_(self.model.parameters(), 1.0)
                 self.opt.step()
                 losses += float(loss.detach())
+                if conditional_loss is not None:
+                    rank_losses += float(conditional_loss.detach())
+                    rank_done += 1
                 done += 1
         except Exception as exc:             # pragma: no cover - degraded path
+            for param in self.base_params:
+                param.requires_grad_(True)
             log("run: fine-tuning failed (%r); continuing with the frozen flow" % (exc,))
         self.model.eval()
+        if rank_done > 0:
+            self.rank_guidance_ready = True
+            self.rank_feedback_updates += 1
         jlog({"event": "finetune", "batch": self.batch_index, "steps": done,
               "elites": len(weighted), "loss": round(losses / max(1, done), 4),
+              "rank_conditioned": len(conditioned), "rank_steps": rank_done,
+              "rank_loss": round(rank_losses / max(1, rank_done), 4),
+              "rank_guidance_ready": bool(self.rank_guidance_ready),
+              "rank_feedback_updates": int(self.rank_feedback_updates),
               "stagnation": self.stagnation})
 
 
