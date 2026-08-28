@@ -59,6 +59,14 @@ Method (InVirtuoGen family, arXiv:2509.26405 / github.com/invirtuolabs/InVirtuoG
   local-penalizes similar choices before selecting the ten molecules that consume
   oracle calls.  Thus the flow remains the proposal generator while score
   feedback directly decides which of its generated molecules are evaluated.
+  In parallel, an affine-standardized Bayesian change-point model over the
+  task-local score order statistics tests for a rare upper component.  The
+  component must persist across successive batches before it becomes active.
+  Only after the complete original endpoint-and-sibling union has been built,
+  the shared flow appends bounded refinements of donors in that component with
+  a connected donor core clamped and verified.  These candidates use the same
+  global denoiser, rank replay, and unchanged six-GP acquisition; there are no
+  small lineage-specific experts and no fragment-wide terminal replacement.
 * Fallback .......... if the flow cannot fill a batch, the bounded fallback is
   prior sampling from the same flow at a raised temperature; the last resort is
   attachment-typed recombination of fragments taken from the scored molecules,
@@ -78,6 +86,9 @@ Terminal branches obey the same ledger: every enumerated sibling is either
 ``sibling_raw`` (entered canonical validation) or ``sibling_screened`` (its
 protected baseline was unusable/unneeded or its inherited core was lost), and
 ``sibling_invariant_ok`` checks that partition on every batch.
+Persistent-hit refinements likewise partition into ``active_raw`` and
+``active_core_rejected``; ``active_invariant_ok`` verifies that every generated
+refinement followed exactly one of those paths.
 """
 from __future__ import annotations
 
@@ -131,6 +142,8 @@ MAX_FALLBACK_PASSES = 4
 MAX_RECOMBINATIONS = 400
 PRESCREEN_POOL = 64             # broad flow pool ranked before ten oracle calls
 SIBLINGS_PER_STATE = 2          # bounded alternative terminal branches per endpoint
+ACTIVE_REFINEMENTS = 24         # supplemental persistent-hit refinements per round
+ACTIVE_MAX_HITS = 12            # rare upper component, never another 48-wide elite set
 GP_NOISE = 0.10                 # observation variance in standardized-score space
 GP_JITTER = 1e-6
 GP_FINGERPRINTS = ("ecfp", "fcfp", "rdk", "atom_pair", "torsion", "maccs")
@@ -1079,6 +1092,15 @@ class Optimizer:
         self.block_cache: Dict[str, Any] = {}
         self._mcs_key: Tuple[str, ...] = ()
         self._mcs_query = None
+        # A change point is activated only after repeated posterior support and
+        # deactivated only after repeated contrary evidence.  This hysteresis is
+        # the persistence mechanism: a one-batch outlier cannot create or erase
+        # the supplemental hit-refinement channel.
+        self.active_component_on = False
+        self.active_support_rounds = 0
+        self.active_miss_rounds = 0
+        self.active_size = 0
+        self.active_posterior = 0.0
         self.cum: collections.Counter = collections.Counter()
         self.batch_index = 0
         self.dup_rate = 0.0
@@ -1136,6 +1158,133 @@ class Optimizer:
         counts = collections.Counter(scores)
         value, count = counts.most_common(1)[0]
         return value, count / len(scores)
+
+    @staticmethod
+    def _nig_log_marginal(values: np.ndarray) -> float:
+        """Conjugate normal/inverse-gamma marginal likelihood.
+
+        The caller standardizes the complete task-local history before any
+        segment is scored.  Therefore translation and positive rescaling of all
+        oracle labels leaves these values, and hence every posterior split
+        probability, unchanged.
+        """
+        n = int(values.size)
+        if n <= 0:
+            return -math.inf
+        mean = float(values.mean())
+        centred = values - mean
+        scatter = float(np.dot(centred, centred))
+        kappa0 = 0.25
+        alpha0 = 2.0
+        beta0 = 0.5
+        kappa_n = kappa0 + n
+        alpha_n = alpha0 + 0.5 * n
+        beta_n = (beta0 + 0.5 * scatter
+                  + 0.5 * (kappa0 * n / kappa_n) * mean * mean)
+        return (
+            math.lgamma(alpha_n) - math.lgamma(alpha0)
+            + alpha0 * math.log(beta0) - alpha_n * math.log(beta_n)
+            + 0.5 * (math.log(kappa0) - math.log(kappa_n))
+            - 0.5 * n * math.log(math.pi)
+        )
+
+    def infer_active_component(self) -> Dict[str, Any]:
+        """Bayesian upper-tail change point over task-local score order stats.
+
+        The null is one standardized score population.  Alternatives split the
+        sorted observations into a broad background and a rare upper component,
+        with a geometric prior over the upper-component size.  Exact ties are
+        never split.  A conditional-posterior median gives a robust component
+        size rather than committing to the single largest observed gap.
+        """
+        ordered = sorted(
+            (obs for obs in self.observations
+             if obs.encodings and math.isfinite(obs.score)),
+            key=lambda obs: (obs.score, obs.smiles),
+        )
+        n = len(ordered)
+        if n < 8:
+            return {"posterior": 0.0, "size": 0, "hits": []}
+        raw = np.asarray([obs.score for obs in ordered], dtype=np.float64)
+        scale = float(raw.std())
+        if not math.isfinite(scale) or scale <= 0.0:
+            return {"posterior": 0.0, "size": 0, "hits": []}
+        values = (raw - float(raw.mean())) / scale
+
+        maximum = min(ACTIVE_MAX_HITS, n // 3)
+        sizes = [
+            size for size in range(1, maximum + 1)
+            if raw[n - size - 1] < raw[n - size]
+        ]
+        if not sizes:
+            return {"posterior": 0.0, "size": 0, "hits": []}
+
+        # The upper component is explicitly rare.  This is a prior over model
+        # structure, not a raw-score cutoff; labels enter only after the affine
+        # standardization above.
+        split_prior = np.exp(-0.7 * (np.asarray(sizes, dtype=np.float64) - 1.0))
+        split_prior /= float(split_prior.sum())
+        log_null = math.log(0.8) + self._nig_log_marginal(values)
+        log_splits = np.asarray([
+            math.log(0.2) + math.log(float(prior))
+            + self._nig_log_marginal(values[:-size])
+            + self._nig_log_marginal(values[-size:])
+            for size, prior in zip(sizes, split_prior)
+        ], dtype=np.float64)
+        normalizer = max(log_null, float(log_splits.max()))
+        null_mass = math.exp(log_null - normalizer)
+        split_mass = np.exp(log_splits - normalizer)
+        total = null_mass + float(split_mass.sum())
+        posterior = float(split_mass.sum()) / max(total, 1e-300)
+        conditional = split_mass / max(float(split_mass.sum()), 1e-300)
+        cumulative = np.cumsum(conditional)
+        median_index = int(np.searchsorted(cumulative, 0.5, side="left"))
+        size = int(sizes[min(median_index, len(sizes) - 1)])
+        return {"posterior": posterior, "size": size,
+                "hits": list(reversed(ordered[-size:]))}
+
+    def persistent_active_hits(self) -> Tuple[List[Observation], Dict[str, Any]]:
+        """Update the persistent change-point state once per proposal batch."""
+        inferred = self.infer_active_component()
+        posterior = float(inferred["posterior"])
+        inferred_size = int(inferred["size"])
+        self.active_posterior = posterior
+
+        if inferred_size > 0 and posterior >= 0.60:
+            self.active_support_rounds += 1
+        else:
+            self.active_support_rounds = 0
+        if not self.active_component_on and self.active_support_rounds >= 2:
+            self.active_component_on = True
+
+        if self.active_component_on and (inferred_size == 0 or posterior < 0.25):
+            self.active_miss_rounds += 1
+        else:
+            self.active_miss_rounds = 0
+        if self.active_component_on and self.active_miss_rounds >= 2:
+            self.active_component_on = False
+            self.active_size = 0
+
+        if self.active_component_on and inferred_size > 0 and posterior >= 0.25:
+            self.active_size = inferred_size
+        if not self.active_component_on or self.active_size <= 0:
+            hits: List[Observation] = []
+        else:
+            usable = sorted(
+                (obs for obs in self.observations
+                 if obs.encodings and math.isfinite(obs.score)),
+                key=lambda obs: (obs.score, obs.smiles), reverse=True,
+            )
+            hits = usable[: min(self.active_size, ACTIVE_MAX_HITS)]
+        state = {
+            "on": bool(self.active_component_on),
+            "posterior": posterior,
+            "inferred_size": inferred_size,
+            "persistent_size": len(hits),
+            "support_rounds": int(self.active_support_rounds),
+            "miss_rounds": int(self.active_miss_rounds),
+        }
+        return hits, state
 
     # -- elite / regime logic ---------------------------------------------
 
@@ -1577,18 +1726,20 @@ class Optimizer:
 
     # -- flow sampling -----------------------------------------------------
 
-    def generate(self, specs: List[Dict[str, Any]], noise: float, temperature: float):
-        """Return baseline rows and aligned terminal siblings for one flow pass."""
+    def generate(self, specs: List[Dict[str, Any]], noise: float, temperature: float,
+                 enumerate_siblings: bool = True):
+        """Return flow rows and, when requested, aligned terminal siblings."""
         if self.model is None or self.vocab is None or not specs:
             return np.zeros((0, 0), dtype=np.int64), []
         try:
-            return self._generate(specs, noise, temperature)
+            return self._generate(specs, noise, temperature, enumerate_siblings)
         except Exception as exc:            # pragma: no cover - degraded path
             log("run: flow sampling failed (%r); falling back to recombination" % (exc,))
             self.model = None
             return np.zeros((0, 0), dtype=np.int64), []
 
-    def _generate(self, specs: List[Dict[str, Any]], noise: float, temperature: float):
+    def _generate(self, specs: List[Dict[str, Any]], noise: float, temperature: float,
+                  enumerate_siblings: bool = True):
         torch = self.torch
         F = torch.nn.functional
         b = len(specs)
@@ -1655,7 +1806,7 @@ class Optimizer:
                 with torch.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
                     logits = self.model(x, t, token_mask)
                 logits = logits.float()
-                if step == steps - 1:
+                if enumerate_siblings and step == steps - 1:
                     # These are the generator's probabilities for counterfactual
                     # outcomes of the same final categorical update.  Capture them
                     # before incidental Gumbel noise so sibling ordering reflects
@@ -1825,6 +1976,44 @@ class Optimizer:
                           "source": "renoise"})
         return specs
 
+    def active_hit_specs(self, n: int, hits: List[Observation]
+                         ) -> List[Dict[str, Any]]:
+        """Connected-core refinements whose donors are persistent active hits.
+
+        The same shared flow and the parent's existing topology-aware core
+        machinery are used.  A spec is admitted only when it carries an exact
+        donor-derived query, allowing the decoded molecule to be verified before
+        entering the acquisition pool.
+        """
+        if self.vocab is None or not hits or n <= 0:
+            return []
+        lo, hi = self.t_window()
+        specs: List[Dict[str, Any]] = []
+        attempts = 0
+        while len(specs) < n and attempts < 6 * n:
+            attempts += 1
+            donor = self.pick_parent(hits)
+            con = self._core_from_donor(hits, donor)
+            if con is None or con.get("query") is None:
+                continue
+            prompt = con["prompt"]
+            tail = con["tail"] or []
+            room = len(prompt) + len(tail) + self.rng.randint(-2, 8)
+            length = min(self.block, max(room, len(prompt) + 8))
+            spec: Dict[str, Any] = {
+                "length": length,
+                "prompt": prompt,
+                "source": "active_hit",
+                "core_query": con["query"],
+                "core_kind": con["kind"],
+                "active_donor": donor.smiles,
+            }
+            if tail:
+                spec["tail_data"] = tail
+                spec["tail_keep"] = lo + (hi - lo) * self.rng.random()
+            specs.append(spec)
+        return specs
+
     def prior_specs(self, n: int) -> List[Dict[str, Any]]:
         lengths = self.sample_length(n)
         return [{"length": int(lengths[i]), "source": "fallback"} for i in range(n)]
@@ -1834,6 +2023,7 @@ class Optimizer:
     def propose(self) -> List[str]:
         t_begin = time.monotonic()
         regime, elites = self.regime()
+        active_hits, active_state = self.persistent_active_hits()
         has_core = bool(elites) and regime in ("gated", "dense") and self.vocab is not None
         force_prior = (regime == "blind")
 
@@ -1851,27 +2041,36 @@ class Optimizer:
         deferred_used = 0
 
         def offer(smi: Optional[str], source: str, fallback: bool, cap: float,
-                  allow_seen: bool = False, sibling: bool = False) -> bool:
+                  allow_seen: bool = False, sibling: bool = False,
+                  active: bool = False) -> bool:
             """Push one raw candidate through the local validation funnel."""
             st["raw"] += 1
             if fallback:
                 st["fb_raw"] += 1
             if sibling:
                 st["sibling_raw"] += 1
+            if active:
+                st["active_raw"] += 1
             if smi is None:
                 st["invalid"] += 1
                 if sibling:
                     st["sibling_invalid"] += 1
+                if active:
+                    st["active_invalid"] += 1
                 return False
             if smi in self.seen and not allow_seen:
                 st["previously_seen"] += 1
                 if sibling:
                     st["sibling_seen"] += 1
+                if active:
+                    st["active_seen"] += 1
                 return False
             if smi in pool_set:
                 st["within_batch"] += 1
                 if sibling:
                     st["sibling_duplicate"] += 1
+                if active:
+                    st["active_duplicate"] += 1
                 return False
             if cap < 1.0 and pool_fps:
                 fp = self.fingerprint(smi)
@@ -1881,6 +2080,8 @@ class Optimizer:
                         st["near_duplicate"] += 1
                         if sibling:
                             st["sibling_duplicate"] += 1
+                        if active:
+                            st["active_duplicate"] += 1
                         return False
                     pool_fps.append(fp)
             elif cap < 1.0:
@@ -1892,6 +2093,8 @@ class Optimizer:
             pool_set.add(smi)
             if sibling:
                 st["sibling_pool"] += 1
+            if active:
+                st["active_pool"] += 1
             return True
 
         def queue_branches(branches: Sequence[np.ndarray], spec: Dict[str, Any],
@@ -2046,6 +2249,35 @@ class Optimizer:
             fallback_sibling = base_source in FALLBACK_SOURCES
             offer(smi, sibling_source, fallback_sibling, 1.0, sibling=True)
 
+        # The complete inherited endpoint-and-terminal-sibling union is fixed
+        # before the new mechanism consumes any generator randomness.  Persistent
+        # active hits then seed an additional set of connected-core refinements;
+        # core-losing outputs never enter the GP acquisition pool.
+        parent_expanded_pool = len(pool)
+        active_specs = self.active_hit_specs(ACTIVE_REFINEMENTS, active_hits)
+        st["active_specs"] = len(active_specs)
+        st["active_donors"] = len({
+            spec["active_donor"] for spec in active_specs
+        })
+        if active_specs:
+            active_rows, _ = self.generate(
+                active_specs, noise=noise, temperature=1.0,
+                enumerate_siblings=False,
+            )
+            st["active_generated"] = len(active_rows)
+            for row, spec in zip(active_rows, active_specs):
+                ids = [int(value) for value in row if int(value) != PAD_ID]
+                smi = decode_sequence(ids, self.vocab) \
+                    if self.vocab is not None else None
+                query = spec["core_query"]
+                if smi is not None and not self.core_ok(smi, query):
+                    st["active_core_rejected"] += 1
+                    st["screened_out"] += 1
+                    continue
+                if smi is not None:
+                    st["active_core_kept"] += 1
+                offer(smi, "active_hit", False, CORE_SIM_CAP, active=True)
+
         selected = self.prescreen(pool)
         emitted = [pool[index] for index in selected]
         selected_sources = [pool_sources[index] for index in selected]
@@ -2059,6 +2291,7 @@ class Optimizer:
         sibling_selected = sum(
             count for src, count in sources.items() if src.startswith("sibling_")
         )
+        active_selected = int(sources.get("active_hit", 0))
         bucket_sum = (st["invalid"] + st["within_batch"] + st["previously_seen"]
                       + st["prescreened_out"] + len(emitted))
         record = {
@@ -2082,14 +2315,24 @@ class Optimizer:
         for key in sibling_fields:
             self.cum[key] += int(st[key])
         self.cum["sibling_selected"] += int(sibling_selected)
+        active_fields = (
+            "active_specs", "active_donors", "active_generated", "active_raw",
+            "active_invalid", "active_seen", "active_duplicate",
+            "active_core_kept", "active_core_rejected", "active_pool",
+        )
+        for key in active_fields:
+            self.cum[key] += int(st[key])
+        self.cum["active_selected"] += active_selected
         self.batch_index += 1
         # Keep the parent's adaptive flow-noise signal protected as well.  Local
-        # collisions among appended siblings should not silently retune the next
-        # uniform-source pass; only their oracle labels may influence later flow.
-        baseline_raw = st["raw"] - st["sibling_raw"]
+        # collisions among appended siblings or active refinements should not
+        # silently retune the next uniform-source pass; only their oracle labels
+        # may influence later flow through the inherited global replay.
+        baseline_raw = st["raw"] - st["sibling_raw"] - st["active_raw"]
         baseline_duplicates = (
-            st["previously_seen"] - st["sibling_seen"]
+            st["previously_seen"] - st["sibling_seen"] - st["active_seen"]
             + st["within_batch"] - st["sibling_duplicate"]
+            - st["active_duplicate"]
         )
         self.dup_rate = baseline_duplicates / max(1, baseline_raw)
         self.optimizer_seconds += time.monotonic() - t_begin
@@ -2113,6 +2356,7 @@ class Optimizer:
             "near_duplicate": int(st["near_duplicate"]),
             "emitted_fallback": int(fb_emitted),
             "protected_pool": int(protected_pool),
+            "parent_expanded_pool": int(parent_expanded_pool),
             "expanded_pool": int(len(pool)),
             "sibling_enumerated": int(st["sibling_enumerated"]),
             "sibling_raw": int(st["sibling_raw"]),
@@ -2133,6 +2377,35 @@ class Optimizer:
             "sibling_invariant_ok": bool(
                 st["sibling_enumerated"]
                 == st["sibling_raw"] + st["sibling_screened"]
+            ),
+            "active_component": {
+                "on": bool(active_state["on"]),
+                "posterior": round(float(active_state["posterior"]), 6),
+                "inferred_size": int(active_state["inferred_size"]),
+                "persistent_size": int(active_state["persistent_size"]),
+                "support_rounds": int(active_state["support_rounds"]),
+                "miss_rounds": int(active_state["miss_rounds"]),
+            },
+            "active_specs": int(st["active_specs"]),
+            "active_donors": int(st["active_donors"]),
+            "active_core_kinds": dict(sorted(collections.Counter(
+                spec["core_kind"] for spec in active_specs
+            ).items())),
+            "active_generated": int(st["active_generated"]),
+            "active_raw": int(st["active_raw"]),
+            "active_invalid": int(st["active_invalid"]),
+            "active_seen": int(st["active_seen"]),
+            "active_duplicate": int(st["active_duplicate"]),
+            "active_core_kept": int(st["active_core_kept"]),
+            "active_core_rejected": int(st["active_core_rejected"]),
+            "active_pool": int(st["active_pool"]),
+            "active_selected": int(active_selected),
+            "cumulative_active": {
+                key: int(self.cum[key]) for key in active_fields
+            } | {"active_selected": int(self.cum["active_selected"])},
+            "active_invariant_ok": bool(
+                st["active_generated"]
+                == st["active_raw"] + st["active_core_rejected"]
             ),
             "invariant_ok": bool(bucket_sum == st["raw"]),
             "prescreen_pool": int(len(pool)),
