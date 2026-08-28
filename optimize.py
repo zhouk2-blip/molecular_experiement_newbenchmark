@@ -55,6 +55,26 @@ MIN_TERMINAL_TOKENS = 5
 ROLLOUTS_PER_TREE = 24
 ROLLOUT_TOP_P = 0.995
 
+SOURCE_EXPLOIT = "exploit"
+SOURCE_NOVELTY = "novelty"
+SOURCE_PRIOR = "prior"
+SOURCE_CATEGORIES = (SOURCE_EXPLOIT, SOURCE_NOVELTY, SOURCE_PRIOR)
+SOURCE_LANES = {
+    SOURCE_EXPLOIT: tuple(range(0, 6)),
+    SOURCE_NOVELTY: tuple(range(6, N_GUIDED_TREES)),
+    SOURCE_PRIOR: tuple(range(N_GUIDED_TREES, N_TREES)),
+}
+BASELINE_SOURCE_QUOTA = {
+    SOURCE_EXPLOIT: 6,
+    SOURCE_NOVELTY: 2,
+    SOURCE_PRIOR: 2,
+}
+PROTECTED_SOURCE_QUOTA = {
+    SOURCE_EXPLOIT: 4,
+    SOURCE_NOVELTY: 1,
+    SOURCE_PRIOR: 1,
+}
+
 
 def log(message: str) -> None:
     print(message, file=sys.stderr, flush=True)
@@ -616,6 +636,7 @@ class SelfiesPUCTOptimizer:
         self.seed = int(seed)
         self.round_index = 0
         self.numpy_rng = np.random.default_rng(seed + 101)
+        self.allocation_rng = np.random.default_rng(seed + 409)
         self.posterior_rng = torch.Generator(device=self.device)
         self.posterior_rng.manual_seed(seed + 211)
         self.cuda_rng = torch.Generator(device=self.device)
@@ -625,6 +646,23 @@ class SelfiesPUCTOptimizer:
         self.current_draws: torch.Tensor | None = None
         self.fallback_prior_count = 0
         self.fallback_constructed_count = 0
+        self.pending_source_by_smiles: dict[str, str] = {}
+        self.source_observations = {category: 0 for category in SOURCE_CATEGORIES}
+        self.source_upper_tail_total = {
+            category: 0.0 for category in SOURCE_CATEGORIES
+        }
+        self.source_incumbent_total = {
+            category: 0 for category in SOURCE_CATEGORIES
+        }
+        # Separate posteriors retain a dense upper-tail signal without allowing
+        # it to erase the rarer, objective-aligned incumbent-improvement signal.
+        self.source_tail_alpha = {category: 1.0 for category in SOURCE_CATEGORIES}
+        self.source_tail_beta = {category: 1.0 for category in SOURCE_CATEGORIES}
+        self.source_gain_alpha = {category: 0.5 for category in SOURCE_CATEGORIES}
+        self.source_gain_beta = {category: 4.5 for category in SOURCE_CATEGORIES}
+        self.cumulative_source_selected = {
+            category: 0 for category in SOURCE_CATEGORIES
+        }
 
     def _encode_smiles(self, smiles: str) -> tuple[int, ...] | None:
         tokens = smiles_to_selfies_tokens(smiles)
@@ -746,23 +784,84 @@ class SelfiesPUCTOptimizer:
             _, hidden = self.model(inputs, padding_mask)
         return [hidden[row, 1 : length + 1].float() for row, length in enumerate(lengths)]
 
-    def _prequential_target(self, score: float) -> tuple[float, float]:
-        if not self.score_history:
+    @staticmethod
+    def _target_against_history(
+        score: float, history_values: Sequence[float]
+    ) -> tuple[float, float]:
+        if len(history_values) == 0:
             return 0.5, 0.5
-        history = np.asarray(self.score_history, dtype=float)
+        history = np.asarray(history_values, dtype=float)
         less = float(np.sum(history < score))
         tied = float(np.sum(history == score))
         rank = (less + 0.5 * tied) / len(history)
         improvement = float(score > float(np.max(history)) + 1.0e-12)
         return float(rank), improvement
 
+    def _prequential_target(self, score: float) -> tuple[float, float]:
+        return self._target_against_history(score, self.score_history)
+
+    @staticmethod
+    def _source_category(source: int) -> str:
+        if source < 6:
+            return SOURCE_EXPLOIT
+        if source < N_GUIDED_TREES:
+            return SOURCE_NOVELTY
+        return SOURCE_PRIOR
+
+    def _update_source_credit(
+        self, category: str, target: tuple[float, float]
+    ) -> None:
+        rank, improvement = target
+        upper_tail = min(1.0, max(0.0, (rank - 0.75) / 0.25))
+        self.source_tail_alpha[category] += upper_tail
+        self.source_tail_beta[category] += 1.0 - upper_tail
+        self.source_gain_alpha[category] += improvement
+        self.source_gain_beta[category] += 1.0 - improvement
+        self.source_observations[category] += 1
+        self.source_upper_tail_total[category] += upper_tail
+        self.source_incumbent_total[category] += int(improvement)
+
+    def _source_allocation(self) -> dict[str, int]:
+        if sum(self.source_observations.values()) == 0:
+            return dict(BASELINE_SOURCE_QUOTA)
+        allocation = dict(PROTECTED_SOURCE_QUOTA)
+        adaptive_slots = N_TREES - sum(allocation.values())
+        for _ in range(adaptive_slots):
+            utilities: dict[str, float] = {}
+            for category in SOURCE_CATEGORIES:
+                tail_draw = float(
+                    self.allocation_rng.beta(
+                        self.source_tail_alpha[category],
+                        self.source_tail_beta[category],
+                    )
+                )
+                gain_draw = float(
+                    self.allocation_rng.beta(
+                        self.source_gain_alpha[category],
+                        self.source_gain_beta[category],
+                    )
+                )
+                utilities[category] = 0.8 * tail_draw + 0.2 * gain_draw
+            winner = max(SOURCE_CATEGORIES, key=lambda item: utilities[item])
+            allocation[winner] += 1
+        return allocation
+
     def observe_scored(self, observations: Sequence[dict[str, Any]]) -> None:
         encoded: list[tuple[int, ...]] = []
         targets: list[tuple[float, float]] = []
+        pending_sources = self.pending_source_by_smiles
+        self.pending_source_by_smiles = {}
+        pre_batch_history = tuple(self.score_history)
         for observation in observations:
             smiles = str(observation.get("canonical_smiles", observation["smiles"]))
             score = float(observation["score"])
             target = self._prequential_target(score)
+            category = pending_sources.get(smiles)
+            if category is None:
+                category = pending_sources.get(str(observation["smiles"]))
+            if category is not None:
+                source_target = self._target_against_history(score, pre_batch_history)
+                self._update_source_credit(category, source_target)
             self.score_history.append(score)
             self._add_seen(smiles)
             token_ids = self._encode_smiles(smiles)
@@ -990,19 +1089,94 @@ class SelfiesPUCTOptimizer:
         for candidate in pool:
             if candidate.smiles in chosen_smiles:
                 continue
-            novelty = self._novelty(candidate.fingerprint, selected_fingerprints)
-            if source < 6:
-                score = 0.85 * candidate.predicted_value + 0.15 * novelty
-            elif source < N_GUIDED_TREES:
-                # Two posterior-guided terminal slots explicitly reserve novelty.
-                score = 0.35 * candidate.predicted_value + 0.65 * novelty
-            else:
-                # The two untouched-prior lanes are exploration reservations.
-                score = 0.15 * candidate.prior_quality + 0.85 * novelty
+            score = self._candidate_utility(candidate, source, selected_fingerprints)
             if score > best_score:
                 best = candidate
                 best_score = score
         return best
+
+    def _candidate_utility(
+        self,
+        candidate: GeneratedCandidate,
+        source: int,
+        selected_fingerprints: Sequence[Any],
+    ) -> float:
+        novelty = self._novelty(candidate.fingerprint, selected_fingerprints)
+        if source < 6:
+            return 0.85 * candidate.predicted_value + 0.15 * novelty
+        if source < N_GUIDED_TREES:
+            return 0.35 * candidate.predicted_value + 0.65 * novelty
+        return 0.15 * candidate.prior_quality + 0.85 * novelty
+
+    def _choose_from_sources(
+        self,
+        pools: Sequence[Sequence[GeneratedCandidate]],
+        sources: Sequence[int],
+        chosen_smiles: set[str],
+        selected_fingerprints: Sequence[Any],
+    ) -> GeneratedCandidate | None:
+        best: GeneratedCandidate | None = None
+        best_score = -float("inf")
+        for source in sources:
+            for candidate in pools[source]:
+                if candidate.smiles in chosen_smiles:
+                    continue
+                score = self._candidate_utility(
+                    candidate, source, selected_fingerprints
+                )
+                if score > best_score:
+                    best = candidate
+                    best_score = score
+        return best
+
+    def _adaptive_portfolio(
+        self,
+        pools: Sequence[Sequence[GeneratedCandidate]],
+        allocation: dict[str, int],
+        chosen_smiles: set[str],
+        selected_fingerprints: list[Any],
+    ) -> list[GeneratedCandidate]:
+        remaining = dict(allocation)
+        category_order: list[str] = []
+        # Preserve explicit exploration before its similarity is measured
+        # against the task-adaptive exploitative portion of the batch.
+        for category in (SOURCE_PRIOR, SOURCE_NOVELTY):
+            if remaining[category] > 0:
+                category_order.append(category)
+                remaining[category] -= 1
+        while any(value > 0 for value in remaining.values()):
+            for category in SOURCE_CATEGORIES:
+                if remaining[category] > 0:
+                    category_order.append(category)
+                    remaining[category] -= 1
+
+        selected: list[GeneratedCandidate] = []
+        for category in category_order:
+            candidate = self._choose_from_sources(
+                pools,
+                SOURCE_LANES[category],
+                chosen_smiles,
+                selected_fingerprints,
+            )
+            if candidate is None:
+                continue
+            selected.append(candidate)
+            chosen_smiles.add(candidate.smiles)
+            selected_fingerprints.append(candidate.fingerprint)
+
+        # Sparse categories relinquish only the unfillable part of their quota;
+        # the normal tree-native union gets first chance to repair it.
+        all_sources = tuple(range(N_TREES))
+        while len(selected) < N_TREES:
+            candidate = self._choose_from_sources(
+                pools, all_sources, chosen_smiles, selected_fingerprints
+            )
+            if candidate is None:
+                break
+            selected.append(candidate)
+            chosen_smiles.add(candidate.smiles)
+            selected_fingerprints.append(candidate.fingerprint)
+        return selected
 
     def _prior_fill(
         self,
@@ -1099,46 +1273,134 @@ class SelfiesPUCTOptimizer:
         self.current_draws = draws
         trees, expansions = self._run_search(draws)
         pools = self._candidate_pools(trees, draws)
-        selected_by_source: dict[int, GeneratedCandidate] = {}
+        allocation = self._source_allocation()
         chosen_smiles: set[str] = set()
         selected_fingerprints: list[Any] = []
-        # Select explicit exploration reservations first, then exploitative lanes.
-        lane_order = [8, 9, 6, 7, 0, 1, 2, 3, 4, 5]
-        for source in lane_order:
-            candidate = self._choose_from_pool(
-                pools[source], source, chosen_smiles, selected_fingerprints
+        adaptive = sum(self.source_observations.values()) > 0
+        if adaptive:
+            selected = self._adaptive_portfolio(
+                pools, allocation, chosen_smiles, selected_fingerprints
             )
-            if candidate is None:
-                continue
-            selected_by_source[source] = candidate
-            chosen_smiles.add(candidate.smiles)
-            selected_fingerprints.append(candidate.fingerprint)
-        missing_sources = [source for source in range(N_TREES) if source not in selected_by_source]
-        if missing_sources:
+        else:
+            # Before source-attributed feedback exists, reproduce the parent's
+            # one-terminal-per-lane portfolio exactly.
+            selected_by_source: dict[int, GeneratedCandidate] = {}
+            lane_order = [8, 9, 6, 7, 0, 1, 2, 3, 4, 5]
+            for source in lane_order:
+                candidate = self._choose_from_pool(
+                    pools[source], source, chosen_smiles, selected_fingerprints
+                )
+                if candidate is None:
+                    continue
+                selected_by_source[source] = candidate
+                chosen_smiles.add(candidate.smiles)
+                selected_fingerprints.append(candidate.fingerprint)
+            missing_sources = [
+                source
+                for source in range(N_TREES)
+                if source not in selected_by_source
+            ]
+            if missing_sources:
+                fillers = self._prior_fill(
+                    len(missing_sources), draws, chosen_smiles, selected_fingerprints
+                )
+                if len(fillers) < len(missing_sources):
+                    fillers.extend(
+                        self._constructed_fill(
+                            len(missing_sources) - len(fillers),
+                            chosen_smiles,
+                            selected_fingerprints,
+                        )
+                    )
+                for source, candidate in zip(missing_sources, fillers):
+                    selected_by_source[source] = candidate
+            selected = [selected_by_source[source] for source in range(N_TREES)]
+
+        if len(selected) < N_TREES:
             fillers = self._prior_fill(
-                len(missing_sources), draws, chosen_smiles, selected_fingerprints
+                N_TREES - len(selected),
+                draws,
+                chosen_smiles,
+                selected_fingerprints,
             )
-            if len(fillers) < len(missing_sources):
-                fillers.extend(
+            selected.extend(fillers)
+            if len(selected) < N_TREES:
+                selected.extend(
                     self._constructed_fill(
-                        len(missing_sources) - len(fillers),
+                        N_TREES - len(selected),
                         chosen_smiles,
                         selected_fingerprints,
                     )
                 )
-            for source, candidate in zip(missing_sources, fillers):
-                selected_by_source[source] = candidate
-        batch = [selected_by_source[source].smiles for source in range(N_TREES)]
+        if adaptive:
+            selected.sort(key=lambda candidate: candidate.source)
+        batch = [candidate.smiles for candidate in selected]
         if len(batch) != 10 or len(set(batch)) != 10:
             raise RuntimeError("internal batch cardinality invariant failed")
-        for smiles in batch:
-            canonical = self._add_seen(smiles)
+        pending_sources: dict[str, str] = {}
+        source_selected = {category: 0 for category in SOURCE_CATEGORIES}
+        for candidate in selected:
+            canonical = self._add_seen(candidate.smiles)
             if canonical is None:
                 raise RuntimeError("a locally validated proposal became invalid")
+            category = self._source_category(candidate.source)
+            pending_sources[canonical] = category
+            source_selected[category] += 1
+            self.cumulative_source_selected[category] += 1
+        self.pending_source_by_smiles = pending_sources
         pool_sizes = ",".join(str(len(pool)) for pool in pools)
+        allocation_stats = ",".join(
+            f"{category}:{allocation[category]}" for category in SOURCE_CATEGORIES
+        )
+        selected_stats = ",".join(
+            f"{category}:{source_selected[category]}"
+            for category in SOURCE_CATEGORIES
+        )
+        cumulative_stats = ",".join(
+            f"{category}:{self.cumulative_source_selected[category]}"
+            for category in SOURCE_CATEGORIES
+        )
+        feedback_stats = ",".join(
+            f"{category}:{self.source_observations[category]}"
+            for category in SOURCE_CATEGORIES
+        )
+        incumbent_stats = ",".join(
+            f"{category}:{self.source_incumbent_total[category]}"
+            for category in SOURCE_CATEGORIES
+        )
+        upper_tail_stats = ",".join(
+            f"{category}:{self.source_upper_tail_total[category]:.2f}"
+            for category in SOURCE_CATEGORIES
+        )
+        tail_posterior_stats = ",".join(
+            f"{category}:{self.source_tail_alpha[category]:.2f}/"
+            f"{self.source_tail_beta[category]:.2f}"
+            for category in SOURCE_CATEGORIES
+        )
+        gain_posterior_stats = ",".join(
+            f"{category}:{self.source_gain_alpha[category]:.2f}/"
+            f"{self.source_gain_beta[category]:.2f}"
+            for category in SOURCE_CATEGORIES
+        )
+        guided_selected = (
+            source_selected[SOURCE_EXPLOIT] + source_selected[SOURCE_NOVELTY]
+        )
+        novelty_reserved_selected = (
+            source_selected[SOURCE_NOVELTY] + source_selected[SOURCE_PRIOR]
+        )
         log(
             f"round={self.round_index} expansions={expansions}/{MAX_PREFIX_EXPANSIONS} "
-            f"guided_slots=8 prior_slots=2 novelty_reserved_slots=4 "
+            f"guided_slots={guided_selected} "
+            f"prior_slots={source_selected[SOURCE_PRIOR]} "
+            f"novelty_reserved_slots={novelty_reserved_selected} "
+            f"guided_trees=8 prior_trees=2 allocation_mode="
+            f"{'adaptive' if adaptive else 'fixed'} "
+            f"source_quota={allocation_stats} source_selected={selected_stats} "
+            f"source_selected_total={cumulative_stats} "
+            f"source_feedback={feedback_stats} source_incumbents={incumbent_stats} "
+            f"source_upper_tail={upper_tail_stats} "
+            f"tail_posterior={tail_posterior_stats} "
+            f"gain_posterior={gain_posterior_stats} "
             f"posterior_labels={self.posterior.label_count} "
             f"prefix_backups={self.posterior.prefix_count} pools={pool_sizes} "
             f"prior_fill_total={self.fallback_prior_count} "
