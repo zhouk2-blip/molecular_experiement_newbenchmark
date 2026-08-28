@@ -45,12 +45,45 @@ MAX_HEAVY_ATOMS = 40
 QLOGEI_MC_SAMPLES = 64
 QLOGEI_RELU_TAU = 0.01
 QLOGEI_TIE_TOL = 0.02
+LOCAL_GATE_NEIGHBORS = 24
 
 MORGAN_GENERATOR = rdFingerprintGenerator.GetMorganGenerator(
     radius=2,
     fpSize=FINGERPRINT_SIZE,
     includeChirality=True,
 )
+FINGERPRINT_VIEW_NAMES = (
+    "morgan_radius_2",
+    "morgan_radius_3",
+    "feature_morgan_radius_2",
+    "rdkit_path",
+    "atom_pair",
+)
+FINGERPRINT_GENERATORS = (
+    MORGAN_GENERATOR,
+    rdFingerprintGenerator.GetMorganGenerator(
+        radius=3,
+        fpSize=FINGERPRINT_SIZE,
+        includeChirality=True,
+    ),
+    rdFingerprintGenerator.GetMorganGenerator(
+        radius=2,
+        fpSize=FINGERPRINT_SIZE,
+        includeChirality=True,
+        atomInvariantsGenerator=(
+            rdFingerprintGenerator.GetMorganFeatureAtomInvGen()
+        ),
+    ),
+    rdFingerprintGenerator.GetRDKitFPGenerator(
+        maxPath=7,
+        fpSize=FINGERPRINT_SIZE,
+    ),
+    rdFingerprintGenerator.GetAtomPairGenerator(
+        fpSize=FINGERPRINT_SIZE,
+        includeChirality=True,
+    ),
+)
+PRIMARY_FINGERPRINT_VIEW = 0
 
 
 def diagnostic(message: str) -> None:
@@ -434,11 +467,18 @@ def parse_molecule(
     return canonical, molecule
 
 
-def fingerprint(molecule: Chem.Mol) -> np.ndarray:
-    # The task-local COWBOYS surrogate uses hashed Morgan counts rather than
-    # bits so repeated local environments remain visible to the exact GP.
-    values = MORGAN_GENERATOR.GetCountFingerprintAsNumPy(molecule)
-    return np.asarray(values, dtype=np.float64)
+def fingerprint_views(molecule: Chem.Mol) -> np.ndarray:
+    """Complementary count fingerprints for locally gated Tanimoto GPs."""
+
+    return np.stack(
+        [
+            np.asarray(
+                generator.GetCountFingerprintAsNumPy(molecule),
+                dtype=np.float64,
+            )
+            for generator in FINGERPRINT_GENERATORS
+        ]
+    )
 
 
 def fingerprint_similarity(left: np.ndarray, right: np.ndarray) -> float:
@@ -486,9 +526,10 @@ def tanimoto_kernel(left: Tensor, right: Tensor) -> Tensor:
 
 
 class TanimotoGP:
-    """Exact task-local GP over hashed Morgan-count fingerprints."""
+    """One exact task-local GP in a complementary fingerprint view."""
 
-    def __init__(self) -> None:
+    def __init__(self, view_name: str) -> None:
+        self.view_name = view_name
         self.device = torch.device("cpu")
         self.train_x = torch.empty(0, FINGERPRINT_SIZE, dtype=torch.float64)
         self.cholesky = torch.empty(0, 0, dtype=torch.float64)
@@ -497,6 +538,7 @@ class TanimotoGP:
         self.target_mean = 0.0
         self.target_scale = 1.0
         self.best_standardized = 0.0
+        self.loo_log_likelihood = np.empty(0, dtype=np.float64)
 
     @classmethod
     def fit(
@@ -504,8 +546,9 @@ class TanimotoGP:
         features: np.ndarray,
         targets: np.ndarray,
         device: torch.device,
+        view_name: str,
     ) -> "TanimotoGP":
-        result = cls()
+        result = cls(view_name)
         result.device = device
         result.train_x = torch.as_tensor(
             features, dtype=torch.float64, device=device
@@ -548,13 +591,28 @@ class TanimotoGP:
         if best is None:
             raise RuntimeError("Tanimoto GP covariance was not positive definite")
         _, result.noise, result.cholesky, result.alpha = best
+        precision_diagonal = torch.diagonal(
+            torch.cholesky_inverse(result.cholesky)
+        ).clamp_min(1.0e-12)
+        loo_variance = precision_diagonal.reciprocal()
+        loo_residual = result.alpha.squeeze(1) / precision_diagonal
+        result.loo_log_likelihood = (
+            -0.5
+            * (
+                loo_residual.square() / loo_variance
+                + torch.log(2.0 * math.pi * loo_variance)
+            )
+        ).detach().cpu().numpy()
         diagnostic(
-            f"tanimoto_gp labels={len(targets)} noise={result.noise:.4f} "
+            f"tanimoto_gp view={view_name} labels={len(targets)} "
+            f"noise={result.noise:.4f} "
             f"best={float(targets.max()):.6f}"
         )
         return result
 
-    def predict(self, features: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    def predict_joint(
+        self, features: np.ndarray
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         query = torch.as_tensor(features, dtype=torch.float64, device=self.device)
         cross = tanimoto_kernel(query, self.train_x)
         mean = (cross @ self.alpha).squeeze(1)
@@ -568,11 +626,15 @@ class TanimotoGP:
         covariance = covariance - torch.diag(old_diagonal) + torch.diag(
             safe_diagonal
         )
-        return mean.detach().cpu().numpy(), covariance.detach().cpu().numpy()
+        return (
+            mean.detach().cpu().numpy(),
+            covariance.detach().cpu().numpy(),
+            cross.detach().cpu().numpy(),
+        )
 
-    def predict_marginals(
+    def predict_marginals_with_similarity(
         self, features: np.ndarray
-    ) -> tuple[np.ndarray, np.ndarray]:
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         query = torch.as_tensor(features, dtype=torch.float64, device=self.device)
         cross = tanimoto_kernel(query, self.train_x)
         mean = (cross @ self.alpha).squeeze(1)
@@ -580,7 +642,160 @@ class TanimotoGP:
             self.cholesky, cross.T, upper=False
         )
         variance = (1.0 - solved.square().sum(dim=0)).clamp_min(1.0e-9)
-        return mean.detach().cpu().numpy(), variance.detach().cpu().numpy()
+        return (
+            mean.detach().cpu().numpy(),
+            variance.detach().cpu().numpy(),
+            cross.detach().cpu().numpy(),
+        )
+
+    def predict_marginals(
+        self, features: np.ndarray
+    ) -> tuple[np.ndarray, np.ndarray]:
+        means, variances, _ = self.predict_marginals_with_similarity(features)
+        return means, variances
+
+    def predictive_log_likelihood(
+        self, features: np.ndarray, targets: np.ndarray
+    ) -> np.ndarray:
+        """Score newly returned labels under the preceding GP posterior."""
+
+        means, variances = self.predict_marginals(features)
+        standardized = (targets - self.target_mean) / self.target_scale
+        observation_variance = np.maximum(variances + self.noise, 1.0e-9)
+        residual = standardized - means
+        return -0.5 * (
+            residual * residual / observation_variance
+            + np.log(2.0 * math.pi * observation_variance)
+        )
+
+
+class LocalTanimotoMixture:
+    """Prequential, candidate-local mixture of complementary Tanimoto GPs."""
+
+    def __init__(
+        self,
+        models: list[TanimotoGP],
+        calibration_log_weights: np.ndarray,
+        prequential_count: int,
+    ) -> None:
+        self.models = models
+        self.calibration_log_weights = calibration_log_weights
+        self.prequential_count = int(prequential_count)
+        self.best_standardized = models[0].best_standardized
+
+    @classmethod
+    def fit(
+        cls,
+        features: np.ndarray,
+        targets: np.ndarray,
+        device: torch.device,
+        prequential_scores: np.ndarray,
+    ) -> "LocalTanimotoMixture":
+        if features.ndim != 3 or features.shape[1] != len(
+            FINGERPRINT_VIEW_NAMES
+        ):
+            raise ValueError("multi-fingerprint training tensor has wrong shape")
+        models = [
+            TanimotoGP.fit(
+                features[:, view, :],
+                targets,
+                device,
+                view_name,
+            )
+            for view, view_name in enumerate(FINGERPRINT_VIEW_NAMES)
+        ]
+        scores = np.asarray(prequential_scores, dtype=np.float64).copy()
+        if scores.shape != (len(targets), len(models)):
+            raise ValueError("prequential score matrix has wrong shape")
+        prequential_count = int(np.isfinite(scores).all(axis=1).sum())
+        for view, model in enumerate(models):
+            missing = ~np.isfinite(scores[:, view])
+            scores[missing, view] = model.loo_log_likelihood[missing]
+
+        # Bounded proper-score evidence prevents one surprising label from
+        # globally eliminating a structural view. Each observation instead
+        # contributes relative evidence that can be retrieved in its local
+        # candidate neighborhood.
+        scores = np.clip(scores, -30.0, 5.0)
+        calibration_log_weights = scores - logsumexp(
+            scores, axis=1, keepdims=True
+        )
+        return cls(models, calibration_log_weights, prequential_count)
+
+    def prequential_log_scores(
+        self, features: np.ndarray, targets: np.ndarray
+    ) -> np.ndarray:
+        return np.stack(
+            [
+                model.predictive_log_likelihood(
+                    features[:, view, :], targets
+                )
+                for view, model in enumerate(self.models)
+            ],
+            axis=1,
+        )
+
+    def candidate_log_weights_from_similarities(
+        self, similarities: Sequence[np.ndarray]
+    ) -> np.ndarray:
+        if len(similarities) != len(self.models):
+            raise ValueError("one similarity matrix is required per GP view")
+        query_count = int(similarities[0].shape[0])
+        view_count = len(self.models)
+        evidence = np.empty((query_count, view_count), dtype=np.float64)
+        uniform_log_weight = -math.log(view_count)
+        for view, matrix in enumerate(similarities):
+            values = np.asarray(matrix, dtype=np.float64)
+            if values.shape[0] != query_count:
+                raise ValueError("inconsistent mixture query count")
+            neighbors = min(LOCAL_GATE_NEIGHBORS, values.shape[1])
+            ordering = np.argsort(-values, axis=1)[:, :neighbors]
+            nearest = np.take_along_axis(values, ordering, axis=1)
+            weights = np.square(np.maximum(nearest, 0.0) + 1.0e-6)
+            local_scores = self.calibration_log_weights[ordering, view]
+            local_evidence = (weights * local_scores).sum(axis=1) / np.maximum(
+                weights.sum(axis=1), 1.0e-12
+            )
+            coverage = np.clip(nearest[:, 0], 0.0, 1.0)
+            evidence[:, view] = (
+                coverage * local_evidence
+                + (1.0 - coverage) * uniform_log_weight
+            )
+        return evidence - logsumexp(evidence, axis=1, keepdims=True)
+
+    def batch_log_weights_from_similarities(
+        self, similarities: Sequence[np.ndarray]
+    ) -> np.ndarray:
+        candidate_weights = self.candidate_log_weights_from_similarities(
+            similarities
+        )
+        return logsumexp(candidate_weights, axis=0) - math.log(
+            len(candidate_weights)
+        )
+
+    def posterior_log_pi(self, features: np.ndarray) -> np.ndarray:
+        component_log_pi: list[np.ndarray] = []
+        similarities: list[np.ndarray] = []
+        for view, model in enumerate(self.models):
+            means, variances, similarity = (
+                model.predict_marginals_with_similarity(features[:, view, :])
+            )
+            deviations = np.sqrt(np.maximum(variances, 1.0e-12))
+            component_log_pi.append(
+                np.asarray(
+                    log_ndtr(
+                        (means - model.best_standardized) / deviations
+                    ),
+                    dtype=np.float64,
+                )
+            )
+            similarities.append(similarity)
+        local_weights = self.candidate_log_weights_from_similarities(
+            similarities
+        )
+        return logsumexp(
+            local_weights + np.stack(component_log_pi, axis=1), axis=1
+        )
 
 
 class BatchDensity:
@@ -593,18 +808,18 @@ class BatchDensity:
 
 
 class QLogEIDensity(BatchDensity):
-    """Common-random-number MC qLogEI under the full joint GP posterior.
+    """Locally gated mixture qLogEI under full joint GP posteriors.
 
     This follows the log-space improvement construction in BoTorch's
-    qLogExpectedImprovement while keeping the acquisition model independent
-    from the VAE latent representation.
+    qLogExpectedImprovement. Each component retains its exact joint posterior;
+    candidate-neighborhood predictive evidence mixes component EI values.
     """
 
     name = "joint_qlogei"
 
     def __init__(
         self,
-        gp: TanimotoGP,
+        gp: LocalTanimotoMixture,
         rng: np.random.Generator,
     ) -> None:
         self.gp = gp
@@ -644,44 +859,57 @@ class QLogEIDensity(BatchDensity):
             np.sqrt(np.maximum(eigenvalues, 1.0e-9))
         )
 
-    def score(self, features: np.ndarray) -> float:
+    def component_scores(
+        self, features: np.ndarray
+    ) -> tuple[np.ndarray, np.ndarray]:
         if len(features) == 0:
-            return -math.inf
-        means, covariance = self.gp.predict(features)
-        factor = self._factor(covariance)
+            return np.empty(0, dtype=np.float64), np.empty(0, dtype=np.float64)
+        component_values: list[float] = []
+        similarities: list[np.ndarray] = []
         normals = self.normal_draws[:, : len(features)]
-        posterior_draws = means[None, :] + normals @ factor.T
-        improvements = (
-            np.max(posterior_draws, axis=1) - self.gp.best_standardized
-        )
-        # Smooth only the positive-part operator. In log space this preserves
-        # ordering in ordinary regions while resolving far-negative EI tails.
-        scaled = improvements / QLOGEI_RELU_TAU
-        log_improvements = (
-            math.log(QLOGEI_RELU_TAU) + self._log_softplus(scaled)
-        )
-        value = float(
-            logsumexp(log_improvements)
-            - math.log(len(log_improvements))
-        )
+        for view, model in enumerate(self.gp.models):
+            means, covariance, similarity = model.predict_joint(
+                features[:, view, :]
+            )
+            factor = self._factor(covariance)
+            posterior_draws = means[None, :] + normals @ factor.T
+            improvements = (
+                np.max(posterior_draws, axis=1)
+                - model.best_standardized
+            )
+            scaled = improvements / QLOGEI_RELU_TAU
+            log_improvements = (
+                math.log(QLOGEI_RELU_TAU) + self._log_softplus(scaled)
+            )
+            component_values.append(
+                float(
+                    logsumexp(log_improvements)
+                    - math.log(len(log_improvements))
+                )
+            )
+            similarities.append(similarity)
+        component_array = np.asarray(component_values, dtype=np.float64)
+        log_weights = self.gp.batch_log_weights_from_similarities(similarities)
+        return component_array, log_weights
+
+    def score(self, features: np.ndarray) -> float:
+        component_values, log_weights = self.component_scores(features)
+        if not len(component_values):
+            return -math.inf
+        value = float(logsumexp(component_values + log_weights))
         return value if math.isfinite(value) else -math.inf
 
 
 class LogPIDensity(BatchDensity):
-    """Tail-stable independent LogPI used only when qLogEI is tied."""
+    """Candidate-local mixture LogPI used only when qLogEI is tied."""
 
     name = "tail_tied_logpi"
 
-    def __init__(self, gp: TanimotoGP) -> None:
+    def __init__(self, gp: LocalTanimotoMixture) -> None:
         self.gp = gp
 
     def score(self, features: np.ndarray) -> float:
-        means, variances = self.gp.predict_marginals(features)
-        deviations = np.sqrt(np.maximum(variances, 1.0e-12))
-        standardized = (
-            means - self.gp.best_standardized
-        ) / deviations
-        return float(np.asarray(log_ndtr(standardized)).sum())
+        return float(self.gp.posterior_log_pi(features).sum())
 
 
 class CowboysQLogEIOptimizer:
@@ -715,9 +943,11 @@ class CowboysQLogEIOptimizer:
         self.rng = np.random.default_rng(seed)
         self.history_smiles: list[str] = []
         self.history_scores: list[float] = []
+        self.history_prequential_scores: list[np.ndarray] = []
         self.observed: set[str] = set()
         self.attempted: set[str] = set()
         self.feature_cache: dict[str, np.ndarray] = {}
+        self.active_ensemble: LocalTanimotoMixture | None = None
         self.batch_index = 0
         self.generation_totals: Counter[str] = Counter()
 
@@ -729,7 +959,7 @@ class CowboysQLogEIOptimizer:
             return None
         canonical, molecule = parsed
         if canonical not in self.feature_cache:
-            self.feature_cache[canonical] = fingerprint(molecule)
+            self.feature_cache[canonical] = fingerprint_views(molecule)
         return canonical, self.feature_cache[canonical]
 
     def add_observations(self, observations: Iterable[dict[str, Any]]) -> None:
@@ -738,14 +968,24 @@ class CowboysQLogEIOptimizer:
             parsed = self.feature(str(raw), proposal_bounds=False)
             if parsed is None:
                 continue
-            canonical, _ = parsed
+            canonical, values = parsed
             score = float(item["score"])
             if canonical in self.observed or not math.isfinite(score):
                 continue
+            if self.active_ensemble is None:
+                prequential_scores = np.full(
+                    len(FINGERPRINT_VIEW_NAMES), np.nan, dtype=np.float64
+                )
+            else:
+                prequential_scores = self.active_ensemble.prequential_log_scores(
+                    values[None, :, :],
+                    np.asarray([score], dtype=np.float64),
+                )[0]
             self.observed.add(canonical)
             self.attempted.add(canonical)
             self.history_smiles.append(canonical)
             self.history_scores.append(score)
+            self.history_prequential_scores.append(prequential_scores)
 
     def smiles_to_tensor(
         self, smiles: Sequence[str]
@@ -817,17 +1057,6 @@ class CowboysQLogEIOptimizer:
                 smiles_output.append(canonical)
                 feature_output.append(values)
         return smiles_output, feature_output
-
-    @staticmethod
-    def posterior_log_pi(gp: TanimotoGP, features: np.ndarray) -> np.ndarray:
-        """Tail-stable posterior log probability of beating the incumbent."""
-
-        means, variances = gp.predict_marginals(features)
-        deviations = np.sqrt(np.maximum(variances, 1.0e-12))
-        standardized_improvement = (
-            means - gp.best_standardized
-        ) / deviations
-        return np.asarray(log_ndtr(standardized_improvement), dtype=np.float64)
 
     def generated_seed_support(
         self,
@@ -904,7 +1133,10 @@ class CowboysQLogEIOptimizer:
                     continue
                 component, anchor_rank = provenance[row]
                 similarity = (
-                    fingerprint_similarity(values, elite_features[anchor_rank])
+                    fingerprint_similarity(
+                        values[PRIMARY_FINGERPRINT_VIEW],
+                        elite_features[anchor_rank][PRIMARY_FINGERPRINT_VIEW],
+                    )
                     if anchor_rank >= 0
                     else 0.0
                 )
@@ -941,7 +1173,7 @@ class CowboysQLogEIOptimizer:
     def initial_batch_states(
         self,
         pool: Sequence[LatentScout],
-        gp: TanimotoGP,
+        gp: LocalTanimotoMixture,
         density: BatchDensity,
     ) -> list[CoordinateBatchState]:
         """Construct valid random starts; acquisition acts only through pCN."""
@@ -1006,7 +1238,7 @@ class CowboysQLogEIOptimizer:
         state: CoordinateBatchState,
         coordinate: int,
         outcomes: Sequence[DecoderOutcome],
-        gp: TanimotoGP,
+        gp: LocalTanimotoMixture,
         density: BatchDensity,
     ) -> tuple[list[DecoderOutcome], np.ndarray]:
         """Score decoder draws in the complete ten-coordinate batch context."""
@@ -1039,7 +1271,7 @@ class CowboysQLogEIOptimizer:
         return float(logsumexp(scores) - math.log(PCN_DECODER_DRAWS))
 
     def emergency_prior_batch(
-        self, gp: TanimotoGP
+        self, gp: LocalTanimotoMixture
     ) -> list[str]:
         """Protocol-safe beta=1 pCN fallback from the frozen VAE prior."""
 
@@ -1073,7 +1305,7 @@ class CowboysQLogEIOptimizer:
 
         names = list(records)
         features = np.stack([records[name] for name in names])
-        log_pi = self.posterior_log_pi(gp, features)
+        log_pi = gp.posterior_log_pi(features)
         chosen = np.argsort(log_pi)[-PROPOSAL_BATCH_SIZE:]
         return [names[int(index)] for index in chosen]
 
@@ -1102,11 +1334,22 @@ class CowboysQLogEIOptimizer:
             [self.feature_cache[smiles] for smiles in self.history_smiles]
         )
         targets = np.asarray(self.history_scores, dtype=np.float64)
+        prequential_scores = np.stack(self.history_prequential_scores)
         # Every suggest follows an observation, so this is an exact refit after
         # each accepted ten-molecule feedback batch, including initialization.
-        gp = TanimotoGP.fit(training_features, targets, self.device)
+        gp = LocalTanimotoMixture.fit(
+            training_features,
+            targets,
+            self.device,
+            prequential_scores,
+        )
+        self.active_ensemble = gp
 
         seed_support, generation_stats = self.generated_seed_support()
+        generation_stats["gp_views"] = ",".join(FINGERPRINT_VIEW_NAMES)
+        generation_stats["gp_prequential_points"] = float(
+            gp.prequential_count
+        )
         if len(seed_support) < PROPOSAL_BATCH_SIZE:
             chosen = self.emergency_prior_batch(gp)
             self.attempted.update(chosen)
@@ -1277,7 +1520,11 @@ class CowboysQLogEIOptimizer:
         selected_features = np.stack(
             [self.feature_cache[item] for item in chosen]
         )
-        selected_log_pi = self.posterior_log_pi(gp, selected_features)
+        selected_log_pi = gp.posterior_log_pi(selected_features)
+        component_qlogei, component_log_weights = qlogei.component_scores(
+            selected_features
+        )
+        component_weights = np.exp(component_log_weights)
         generation_stats["mc_decoder_draws"] = mc_decoder_draws
         generation_stats["mc_valid_decoder_draws"] = mc_valid_decoder_draws
         generation_stats["pcn_state_evaluations"] = (
@@ -1294,6 +1541,19 @@ class CowboysQLogEIOptimizer:
         )
         generation_stats["selected_qlogei"] = qlogei.score(selected_features)
         generation_stats["selected_logpi_sum"] = float(selected_log_pi.sum())
+        generation_stats["selected_gp_weights"] = ",".join(
+            f"{name}:{component_weights[index]:.4f}"
+            for index, name in enumerate(FINGERPRINT_VIEW_NAMES)
+        )
+        generation_stats["selected_gp_dominant_view"] = (
+            FINGERPRINT_VIEW_NAMES[int(np.argmax(component_weights))]
+        )
+        generation_stats["selected_component_qlogei_min"] = float(
+            component_qlogei.min()
+        )
+        generation_stats["selected_component_qlogei_max"] = float(
+            component_qlogei.max()
+        )
         if marginalized_log_targets:
             generation_stats["mc_log_target_min"] = float(
                 min(marginalized_log_targets)
