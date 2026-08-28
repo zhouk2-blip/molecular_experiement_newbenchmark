@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""De novo SELFIES transformer search with prequential Bayesian PUCT."""
+"""De novo SELFIES PUCT with contrastive Bayesian branch credit."""
 
 from __future__ import annotations
 
@@ -358,58 +358,80 @@ def prepare(corpus: Path, artifact_dir: Path, seed: int, device_name: str) -> No
     log("prepare complete")
 
 
-class PrefixValuePosterior:
-    """Conjugate two-target Bayesian linear model over frozen prefix states."""
+class BranchAdvantagePosterior:
+    """Conjugate linear posterior over contrastive SELFIES branch utility."""
 
     def __init__(
         self, embedding_dim: int, device: torch.device | str = "cpu"
     ) -> None:
         self.embedding_dim = int(embedding_dim)
-        self.feature_dim = self.embedding_dim + 1
+        # Pairwise differences identify utility only up to a constant, so an
+        # intercept would be unidentifiable and would add a per-tree random
+        # offset.  The zero-mean ridge prior fixes the utility origin instead.
+        self.feature_dim = self.embedding_dim
         self.device = torch.device(device)
         self.precision = (
             torch.eye(self.feature_dim, dtype=torch.float64, device=self.device) * 4.0
         )
-        self.precision[0, 0] = 1.0
-        self.rhs = torch.zeros(
-            (self.feature_dim, 2), dtype=torch.float64, device=self.device
-        )
-        # Weak prior: median rank and a low probability of an incumbent gain.
-        self.rhs[0] = torch.tensor(
-            [0.5, 0.1], dtype=torch.float64, device=self.device
-        )
-        self.mean = torch.zeros(
-            (self.feature_dim, 2), dtype=torch.float64, device=self.device
-        )
+        self.rhs = torch.zeros(self.feature_dim, dtype=torch.float64, device=self.device)
+        self.mean = torch.zeros(self.feature_dim, dtype=torch.float64, device=self.device)
         self.cholesky = torch.linalg.cholesky(self.precision)
         self.label_count = 0
-        self.prefix_count = 0
+        self.pair_count = 0
+        self.contrast_count = 0
+        self.cancelled_prefix_tokens = 0
+        self.adjacent_pair_count = 0
+        self.upper_tail_pair_count = 0
+        self.skipped_pair_count = 0
+        self.absolute_target_sum = 0.0
+        self.last_iqr = 0.0
 
-    def _features(self, hidden: torch.Tensor) -> torch.Tensor:
-        values = hidden.detach().to(device=self.device, dtype=torch.float64)
-        values = values / math.sqrt(self.embedding_dim)
-        return torch.cat(
-            [
-                torch.ones(
-                    (len(values), 1), dtype=torch.float64, device=self.device
-                ),
-                values,
-            ],
-            dim=1,
+    def _features(self, hidden_differences: torch.Tensor) -> torch.Tensor:
+        values = hidden_differences.detach().to(
+            device=self.device, dtype=torch.float64
         )
+        return values / math.sqrt(self.embedding_dim)
 
-    def update(self, hidden_prefixes: torch.Tensor, target: tuple[float, float]) -> None:
-        if len(hidden_prefixes) == 0:
-            return
-        features = self._features(hidden_prefixes)
-        weight = 1.0 / len(features)
-        target_tensor = torch.tensor(
-            target, dtype=torch.float64, device=self.device
-        ).view(1, 2)
-        self.precision.add_(features.T @ features, alpha=weight)
-        self.rhs.add_(features.T @ target_tensor.expand(len(features), -1), alpha=weight)
+    def record_label(self, preupdate_iqr: float) -> None:
         self.label_count += 1
-        self.prefix_count += len(features)
+        self.last_iqr = float(preupdate_iqr)
+
+    def record_skipped_pair(self) -> None:
+        self.skipped_pair_count += 1
+
+    def update_pair(
+        self,
+        hidden_differences: torch.Tensor,
+        target: float,
+        eligibility: torch.Tensor,
+        pair_weight: float,
+        cancelled_prefix_tokens: int,
+        role: str,
+    ) -> None:
+        if len(hidden_differences) == 0:
+            self.record_skipped_pair()
+            return
+        features = self._features(hidden_differences)
+        weights = eligibility.detach().to(device=self.device, dtype=torch.float64)
+        weights = weights.clamp_min(0.0)
+        total = float(weights.sum().item())
+        if not math.isfinite(total) or total <= 0.0:
+            self.record_skipped_pair()
+            return
+        weights = weights * (float(pair_weight) / total)
+        weighted_features = features * weights.unsqueeze(1)
+        self.precision.add_(features.T @ weighted_features)
+        self.rhs.add_(features.T @ (weights * float(target)))
+        self.pair_count += 1
+        self.contrast_count += len(features)
+        self.cancelled_prefix_tokens += int(cancelled_prefix_tokens)
+        self.absolute_target_sum += abs(float(target))
+        if role == "adjacent":
+            self.adjacent_pair_count += 1
+        elif role == "upper_tail":
+            self.upper_tail_pair_count += 1
+        else:
+            raise ValueError(f"unknown contrast role: {role}")
 
     def refit(self) -> None:
         jitter = (
@@ -417,12 +439,14 @@ class PrefixValuePosterior:
             * 1.0e-8
         )
         self.cholesky = torch.linalg.cholesky(self.precision + jitter)
-        self.mean = torch.cholesky_solve(self.rhs, self.cholesky)
+        self.mean = torch.cholesky_solve(
+            self.rhs.unsqueeze(1), self.cholesky
+        ).squeeze(1)
 
     def draw(self, count: int, generator: torch.Generator) -> torch.Tensor:
         self.refit()
         noise = torch.randn(
-            (self.feature_dim, count * 2),
+            (self.feature_dim, count),
             dtype=torch.float64,
             device=self.device,
             generator=generator,
@@ -430,10 +454,13 @@ class PrefixValuePosterior:
         deviations = torch.linalg.solve_triangular(
             self.cholesky.T, noise, upper=True
         )
-        deviations = deviations.reshape(self.feature_dim, count, 2).permute(1, 0, 2)
         # Known observation noise gives Thompson variation that contracts with data.
-        samples = self.mean.unsqueeze(0) + 0.28 * deviations
-        return samples.to(dtype=torch.float32)
+        samples = self.mean.unsqueeze(1) + 0.28 * deviations
+        return samples.T.to(dtype=torch.float32)
+
+    @property
+    def mean_absolute_target(self) -> float:
+        return self.absolute_target_sum / max(1, self.pair_count)
 
 
 @dataclass
@@ -578,6 +605,16 @@ class GeneratedCandidate:
     fingerprint: Any
 
 
+@dataclass
+class ScoredTrajectory:
+    """One immutable task-local SELFIES derivation and its frozen prefix states."""
+
+    order: int
+    score: float
+    token_ids: tuple[int, ...]
+    prefix_hidden: torch.Tensor
+
+
 class SelfiesPUCTOptimizer:
     def __init__(self, artifact_dir: Path, seed: int, device_name: str) -> None:
         configure_host_threads()
@@ -606,8 +643,10 @@ class SelfiesPUCTOptimizer:
         self.model.load_state_dict(state, strict=True)
         self.model.to(self.device).eval()
         self.use_bfloat16 = torch.cuda.is_bf16_supported()
-        self.posterior = PrefixValuePosterior(self.model.d_model, self.device)
+        self.posterior = BranchAdvantagePosterior(self.model.d_model, self.device)
         self.score_history: list[float] = []
+        self.trajectory_archive: list[ScoredTrajectory] = []
+        self.observation_order = 0
         self.seen: set[str] = set()
         self.novelty_fingerprints: list[Any] = []
         self.fp_generator = rdFingerprintGenerator.GetMorganGenerator(
@@ -746,39 +785,174 @@ class SelfiesPUCTOptimizer:
             _, hidden = self.model(inputs, padding_mask)
         return [hidden[row, 1 : length + 1].float() for row, length in enumerate(lengths)]
 
-    def _prequential_target(self, score: float) -> tuple[float, float]:
+    def _preupdate_iqr(self) -> float:
         if not self.score_history:
-            return 0.5, 0.5
-        history = np.asarray(self.score_history, dtype=float)
-        less = float(np.sum(history < score))
-        tied = float(np.sum(history == score))
-        rank = (less + 0.5 * tied) / len(history)
-        improvement = float(score > float(np.max(history)) + 1.0e-12)
-        return float(rank), improvement
+            return 0.0
+        history = np.asarray(self.score_history, dtype=np.float64)
+        lower, upper = np.quantile(history, (0.25, 0.75))
+        return max(0.0, float(upper - lower))
+
+    def _select_contrast_anchors(
+        self, score: float
+    ) -> list[tuple[str, ScoredTrajectory]]:
+        """Choose deterministic adjacent-rank and upper-tail prior trajectories."""
+        if not self.trajectory_archive:
+            return []
+        ordered = sorted(
+            self.trajectory_archive, key=lambda item: (item.score, item.order)
+        )
+        insertion = 0
+        while insertion < len(ordered) and ordered[insertion].score < score:
+            insertion += 1
+        candidate_indices = {
+            max(0, insertion - 1),
+            min(len(ordered) - 1, insertion),
+        }
+        adjacent = min(
+            (ordered[index] for index in candidate_indices),
+            key=lambda item: (abs(item.score - score), item.order),
+        )
+        anchors: list[tuple[str, ScoredTrajectory]] = [("adjacent", adjacent)]
+
+        # The upper-tail comparator is the best earlier trajectory not already
+        # used locally.  Together, the two anchors resolve fine rank changes
+        # while keeping terminal-quality pressure dense for non-incumbents.
+        upper_ranked = sorted(
+            self.trajectory_archive, key=lambda item: (-item.score, item.order)
+        )
+        upper_tail = next(
+            (item for item in upper_ranked if item.order != adjacent.order), None
+        )
+        if upper_tail is not None:
+            anchors.append(("upper_tail", upper_tail))
+        return anchors
+
+    @staticmethod
+    def _longest_common_prefix(
+        left: Sequence[int], right: Sequence[int]
+    ) -> int:
+        shared = 0
+        for left_token, right_token in zip(left, right):
+            if int(left_token) != int(right_token):
+                break
+            shared += 1
+        return shared
+
+    def _branch_contrast(
+        self,
+        token_ids: tuple[int, ...],
+        prefix_hidden: torch.Tensor,
+        anchor: ScoredTrajectory,
+    ) -> tuple[torch.Tensor, torch.Tensor, int] | None:
+        """Align only post-LCP states and return depth-weighted differences."""
+        shared = self._longest_common_prefix(token_ids, anchor.token_ids)
+        if shared == len(token_ids) == len(anchor.token_ids):
+            return None
+
+        new_indices = list(range(shared, len(token_ids)))
+        anchor_indices = list(range(shared, len(anchor.token_ids)))
+        # A strict-prefix molecule diverges through termination.  Its final
+        # shared state is the appropriate comparator for the continuing branch.
+        if not new_indices:
+            new_indices = [len(token_ids) - 1]
+        if not anchor_indices:
+            anchor_indices = [len(anchor.token_ids) - 1]
+        if min(new_indices) < 0 or min(anchor_indices) < 0:
+            return None
+
+        steps = max(len(new_indices), len(anchor_indices))
+
+        def aligned_indices(indices: Sequence[int]) -> torch.Tensor:
+            if len(indices) == 1:
+                selected = [int(indices[0])] * steps
+            else:
+                positions = np.linspace(0.0, len(indices) - 1, num=steps)
+                selected = [
+                    int(indices[min(len(indices) - 1, int(math.floor(pos + 0.5)))])
+                    for pos in positions
+                ]
+            return torch.tensor(selected, dtype=torch.long)
+
+        new_rows = prefix_hidden.index_select(0, aligned_indices(new_indices))
+        anchor_rows = anchor.prefix_hidden.index_select(
+            0, aligned_indices(anchor_indices)
+        )
+        differences = new_rows - anchor_rows
+        if not bool(torch.isfinite(differences).all()):
+            return None
+        if float(torch.linalg.vector_norm(differences).item()) <= 1.0e-10:
+            return None
+        progress = torch.arange(1, steps + 1, dtype=torch.float64) / float(steps)
+        eligibility = progress.square()
+        return differences, eligibility, shared
 
     def observe_scored(self, observations: Sequence[dict[str, Any]]) -> None:
+        prepared: list[tuple[float, tuple[int, ...] | None]] = []
         encoded: list[tuple[int, ...]] = []
-        targets: list[tuple[float, float]] = []
         for observation in observations:
-            smiles = str(observation.get("canonical_smiles", observation["smiles"]))
+            smiles = str(
+                observation.get("canonical_smiles")
+                or observation.get("smiles")
+                or ""
+            )
             score = float(observation["score"])
-            target = self._prequential_target(score)
-            self.score_history.append(score)
             self._add_seen(smiles)
             token_ids = self._encode_smiles(smiles)
             if token_ids:
                 encoded.append(token_ids)
-                targets.append(target)
+            prepared.append((score, token_ids))
         hidden_batches = self._all_prefix_hidden(encoded)
-        for hidden, target in zip(hidden_batches, targets):
-            self.posterior.update(hidden, target)
+        hidden_iterator = iter(hidden_batches)
+        for score, token_ids in prepared:
+            preupdate_iqr = self._preupdate_iqr()
+            if token_ids is not None:
+                prefix_hidden = next(hidden_iterator).detach().to(
+                    device="cpu", dtype=torch.float32
+                )
+                anchors = self._select_contrast_anchors(score)
+                pending_pairs: list[
+                    tuple[str, ScoredTrajectory, torch.Tensor, torch.Tensor, int]
+                ] = []
+                for role, anchor in anchors:
+                    contrast = self._branch_contrast(
+                        token_ids, prefix_hidden, anchor
+                    )
+                    if contrast is None:
+                        self.posterior.record_skipped_pair()
+                        continue
+                    differences, eligibility, shared = contrast
+                    pending_pairs.append(
+                        (role, anchor, differences, eligibility, shared)
+                    )
+                pair_weight = 1.0 / max(1, len(pending_pairs))
+                scale = max(preupdate_iqr, 1.0e-8)
+                for role, anchor, differences, eligibility, shared in pending_pairs:
+                    target = float(
+                        np.clip((score - anchor.score) / scale, -1.0, 1.0)
+                    )
+                    self.posterior.update_pair(
+                        differences,
+                        target,
+                        eligibility,
+                        pair_weight,
+                        shared,
+                        role,
+                    )
+                self.posterior.record_label(preupdate_iqr)
+                self.trajectory_archive.append(
+                    ScoredTrajectory(
+                        order=self.observation_order,
+                        score=score,
+                        token_ids=token_ids,
+                        prefix_hidden=prefix_hidden,
+                    )
+                )
+            self.score_history.append(score)
+            self.observation_order += 1
         self.posterior.refit()
 
-    def _augmented_features(self, hidden: torch.Tensor) -> torch.Tensor:
-        normalized = hidden / math.sqrt(self.model.d_model)
-        return torch.cat(
-            [torch.ones((len(hidden), 1), device=hidden.device), normalized], dim=1
-        )
+    def _posterior_features(self, hidden: torch.Tensor) -> torch.Tensor:
+        return hidden / math.sqrt(self.model.d_model)
 
     def _action_probabilities(
         self, logits: torch.Tensor, prefix_lengths: Sequence[int]
@@ -809,16 +983,15 @@ class SelfiesPUCTOptimizer:
             selected = [tree.select_leaf() for tree in trees]
             leaves = [item[1] for item in selected]
             hidden, logits = self._model_batch([leaf.tokens for leaf in leaves])
-            features = self._augmented_features(hidden)
+            features = self._posterior_features(hidden)
             assigned_draws = torch.zeros(
-                (N_TREES, self.posterior.feature_dim, 2),
+                (N_TREES, self.posterior.feature_dim),
                 dtype=torch.float32,
                 device=self.device,
             )
             assigned_draws[:N_GUIDED_TREES] = draws
-            predictions = torch.einsum("bd,bdk->bk", features, assigned_draws)
-            predictions = predictions.clamp(0.0, 1.0)
-            values = 0.75 * predictions[:, 0] + 0.25 * predictions[:, 1]
+            latent_advantages = torch.sum(features * assigned_draws, dim=1)
+            values = 0.5 + 0.5 * torch.tanh(latent_advantages)
             values[N_GUIDED_TREES:] = 0.5
             probabilities = self._action_probabilities(
                 logits, [len(leaf.tokens) for leaf in leaves]
@@ -915,13 +1088,14 @@ class SelfiesPUCTOptimizer:
         if not provisional:
             return []
         hidden, _ = self._model_batch([item[1] for item in provisional])
-        features = self._augmented_features(hidden)
+        features = self._posterior_features(hidden)
         candidates: list[GeneratedCandidate] = []
         for row, (source, tokens, average_logp, smiles, fingerprint) in enumerate(provisional):
             if source < N_GUIDED_TREES:
-                targets = features[row] @ draws[source]
-                targets = targets.clamp(0.0, 1.0)
-                predicted = float((0.75 * targets[0] + 0.25 * targets[1]).item())
+                latent_advantage = features[row] @ draws[source]
+                predicted = float(
+                    (0.5 + 0.5 * torch.tanh(latent_advantage)).item()
+                )
             else:
                 predicted = 0.5
             prior_quality = math.exp(max(-20.0, min(0.0, average_logp)))
@@ -1139,8 +1313,16 @@ class SelfiesPUCTOptimizer:
         log(
             f"round={self.round_index} expansions={expansions}/{MAX_PREFIX_EXPANSIONS} "
             f"guided_slots=8 prior_slots=2 novelty_reserved_slots=4 "
-            f"posterior_labels={self.posterior.label_count} "
-            f"prefix_backups={self.posterior.prefix_count} pools={pool_sizes} "
+            f"contrastive_labels={self.posterior.label_count} "
+            f"contrast_pairs={self.posterior.pair_count} "
+            f"branch_differences={self.posterior.contrast_count} "
+            f"lcp_cancelled_tokens={self.posterior.cancelled_prefix_tokens} "
+            f"adjacent_pairs={self.posterior.adjacent_pair_count} "
+            f"upper_tail_pairs={self.posterior.upper_tail_pair_count} "
+            f"skipped_pairs={self.posterior.skipped_pair_count} "
+            f"mean_abs_contrast={self.posterior.mean_absolute_target:.4f} "
+            f"last_preupdate_iqr={self.posterior.last_iqr:.6g} "
+            f"pools={pool_sizes} "
             f"prior_fill_total={self.fallback_prior_count} "
             f"constructed_fill_total={self.fallback_constructed_count}"
         )
