@@ -54,6 +54,13 @@ Method (InVirtuoGen family, arXiv:2509.26405 / github.com/invirtuolabs/InVirtuoG
   choices before selecting the ten molecules that consume oracle calls.  Thus
   the flow remains the proposal generator while score feedback directly decides
   which of its generated molecules are evaluated.
+* Pool allocation ... every emitted molecule retains its flow source and
+  refinement-depth arm until its oracle response arrives.  Task-local Beta
+  posteriors receive positive credit only when that molecule beats the
+  pre-batch incumbent or enters the pre-batch upper tail.  Subsequent flow
+  pools use posterior-sampled channel/depth allocation while reserving one
+  proposal for every available arm, so useful task-specific refinement scales
+  gain capacity without eliminating prior, re-noise, or constrained exploration.
 * Fallback .......... if the flow cannot fill a batch, the bounded fallback is
   prior sampling from the same flow at a raised temperature; the last resort is
   attachment-typed recombination of fragments taken from the scored molecules,
@@ -124,6 +131,10 @@ PRESCREEN_POOL = 64             # broad flow pool ranked before ten oracle calls
 GP_NOISE = 0.10                 # observation variance in standardized-score space
 GP_JITTER = 1e-6
 GP_FINGERPRINTS = ("ecfp", "fcfp", "rdk", "atom_pair", "torsion", "maccs")
+BANDIT_CHANNELS = ("prior", "renoise", "constrained")
+BANDIT_DEPTHS = ("explore", "balanced", "local")
+BANDIT_ARM_FLOOR = 1            # protected attempts per available source/depth arm
+BANDIT_UPPER_QUANTILE = 0.80    # rank-only threshold for task-local positive credit
 TOKEN_RE = re.compile(r"(\[[^\]]+\]|Br|Cl|Si|Se|se|As|@@|%\d{2}|.)")
 DUMMY_RE = re.compile(r"\[(\d+)\*\]")
 LAST_RESORT_TAILS = ("O", "N", "OC", "C(=O)O", "C(=O)N", "OCC", "S", "F",
@@ -1029,6 +1040,22 @@ class Optimizer:
         self.gp_models: Dict[str, Dict[str, Any]] = {}
         self.gp_last_weights: Dict[str, float] = {}
         self.gp_last_ei: Tuple[float, float] = (0.0, 0.0)
+        # Task-local oracle attribution for normal flow-pool allocation.  Channel
+        # and depth posteriors are deliberately separate: evidence that re-noise
+        # works need not prematurely collapse exploration across its radii.
+        self.bandit_channel: Dict[str, List[float]] = {
+            channel: [1.0, 1.0] for channel in BANDIT_CHANNELS
+        }
+        self.bandit_depth: Dict[Tuple[str, str], List[float]] = {
+            (channel, depth): [1.0, 1.0]
+            for channel in ("renoise", "constrained")
+            for depth in BANDIT_DEPTHS
+        }
+        self.pending_lineage: Dict[str, Dict[str, str]] = {}
+        self.bandit_last_feedback: Dict[str, Any] = {
+            "attributed": 0, "incumbent_hits": 0, "upper_tail_hits": 0,
+            "positive_credit": 0.0,
+        }
         self.mol_cache: Dict[str, Any] = {}
         self.bond_cache: Dict[str, List[Any]] = {}
         self.block_cache: Dict[str, Any] = {}
@@ -1645,23 +1672,148 @@ class Optimizer:
         total = sum(base.values())
         return {k: v / total for k, v in base.items()}
 
+    @staticmethod
+    def bandit_arm_key(channel: str, depth: Optional[str]) -> str:
+        return channel if channel == "prior" else "%s:%s" % (channel, depth)
+
+    @staticmethod
+    def posterior_mean(pair: Sequence[float]) -> float:
+        return float(pair[0]) / max(1e-12, float(pair[0]) + float(pair[1]))
+
+    def bandit_snapshot(self) -> Dict[str, Any]:
+        """Compact task-local allocation state for causal diagnostics."""
+        return {
+            "channels": {
+                channel: round(self.posterior_mean(self.bandit_channel[channel]), 6)
+                for channel in BANDIT_CHANNELS
+            },
+            "depths": {
+                self.bandit_arm_key(channel, depth): round(
+                    self.posterior_mean(self.bandit_depth[(channel, depth)]), 6)
+                for channel in ("renoise", "constrained")
+                for depth in BANDIT_DEPTHS
+            },
+        }
+
+    def allocate_bandit_arms(self, n: int, regime: str,
+                             has_core: bool) -> List[Tuple[str, Optional[str]]]:
+        """Posterior-sampled flow allocation with protected combined-arm floors.
+
+        The inherited regime mixture remains the initial source prior.  Oracle
+        evidence multiplies, rather than replaces, that chemically informed
+        prior.  Every available channel/depth combination is attempted before
+        posterior allocation consumes the remainder of a sampling pass.
+        """
+        if n <= 0:
+            return []
+        base = self.mixture(regime, has_core)
+        active = [channel for channel in BANDIT_CHANNELS
+                  if base.get(channel, 0.0) > 0.0]
+        protected: List[Tuple[str, Optional[str]]] = []
+        for channel in active:
+            if channel == "prior":
+                protected.extend([(channel, None)] * BANDIT_ARM_FLOOR)
+            else:
+                for depth in BANDIT_DEPTHS:
+                    protected.extend([(channel, depth)] * BANDIT_ARM_FLOOR)
+        self.rng.shuffle(protected)
+        arms = protected[:n]
+
+        channel_draw = {
+            channel: float(self.np_rng.beta(*self.bandit_channel[channel]))
+            for channel in active
+        }
+        depth_draw = {
+            (channel, depth): float(self.np_rng.beta(
+                *self.bandit_depth[(channel, depth)]))
+            for channel in active if channel != "prior"
+            for depth in BANDIT_DEPTHS
+        }
+        while len(arms) < n:
+            channel_weights = [base[channel] * max(0.02, channel_draw[channel])
+                               for channel in active]
+            channel = self.rng.choices(active, weights=channel_weights, k=1)[0]
+            depth: Optional[str] = None
+            if channel != "prior":
+                depth_weights = [max(0.02, depth_draw[(channel, d)])
+                                 for d in BANDIT_DEPTHS]
+                depth = self.rng.choices(BANDIT_DEPTHS, weights=depth_weights, k=1)[0]
+            arms.append((channel, depth))
+        self.rng.shuffle(arms)
+        return arms
+
+    def depth_interval(self, depth: Optional[str]) -> Tuple[float, float]:
+        """Map a radius arm to one third of the inherited flow-time window."""
+        lo, hi = self.t_window()
+        width = (hi - lo) / 3.0
+        if depth == "explore":
+            return lo, lo + width
+        if depth == "local":
+            return hi - width, hi
+        return lo + width, hi - width
+
+    def update_bandit(self, labeled: Sequence[Tuple[str, float]],
+                      incumbent: Optional[float], upper_tail: Optional[float]) -> None:
+        """Attribute oracle outcomes to the source/radius that generated them.
+
+        Incumbent improvements get full Beta success credit; non-incumbent
+        upper-tail entries get half credit.  Everything else supplies failure
+        evidence, so no donor-relative or token-local signal can reinforce the
+        flow model through this mechanism.
+        """
+        feedback: Dict[str, Any] = {
+            "attributed": 0, "incumbent_hits": 0, "upper_tail_hits": 0,
+            "positive_credit": 0.0, "arm_credit": collections.Counter(),
+        }
+        for smi, score in labeled:
+            lineage = self.pending_lineage.get(smi)
+            if not lineage:
+                continue
+            channel = lineage.get("channel")
+            depth = lineage.get("depth") or None
+            if channel not in self.bandit_channel:
+                continue
+            incumbent_hit = incumbent is not None and score > incumbent
+            upper_hit = upper_tail is not None and score > upper_tail
+            reward = 1.0 if incumbent_hit else (0.5 if upper_hit else 0.0)
+            post = self.bandit_channel[channel]
+            post[0] += reward
+            post[1] += 1.0 - reward
+            if channel != "prior" and (channel, depth) in self.bandit_depth:
+                dpost = self.bandit_depth[(channel, depth)]
+                dpost[0] += reward
+                dpost[1] += 1.0 - reward
+            arm = self.bandit_arm_key(channel, depth)
+            feedback["attributed"] += 1
+            feedback["incumbent_hits"] += int(incumbent_hit)
+            feedback["upper_tail_hits"] += int(upper_hit and not incumbent_hit)
+            feedback["positive_credit"] += reward
+            feedback["arm_credit"][arm] += reward
+        feedback["positive_credit"] = round(float(feedback["positive_credit"]), 3)
+        feedback["arm_credit"] = {
+            key: round(float(value), 3)
+            for key, value in sorted(feedback["arm_credit"].items())
+        }
+        self.bandit_last_feedback = feedback
+        self.pending_lineage = {}
+
     def make_specs(self, n: int, regime: str, elites: List[Observation],
                    has_core: bool, force_prior: bool) -> List[Dict[str, Any]]:
         specs: List[Dict[str, Any]] = []
-        lo, hi = self.t_window()
         lengths = self.sample_length(n)
         if force_prior or regime == "blind" or not elites:
             for i in range(n):
-                specs.append({"length": int(lengths[i]), "source": "prior"})
+                specs.append({"length": int(lengths[i]), "source": "prior",
+                              "bandit_channel": "prior", "bandit_depth": None})
             return specs
-        weights = self.mixture(regime, has_core)
-        keys = list(weights.keys())
-        probs = [weights[k] for k in keys]
-        for i in range(n):
-            source = self.rng.choices(keys, weights=probs, k=1)[0]
+        arms = self.allocate_bandit_arms(n, regime, has_core)
+        for i, (source, depth) in enumerate(arms):
             if source == "prior":
-                specs.append({"length": int(lengths[i]), "source": "prior"})
+                specs.append({"length": int(lengths[i]), "source": "prior",
+                              "bandit_channel": "prior", "bandit_depth": None})
                 continue
+            dlo, dhi = self.depth_interval(depth)
+            t_keep = dlo + (dhi - dlo) * self.rng.random()
             if source == "constrained":
                 con = self.core_constraint(elites)
                 if con is not None:
@@ -1671,20 +1823,25 @@ class Optimizer:
                     length = min(self.block, max(room, len(prompt) + 8))
                     spec: Dict[str, Any] = {"length": length, "prompt": prompt,
                                             "source": "constrained",
+                                            "bandit_channel": "constrained",
+                                            "bandit_depth": depth,
                                             "core_query": con["query"],
                                             "core_kind": con["kind"]}
                     if tail:
                         spec["tail_data"] = tail
-                        spec["tail_keep"] = lo + (hi - lo) * self.rng.random()
+                        spec["tail_keep"] = t_keep
                     specs.append(spec)
                     continue
+                # A failed core construction remains a valid re-noise attempt;
+                # attribute it to the channel that actually generated it.
+                source = "renoise"
             parent = self.pick_parent(elites)
             ids = self.rng.choice(parent.encodings)
-            t_keep = lo + (hi - lo) * self.rng.random()
             jitter = self.rng.randint(-6, 6)
             length = max(12, min(self.block, len(ids) + jitter))
             specs.append({"length": length, "data": ids, "keep_t": t_keep,
-                          "source": "renoise"})
+                          "source": "renoise", "bandit_channel": "renoise",
+                          "bandit_depth": depth})
         return specs
 
     def prior_specs(self, n: int) -> List[Dict[str, Any]]:
@@ -1702,17 +1859,20 @@ class Optimizer:
         st: collections.Counter = collections.Counter()
         pool: List[str] = []
         pool_sources: List[str] = []
+        pool_lineages: List[Dict[str, str]] = []
         pool_set: set = set()
         pool_fps: List[Any] = []
         kinds: collections.Counter = collections.Counter()
+        requested_arms: collections.Counter = collections.Counter()
         # candidates from the constrained channel that lost the clamped core are
         # deferred, not thrown away: they enter the funnel only if the broad pool
         # cannot be filled with core-preserving proposals.
-        deferred: List[str] = []
+        deferred: List[Tuple[str, Dict[str, str]]] = []
         deferred_used = 0
 
         def offer(smi: Optional[str], source: str, fallback: bool, cap: float,
-                  allow_seen: bool = False) -> None:
+                  allow_seen: bool = False,
+                  lineage: Optional[Dict[str, str]] = None) -> None:
             """Push one raw candidate through the local validation funnel."""
             st["raw"] += 1
             if fallback:
@@ -1740,6 +1900,7 @@ class Optimizer:
                     pool_fps.append(fp)
             pool.append(smi)
             pool_sources.append(source)
+            pool_lineages.append(dict(lineage or {}))
             pool_set.add(smi)
 
         def consume(rows, specs, fallback: bool, cap: float) -> int:
@@ -1750,11 +1911,18 @@ class Optimizer:
                 examined += 1
                 ids = [int(v) for v in row if int(v) != PAD_ID]
                 smi = decode_sequence(ids, self.vocab) if self.vocab is not None else None
+                lineage: Dict[str, str] = {}
+                channel = spec.get("bandit_channel")
+                if channel in BANDIT_CHANNELS:
+                    lineage["channel"] = str(channel)
+                    depth = spec.get("bandit_depth")
+                    if depth in BANDIT_DEPTHS:
+                        lineage["depth"] = str(depth)
                 query = None if fallback else spec.get("core_query")
                 if query is not None and smi is not None and not self.core_ok(smi, query):
                     st["core_rejected"] += 1
                     if len(deferred) < MAX_DEFERRED:
-                        deferred.append(smi)
+                        deferred.append((smi, lineage))
                     else:
                         st["screened_out"] += 1
                     continue
@@ -1762,7 +1930,8 @@ class Optimizer:
                     st["core_kept"] += 1
                     kinds[spec.get("core_kind", "core")] += 1
                 offer(smi, "fallback" if fallback else spec["source"], fallback,
-                      CORE_SIM_CAP if query is not None else cap)
+                      CORE_SIM_CAP if query is not None else cap,
+                      lineage=None if fallback else lineage)
             return examined
 
         noise = 0.3 + 0.5 * min(1.0, self.dup_rate)
@@ -1772,6 +1941,11 @@ class Optimizer:
                 break
             specs = self.make_specs(self.pool_size(), regime, elites, has_core,
                                     force_prior)
+            for spec in specs:
+                channel = spec.get("bandit_channel")
+                if channel in BANDIT_CHANNELS:
+                    requested_arms[self.bandit_arm_key(
+                        str(channel), spec.get("bandit_depth"))] += 1
             st["core_specs"] += sum(1 for s in specs if s.get("core_query") is not None)
             rows = self.generate(specs, noise=1.0 if force_prior else noise,
                                  temperature=1.0)
@@ -1786,9 +1960,9 @@ class Optimizer:
         # core-losing constrained candidates are still valid flow proposals: use
         # them before falling back to the unconditional prior.
         while len(pool) < PRESCREEN_POOL and deferred_used < len(deferred):
-            smi = deferred[deferred_used]
+            smi, lineage = deferred[deferred_used]
             deferred_used += 1
-            offer(smi, "constrained_offcore", False, SIM_CAP)
+            offer(smi, "constrained_offcore", False, SIM_CAP, lineage=lineage)
 
         fb_passes = 0
         while len(pool) < PRESCREEN_POOL and fb_passes < MAX_FALLBACK_PASSES:
@@ -1843,8 +2017,21 @@ class Optimizer:
         selected = self.prescreen(pool)
         emitted = [pool[index] for index in selected]
         selected_sources = [pool_sources[index] for index in selected]
+        selected_lineages = [pool_lineages[index] for index in selected]
+        self.pending_lineage = {
+            smi: dict(lineage) for smi, lineage in zip(emitted, selected_lineages)
+            if lineage.get("channel") in BANDIT_CHANNELS
+        }
         sources = collections.Counter(selected_sources)
         all_sources = collections.Counter(pool_sources)
+        pool_arms = collections.Counter(
+            self.bandit_arm_key(lineage["channel"], lineage.get("depth"))
+            for lineage in pool_lineages if lineage.get("channel") in BANDIT_CHANNELS
+        )
+        selected_arms = collections.Counter(
+            self.bandit_arm_key(lineage["channel"], lineage.get("depth"))
+            for lineage in selected_lineages if lineage.get("channel") in BANDIT_CHANNELS
+        )
         st["prescreened_out"] = max(0, len(pool) - len(emitted))
         fb_emitted = sum(count for src, count in sources.items()
                          if src in FALLBACK_SOURCES)
@@ -1889,6 +2076,13 @@ class Optimizer:
             "prescreen_pool": int(len(pool)),
             "pool_sources": {k: int(v) for k, v in sorted(all_sources.items())},
             "sources": {k: int(v) for k, v in sorted(sources.items())},
+            "bandit_requested_arms": {k: int(v)
+                                      for k, v in sorted(requested_arms.items())},
+            "bandit_pool_arms": {k: int(v) for k, v in sorted(pool_arms.items())},
+            "bandit_selected_arms": {k: int(v)
+                                      for k, v in sorted(selected_arms.items())},
+            "bandit_posterior": self.bandit_snapshot(),
+            "bandit_feedback_previous": self.bandit_last_feedback,
             "gp_models": sorted(self.gp_models),
             "gp_weights": {k: round(v, 6)
                            for k, v in sorted(self.gp_last_weights.items())},
@@ -1907,6 +2101,13 @@ class Optimizer:
     def observe(self, accepted: List[Dict[str, Any]]) -> None:
         t_begin = time.monotonic()
         batch_scores = [float(a["score"]) for a in accepted]
+        prior_scores = sorted(self.scores())
+        incumbent_before = max(prior_scores) if prior_scores else None
+        upper_before: Optional[float] = None
+        if prior_scores:
+            upper_index = max(0, int(math.ceil(
+                BANDIT_UPPER_QUANTILE * len(prior_scores))) - 1)
+            upper_before = prior_scores[min(upper_index, len(prior_scores) - 1)]
         labeled: List[Tuple[str, float]] = []
         for entry in accepted:
             smi = entry.get("canonical_smiles") or entry["smiles"]
@@ -1914,6 +2115,17 @@ class Optimizer:
             if canon is not None:
                 smi = Chem.MolToSmiles(canon, canonical=True, isomericSmiles=True)
             labeled.append((smi, float(entry["score"])))
+
+        # Use only held-out oracle outcomes and thresholds fixed before this
+        # batch.  This state changes subsequent pool composition but never the
+        # flow's token-level fine-tuning targets.
+        self.update_bandit(labeled, incumbent_before, upper_before)
+        if self.bandit_last_feedback["attributed"]:
+            jlog({"event": "flow_allocation_update", "batch": self.batch_index,
+                  "incumbent_before": incumbent_before,
+                  "upper_tail_before": upper_before,
+                  "feedback": self.bandit_last_feedback,
+                  "posterior": self.bandit_snapshot()})
 
         # The fitted models predate this batch, so this is honest predictive
         # evidence for choosing among complementary molecular representations.
