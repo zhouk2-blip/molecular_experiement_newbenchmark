@@ -21,8 +21,10 @@ relative-gain expected improvement are retained in their causal roles.  After
 each feedback batch, six complementary Tanimoto-kernel Gaussian processes fit
 the task's absolute score surface.  Their prequential predictive likelihoods
 weight an absolute-score expected-improvement critic, which is fused with the
-lineage critic to prescreen the same whole-fragment candidate pool before ten
-molecules consume oracle calls.
+lineage critic.  Every original stochastic repair remains in the pool, while a
+bounded second decode enumerates high-logit, attachment-compatible one-hop
+siblings at each masked coordinate; the unchanged critic reranks their expanded
+union before ten molecules consume oracle calls.
 
 The implementation is inspired by the official GenMol implementation
 (https://github.com/NVIDIA-BioNeMo/genmol) and the official genetic-GFlowNet
@@ -86,6 +88,7 @@ GP_NOISE = 0.10
 GP_JITTER = 1e-6
 GP_FINGERPRINTS = ("ecfp", "fcfp", "rdk", "atom_pair", "torsion", "maccs")
 ABSOLUTE_EI_FUSION_WEIGHT = 0.70
+SIBLINGS_PER_COORDINATE = 2
 
 
 def log(message: str) -> None:
@@ -1724,6 +1727,10 @@ class HybridOptimizer:
                 values = torch.where(reveal, draws, values)
                 active &= ~reveal
                 values = torch.where(active, torch.full_like(values, MASK_ID), values)
+        # Preserve the parent's stochastic decode from every specification as
+        # the baseline pool.  Siblings are appended only after all baselines so
+        # a sibling duplicate can never displace an otherwise novel baseline
+        # when _offer performs canonical deduplication.
         output: List[Candidate] = []
         rows = values.detach().cpu().numpy()
         for row, (encoding, spec, _ids, _mask) in zip(rows, encoded):
@@ -1738,6 +1745,100 @@ class HybridOptimizer:
                     spec.all_fragments,
                 )
             )
+
+        self.generation_counter["baseline_children"] += len(output)
+
+        # The old hot path drew just one token sequence for each masked repair.
+        # Re-mask each coordinate of that completed draw in turn, evaluate all
+        # coordinates in one bounded model call, and append the highest-logit
+        # typed alternatives as one-hop siblings.  Each sibling keeps exactly
+        # the original evaluated-root parents and source; it is never reused as
+        # an anchor, transferred to another scaffold, or fed into a second hop.
+        coordinate_rows: List[Tuple[int, int]] = []
+        for row_index, (_encoding, spec, _ids, mask) in enumerate(encoded):
+            if spec.source not in ("graph_ga_repair", "direct_diffusion"):
+                continue
+            coordinate_rows.extend(
+                (row_index, position)
+                for position, was_masked in enumerate(mask)
+                if was_masked
+            )
+        if not coordinate_rows:
+            return output
+
+        base_indices = torch.tensor(
+            [row_index for row_index, _position in coordinate_rows],
+            dtype=torch.long,
+            device=self.dev,
+        )
+        positions = torch.tensor(
+            [position for _row_index, position in coordinate_rows],
+            dtype=torch.long,
+            device=self.dev,
+        )
+        enumeration_values = values.index_select(0, base_indices).clone()
+        enumeration_signatures = signatures.index_select(0, base_indices)
+        enumeration_edges = edge_types.index_select(0, base_indices)
+        enumeration_valid = valid.index_select(0, base_indices)
+        enumeration_row_ids = torch.arange(
+            len(coordinate_rows), dtype=torch.long, device=self.dev
+        )
+        enumeration_values[enumeration_row_ids, positions] = MASK_ID
+        enumeration_level = (
+            1.0 / enumeration_valid.sum(dim=1).clamp_min(1).float()
+        )
+        with torch.no_grad():
+            with torch.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
+                sibling_logits, _view_embedding = self.model(
+                    enumeration_values,
+                    enumeration_signatures,
+                    enumeration_edges,
+                    enumeration_level,
+                    enumeration_valid,
+                )
+        sibling_logits = sibling_logits.float()
+        sibling_count = 0
+        for enumeration_index, (row_index, position) in enumerate(coordinate_rows):
+            encoding, spec, _ids, _mask = encoded[row_index]
+            baseline_token = int(rows[row_index, position])
+            original_token = int(encoding.ids[position])
+            allowed = [
+                value
+                for value in self.vocab.by_signature.get(
+                    encoding.signatures[position], ()
+                )
+                if value not in (original_token, baseline_token)
+            ]
+            if not allowed:
+                continue
+            allowed_tensor = torch.tensor(
+                allowed, dtype=torch.long, device=self.dev
+            )
+            local_logits = sibling_logits[
+                enumeration_index, position, allowed_tensor
+            ]
+            sibling_total = min(SIBLINGS_PER_COORDINATE, len(allowed))
+            selected = torch.topk(local_logits, sibling_total).indices.tolist()
+            for local_index in selected:
+                sibling_ids = rows[row_index, : len(encoding.ids)].copy()
+                sibling_ids[position] = allowed[int(local_index)]
+                output.append(
+                    Candidate(
+                        assemble_graph(encoding, sibling_ids, self.vocab),
+                        spec.source,
+                        spec.smiles,
+                        spec.parents,
+                        spec.edit + "+logit_sibling",
+                        spec.strength,
+                        spec.all_fragments,
+                    )
+                )
+                sibling_count += 1
+                self.generation_counter[
+                    "sibling_" + spec.source
+                ] += 1
+        self.generation_counter["sibling_coordinates"] += len(coordinate_rows)
+        self.generation_counter["sibling_enumerated"] += sibling_count
         return output
 
     def _proposal_specs(self, count: int) -> List[RepairSpec]:
@@ -2091,6 +2192,16 @@ class HybridOptimizer:
             self.emitted_source[smiles] = candidate.source
             self.emitted_lineage[smiles] = candidate
         self.generation_counter["emitted"] += len(chosen)
+        selected_siblings = [
+            candidate
+            for candidate in chosen
+            if "+logit_sibling" in candidate.edit
+        ]
+        self.generation_counter["sibling_selected"] += len(selected_siblings)
+        for candidate in selected_siblings:
+            self.generation_counter[
+                "sibling_selected_" + candidate.source
+            ] += 1
         jlog(
             {
                 "event": "generation",
@@ -2103,6 +2214,38 @@ class HybridOptimizer:
                 "raw": int(self.generation_counter["raw"]),
                 "invalid": int(self.generation_counter["invalid"]),
                 "duplicate": int(self.generation_counter["duplicate"]),
+                "baseline_children": int(
+                    self.generation_counter["baseline_children"]
+                ),
+                "sibling_coordinates": int(
+                    self.generation_counter["sibling_coordinates"]
+                ),
+                "sibling_enumerated": int(
+                    self.generation_counter["sibling_enumerated"]
+                ),
+                "sibling_sources": {
+                    source: int(
+                        self.generation_counter["sibling_" + source]
+                    )
+                    for source in ("direct_diffusion", "graph_ga_repair")
+                },
+                "sibling_selected": len(selected_siblings),
+                "sibling_selected_cumulative": int(
+                    self.generation_counter["sibling_selected"]
+                ),
+                "sibling_selected_sources": dict(
+                    collections.Counter(
+                        candidate.source for candidate in selected_siblings
+                    )
+                ),
+                "sibling_selected_sources_cumulative": {
+                    source: int(
+                        self.generation_counter[
+                            "sibling_selected_" + source
+                        ]
+                    )
+                    for source in ("direct_diffusion", "graph_ga_repair")
+                },
                 "elapsed_s": round(self.elapsed(), 2),
                 "batch_s": round(time.monotonic() - began, 2),
             }
