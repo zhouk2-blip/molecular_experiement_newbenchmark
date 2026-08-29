@@ -19,6 +19,7 @@ import selfies as sf
 import torch
 from rdkit import Chem, RDLogger
 from rdkit.Chem import rdFingerprintGenerator
+from scipy.special import erfcx, ndtr
 from torch import Tensor, nn
 from torch.nn import functional as F
 
@@ -51,6 +52,16 @@ THOMPSON_POOL_TARGET = 48
 # ratio for the quality-weighted k-DPP target.
 SET_SWAP_STEPS = 640
 QUALITY_LOG_WEIGHT = 0.65
+
+# A Thompson proposal is credible for the downstream set sampler when its
+# incumbent-relative EI is within one order of magnitude of the strongest EI
+# in the current pool.  The relaxed floor keeps enough alternatives for
+# negative dependence to operate, while the cap prevents a nearly flat EI tail
+# from restoring the parent's covariance-dominated 96-molecule state space.
+LOG_EI_CREDIBLE_RATIO = 0.10
+LOG_EI_FEASIBLE_MIN = 2 * PROPOSAL_BATCH_SIZE
+LOG_EI_FEASIBLE_MAX = THOMPSON_POOL_TARGET
+LOG_EI_QUALITY_FLOOR = -6.0
 
 MORGAN_GENERATOR = rdFingerprintGenerator.GetMorganGenerator(
     radius=3,
@@ -470,6 +481,73 @@ def tanimoto_torch(left: Tensor, right: Tensor) -> Tensor:
     return intersections / unions
 
 
+def log1mexp(values: np.ndarray) -> np.ndarray:
+    """Accurately compute log(1 - exp(x)) for finite x < 0."""
+
+    values = np.asarray(values, dtype=np.float64)
+    output = np.empty_like(values)
+    cutoff = -math.log(2.0)
+    far = values < cutoff
+    output[far] = np.log1p(-np.exp(values[far]))
+    output[~far] = np.log(-np.expm1(values[~far]))
+    return output
+
+
+def incumbent_log_expected_improvement(
+    means: np.ndarray,
+    variances: np.ndarray,
+    incumbent: float,
+) -> np.ndarray:
+    """Tail-stable analytic LogEI in the GP's standardized target space.
+
+    For standardized improvement ``u``, EI / sigma is
+    ``phi(u) + u Phi(u)``.  Direct evaluation cancels in the negative tail, so
+    that branch is rearranged with the scaled complementary error function.
+    The extreme-tail asymptote also avoids rounding ``log(1 - exp(w))`` to
+    negative infinity.
+    """
+
+    mean_values = np.asarray(means, dtype=np.float64)
+    variance_values = np.asarray(variances, dtype=np.float64)
+    deviations = np.sqrt(np.maximum(variance_values, 1.0e-12))
+    standardized = (mean_values - float(incumbent)) / deviations
+    log_phi = -0.5 * np.square(standardized) - 0.5 * math.log(2.0 * math.pi)
+    log_scaled_ei = np.empty_like(standardized)
+
+    upper = standardized > -1.0
+    if np.any(upper):
+        values = standardized[upper]
+        scaled_ei = np.exp(log_phi[upper]) + values * ndtr(values)
+        log_scaled_ei[upper] = np.log(
+            np.maximum(scaled_ei, np.finfo(np.float64).tiny)
+        )
+
+    lower = ~upper
+    moderate = lower & (standardized > -1.0e6)
+    if np.any(moderate):
+        values = standardized[moderate]
+        # log(|u| Phi(u) / phi(u)); this remains accurate where separately
+        # evaluating Phi and phi would underflow or catastrophically cancel.
+        ratio_log = np.log(
+            erfcx(-values / math.sqrt(2.0)) * np.abs(values)
+        ) + 0.5 * math.log(math.pi / 2.0)
+        ratio_log = np.minimum(
+            ratio_log, -np.finfo(np.float64).eps
+        )
+        log_scaled_ei[moderate] = log_phi[moderate] + log1mexp(
+            ratio_log
+        )
+
+    extreme = lower & ~moderate
+    if np.any(extreme):
+        values = standardized[extreme]
+        log_scaled_ei[extreme] = (
+            log_phi[extreme] - 2.0 * np.log(np.abs(values))
+        )
+
+    return np.log(deviations) + log_scaled_ei
+
+
 class TanimotoGP:
     """Exact, task-local GP over Morgan-count Tanimoto similarities."""
 
@@ -481,6 +559,7 @@ class TanimotoGP:
         self.noise_variance = 0.03
         self.target_mean = 0.0
         self.target_scale = 1.0
+        self.best_standardized = 0.0
 
     @classmethod
     def fit(
@@ -497,6 +576,7 @@ class TanimotoGP:
         result.target_mean = float(targets.mean())
         result.target_scale = max(float(targets.std()), 0.05)
         standardized = (targets - result.target_mean) / result.target_scale
+        result.best_standardized = float(standardized.max())
         response = torch.as_tensor(
             standardized, dtype=torch.float64, device=device
         )[:, None]
@@ -993,7 +1073,7 @@ class CowboysKDPPOptimizer:
             reverse=True,
         )[:THOMPSON_POOL_LIMIT]
         stats: dict[str, int | float | str] = {
-            "path": "frozen_thompson_pcn_to_regularized_kdpp",
+            "path": "frozen_thompson_pcn_to_logei_feasible_regularized_kdpp",
             "pcn_chains": PCN_CHAIN_COUNT,
             "pcn_steps": PCN_STEPS,
             "pcn_initialization_retries": initialization_retries,
@@ -1084,13 +1164,54 @@ class CowboysKDPPOptimizer:
         gp: TanimotoGP,
         pool: Sequence[ThompsonCandidate],
     ) -> tuple[list[str], dict[str, int | float]]:
-        """Run a ten-state set-swap chain on Q(I + sigma^-2 Kpost)Q."""
+        """Filter by incumbent LogEI, then sample Q(I + sigma^-2 Kpost)Q."""
 
+        source_pool_size = len(pool)
         features = np.stack([candidate.features for candidate in pool])
-        _, posterior_covariance = gp.posterior(features)
-        posterior_covariance = 0.5 * (
-            posterior_covariance + posterior_covariance.T
+        posterior_means, source_covariance = gp.posterior(features)
+        source_covariance = 0.5 * (
+            source_covariance + source_covariance.T
         )
+        source_variances = np.maximum(
+            np.diag(source_covariance), 1.0e-12
+        )
+        source_log_ei = incumbent_log_expected_improvement(
+            posterior_means,
+            source_variances,
+            gp.best_standardized,
+        )
+        if not np.all(np.isfinite(source_log_ei)):
+            raise RuntimeError("incumbent-relative LogEI was not finite")
+
+        # Independent frozen Thompson values are useful for constructing the
+        # proposal pool but are not comparable across chains.  A common GP and
+        # incumbent make these LogEI values comparable before covariance volume
+        # is allowed to choose a negatively dependent batch.
+        ordering = np.argsort(-source_log_ei, kind="stable")
+        best_log_ei = float(source_log_ei[int(ordering[0])])
+        credible_cutoff = best_log_ei + math.log(LOG_EI_CREDIBLE_RATIO)
+        credible = ordering[
+            source_log_ei[ordering] >= credible_cutoff
+        ]
+        credible_count = int(len(credible))
+        minimum_size = min(LOG_EI_FEASIBLE_MIN, source_pool_size)
+        if credible_count < minimum_size:
+            # Relax feasibility in LogEI order only far enough to keep swaps
+            # and the regularized k-DPP's negative dependence operational.
+            feasible_indices = ordering[:minimum_size]
+            fallback_added = minimum_size - credible_count
+        else:
+            feasible_indices = credible
+            fallback_added = 0
+        if len(feasible_indices) > LOG_EI_FEASIBLE_MAX:
+            feasible_indices = feasible_indices[:LOG_EI_FEASIBLE_MAX]
+        capped_count = max(0, credible_count - len(feasible_indices))
+
+        pool = [pool[int(index)] for index in feasible_indices]
+        posterior_covariance = source_covariance[
+            np.ix_(feasible_indices, feasible_indices)
+        ]
+        log_ei = source_log_ei[feasible_indices]
         sigma_squared = max(float(gp.noise_variance), 1.0e-4)
         # This is the regularized mutual-information kernel named in the
         # intent.  Its principal determinants reward posterior volume while
@@ -1100,13 +1221,12 @@ class CowboysKDPPOptimizer:
             + posterior_covariance / sigma_squared
         )
 
-        draw_values = np.asarray(
-            [candidate.draw_value for candidate in pool], dtype=np.float64
-        )
-        center = float(np.median(draw_values))
-        scale = max(float(np.std(draw_values)), 0.35)
+        # A common shift cancels for a fixed-cardinality DPP, so anchoring at
+        # the best LogEI is numerically safe without self-centering the pool.
+        # The floor applies only to relaxed fallback members and keeps them
+        # available to the diversity sampler instead of making swaps singular.
         log_quality = QUALITY_LOG_WEIGHT * np.clip(
-            (draw_values - center) / scale, -3.0, 3.0
+            log_ei - float(log_ei.max()), LOG_EI_QUALITY_FLOOR, 0.0
         )
 
         def log_target(indices: np.ndarray) -> tuple[float, float]:
@@ -1150,8 +1270,19 @@ class CowboysKDPPOptimizer:
         if len(selected) != PROPOSAL_BATCH_SIZE or len(set(selected)) != len(selected):
             raise RuntimeError("k-DPP set-swap chain did not return a unique set")
         selected_covariance = posterior_covariance[np.ix_(current, current)]
+        selected_log_ei = log_ei[current]
         upper = selected_covariance[np.triu_indices(PROPOSAL_BATCH_SIZE, k=1)]
         return selected, {
+            "logei_source_pool_size": source_pool_size,
+            "logei_credible_count": credible_count,
+            "logei_feasible_pool_size": len(pool),
+            "logei_fallback_added": fallback_added,
+            "logei_capped_count": capped_count,
+            "logei_best": best_log_ei,
+            "logei_credible_cutoff": credible_cutoff,
+            "selected_logei_min": float(selected_log_ei.min()),
+            "selected_logei_mean": float(selected_log_ei.mean()),
+            "selected_logei_max": float(selected_log_ei.max()),
             "kdpp_pool_size": len(pool),
             "kdpp_swap_steps": SET_SWAP_STEPS,
             "kdpp_accepted_swaps": accepted,
