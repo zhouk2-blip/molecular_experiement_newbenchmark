@@ -17,11 +17,14 @@ Method (InVirtuoGen family, arXiv:2509.26405 / github.com/invirtuolabs/InVirtuoG
   sampling time -- the model refines rather than completes.
 * Sampler ........... the discrete-flow update of the reference implementation,
   ``p(x_{t+h}^i) = d_{x_t^i} + h / (1 - t) * (p_{1|t}(. | x_t) - d_{x_t^i})``,
-  applied to *all* positions simultaneously with Gumbel noise damped by
-  ``(1 - t)``.  ``ETA = 1`` keeps the sampling trajectory on the training path
-  (the fraction of positions still holding source noise stays ``1 - t``), so a
-  partially re-noised elite is a genuine ``x_t`` of that elite, and the final
-  step re-refines every position at once.
+  applied to all revisable positions simultaneously with Gumbel noise damped by
+  ``(1 - t)``.  Every context carries its intended uniform-source time directly:
+  the Bernoulli partial re-noising and the sampler use that same time rather than
+  inferring it from the finite realized keep count.  Hard-clamped core tokens are
+  conditioning coordinates only, so neither their number nor their unchanged
+  state advances the clock for the free decorations.  ``ETA = 1`` therefore
+  keeps those free coordinates on the training path, and the final step
+  re-refines every revisable position at once.
 * Proposal .......... each candidate is produced by partially RE-NOISING an
   already-scored elite back to flow time ``t`` and then re-refining ALL token
   positions simultaneously.  ``t`` is the continuous, scale-free
@@ -1599,7 +1602,6 @@ class Optimizer:
 
         xn = self.np_rng.integers(self.vocab.first_content, V, size=(b, width),
                                   dtype=np.int64)
-        initn = np.zeros((b, width), dtype=np.int64)
         clampn = np.zeros((b, width), dtype=bool)
         maskn = np.zeros((b, width), dtype=bool)
         tstartn = np.zeros(b, dtype=np.float32)
@@ -1607,39 +1609,38 @@ class Optimizer:
         for i, spec in enumerate(specs):
             length = max(12, min(width, int(spec["length"])))
             maskn[i, :length] = True
-            n_data = 0
+            # ``flow_time`` is the intended conditional-path coordinate, not an
+            # estimate from the realized number of clean tokens.  A Bernoulli
+            # x_t draw has finite-sample variation in that count while still
+            # being a state at exactly this supplied t.
+            flow_time = min(0.92, max(0.0, float(spec.get("flow_time", 0.0))))
+            tstartn[i] = flow_time
             data_ids = spec.get("data")
             if data_ids:
                 arr = np.asarray(data_ids[:length], dtype=np.int64)
                 m = int(arr.shape[0])
-                keep = self.np_rng.random(m) < float(spec.get("keep_t", 0.0))
+                keep = self.np_rng.random(m) < flow_time
                 xn[i, :m] = np.where(keep, arr, xn[i, :m])
-                n_data += int(keep.sum())
             prompt = spec.get("prompt")
             if prompt:
                 arr = np.asarray(prompt[:length], dtype=np.int64)
                 p = int(arr.shape[0])
                 xn[i, :p] = arr
-                initn[i, :p] = arr
                 clampn[i, :p] = True
-                n_data += p
                 tail = spec.get("tail_data")
                 if tail:
                     seg = np.asarray(tail[: max(0, length - p)], dtype=np.int64)
                     m = int(seg.shape[0])
                     if m > 0:
-                        keep = self.np_rng.random(m) < float(spec.get("tail_keep", 0.5))
+                        keep = self.np_rng.random(m) < flow_time
                         xn[i, p:p + m] = np.where(keep, seg, xn[i, p:p + m])
-                        n_data += int(keep.sum())
-            tstartn[i] = min(0.92, n_data / float(length))
 
         xn = np.where(maskn, xn, PAD_ID)
-        has_clamp = bool(clampn.any())
         x = torch.from_numpy(xn).to(dev)
         token_mask = torch.from_numpy(maskn).to(dev)
         t_start = torch.from_numpy(tstartn).to(dev)
-        clamp = torch.from_numpy(clampn).to(dev) if has_clamp else None
-        init = torch.from_numpy(initn).to(dev) if has_clamp else None
+        clamp = torch.from_numpy(clampn).to(dev)
+        revisable = token_mask & ~clamp
 
         steps = self.flow_steps()
         dt = (1.0 - t_start) / steps
@@ -1673,10 +1674,16 @@ class Optimizer:
                 coef = (h / remain).clamp(0.0, 1.0)[:, None, None]
                 onehot = F.one_hot(x, V).float()
                 mixed = (onehot + coef * (probs - onehot)).clamp_min(0.0)
-                new = torch.multinomial(mixed.view(-1, V), 1).view(b, width)
-                x = torch.where(token_mask, new, x)
-                if clamp is not None:
-                    x = torch.where(clamp, init, x)
+                # A hard core is context, not a flow state to update and restore.
+                # Sampling only the free coordinates makes that distinction
+                # explicit and also leaves PAD outside the categorical process.
+                flat_revisable = revisable.reshape(-1)
+                sampled = torch.multinomial(
+                    mixed.reshape(-1, V)[flat_revisable], 1
+                ).squeeze(1)
+                new_flat = x.reshape(-1).clone()
+                new_flat[flat_revisable] = sampled
+                x = new_flat.view(b, width)
                 t = t + dt
             x = torch.where(token_mask, x, torch.full_like(x, PAD_ID))
         rows = x.cpu().numpy()
@@ -1790,7 +1797,8 @@ class Optimizer:
         lengths = self.sample_length(n)
         if force_prior or regime == "blind" or not elites:
             for i in range(n):
-                specs.append({"length": int(lengths[i]), "source": "prior"})
+                specs.append({"length": int(lengths[i]), "source": "prior",
+                              "flow_time": 0.0})
             return specs
         weights = self.mixture(regime, has_core)
         keys = list(weights.keys())
@@ -1798,7 +1806,8 @@ class Optimizer:
         for i in range(n):
             source = self.rng.choices(keys, weights=probs, k=1)[0]
             if source == "prior":
-                specs.append({"length": int(lengths[i]), "source": "prior"})
+                specs.append({"length": int(lengths[i]), "source": "prior",
+                              "flow_time": 0.0})
                 continue
             if source == "constrained":
                 con = self.core_constraint(elites)
@@ -1810,10 +1819,12 @@ class Optimizer:
                     spec: Dict[str, Any] = {"length": length, "prompt": prompt,
                                             "source": "constrained",
                                             "core_query": con["query"],
-                                            "core_kind": con["kind"]}
+                                            "core_kind": con["kind"],
+                                            "flow_time": 0.0}
                     if tail:
+                        flow_time = lo + (hi - lo) * self.rng.random()
                         spec["tail_data"] = tail
-                        spec["tail_keep"] = lo + (hi - lo) * self.rng.random()
+                        spec["flow_time"] = flow_time
                     specs.append(spec)
                     continue
             parent = self.pick_parent(elites)
@@ -1821,13 +1832,14 @@ class Optimizer:
             t_keep = lo + (hi - lo) * self.rng.random()
             jitter = self.rng.randint(-6, 6)
             length = max(12, min(self.block, len(ids) + jitter))
-            specs.append({"length": length, "data": ids, "keep_t": t_keep,
+            specs.append({"length": length, "data": ids, "flow_time": t_keep,
                           "source": "renoise"})
         return specs
 
     def prior_specs(self, n: int) -> List[Dict[str, Any]]:
         lengths = self.sample_length(n)
-        return [{"length": int(lengths[i]), "source": "fallback"} for i in range(n)]
+        return [{"length": int(lengths[i]), "source": "fallback",
+                 "flow_time": 0.0} for i in range(n)]
 
     # -- batch assembly ----------------------------------------------------
 
