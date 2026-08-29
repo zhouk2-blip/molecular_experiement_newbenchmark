@@ -59,6 +59,14 @@ Method (InVirtuoGen family, arXiv:2509.26405 / github.com/invirtuolabs/InVirtuoG
   local-penalizes similar choices before selecting the ten molecules that consume
   oracle calls.  Thus the flow remains the proposal generator while score
   feedback directly decides which of its generated molecules are evaluated.
+  A no-gradient exponential-moving-average shadow of the same flow is updated
+  after every online rank step.  Once the complete current-policy endpoint and
+  terminal-sibling pool has been assembled, a bounded set of the exact same
+  prior/core/re-noise contexts is replayed through that slow policy with its
+  original stochastic state.  The shadow endpoints and compatible terminal
+  siblings are appended to the same deduplicated pool before the unchanged
+  global GP selection, while the live policy and all proposal RNG streams retain
+  precisely the state they would have had without the replay.
 * Fallback .......... if the flow cannot fill a batch, the bounded fallback is
   prior sampling from the same flow at a raised temperature; the last resort is
   attachment-typed recombination of fragments taken from the scored molecules,
@@ -83,6 +91,7 @@ from __future__ import annotations
 
 import argparse
 import collections
+import copy
 import hashlib
 import json
 import math
@@ -131,6 +140,8 @@ MAX_FALLBACK_PASSES = 4
 MAX_RECOMBINATIONS = 400
 PRESCREEN_POOL = 64             # broad flow pool ranked before ten oracle calls
 SIBLINGS_PER_STATE = 2          # bounded alternative terminal branches per endpoint
+EMA_DECAY = 0.995               # long-memory shadow across 232 online rank updates
+EMA_MATCHED_STATES = 24         # bounded shadow contexts appended per proposal round
 GP_NOISE = 0.10                 # observation variance in standardized-score space
 GP_JITTER = 1e-6
 GP_FINGERPRINTS = ("ecfp", "fcfp", "rdk", "atom_pair", "torsion", "maccs")
@@ -993,6 +1004,10 @@ class Optimizer:
         self.sibling_ids_by_class: Dict[str, List[int]] = {}
         self.block = BLOCK
         self.model = None
+        self.ema_model = None
+        self._ema_parameter_pairs: List[Tuple[Any, Any]] = []
+        self._ema_buffer_pairs: List[Tuple[Any, Any]] = []
+        self.ema_updates = 0
         self.torch = None
         self.dev = None
         self.opt = None
@@ -1048,8 +1063,32 @@ class Optimizer:
                                                   betas=(0.9, 0.98), weight_decay=0.0)
                 anchor = np.load(os.path.join(artifact_dir, "anchor.npy"))
                 self.anchor = self.torch.from_numpy(anchor.astype(np.int64))
+                # The slow policy is the very same uniform-source flow, copied
+                # after loading and before any task-local update.  Deep-copying
+                # avoids constructing a second randomly initialized network and
+                # therefore consumes no proposal RNG state.  It never owns an
+                # optimizer and can never receive gradients.
+                try:
+                    ema_model = copy.deepcopy(model)
+                    ema_model.requires_grad_(False)
+                    ema_model.eval()
+                    self.ema_model = ema_model
+                    self._ema_parameter_pairs = list(zip(
+                        ema_model.parameters(), model.parameters()
+                    ))
+                    self._ema_buffer_pairs = list(zip(
+                        ema_model.buffers(), model.buffers()
+                    ))
+                except Exception as exc:    # pragma: no cover - degraded path
+                    self.ema_model = None
+                    self._ema_parameter_pairs = []
+                    self._ema_buffer_pairs = []
+                    log("run: EMA shadow unavailable (%r); using current flow only" % (exc,))
             except Exception as exc:        # pragma: no cover - degraded path
                 self.model = None
+                self.ema_model = None
+                self._ema_parameter_pairs = []
+                self._ema_buffer_pairs = []
                 self.opt = None
                 self.anchor = None
                 log("run: flow model unavailable (%r); fragment recombination only" % (exc,))
@@ -1588,9 +1627,49 @@ class Optimizer:
             self.model = None
             return np.zeros((0, 0), dtype=np.int64), []
 
-    def _generate(self, specs: List[Dict[str, Any]], noise: float, temperature: float):
+    def shadow_generate(self, specs: List[Dict[str, Any]], noise: float,
+                        temperature: float):
+        """Decode matched contexts with the no-gradient slow policy.
+
+        A shadow failure must never disable or mutate the protected live flow.
+        The caller owns RNG save/restore around this method.
+        """
+        if self.ema_model is None or self.vocab is None or not specs:
+            return np.zeros((0, 0), dtype=np.int64), []
+        try:
+            return self._generate(specs, noise, temperature,
+                                  flow_model=self.ema_model)
+        except Exception as exc:            # pragma: no cover - degraded path
+            log("run: EMA shadow sampling failed (%r); using current pool only" % (exc,))
+            return np.zeros((0, 0), dtype=np.int64), []
+
+    def generation_rng_state(self) -> Dict[str, Any]:
+        """Snapshot every RNG stream a flow replay could consume."""
+        state: Dict[str, Any] = {
+            "numpy": copy.deepcopy(self.np_rng.bit_generator.state),
+            "python": self.rng.getstate(),
+        }
+        if self.torch is not None:
+            state["torch_cpu"] = self.torch.get_rng_state().clone()
+            if self.dev is not None and self.dev.type == "cuda":
+                state["torch_cuda"] = self.torch.cuda.get_rng_state(self.dev).clone()
+        return state
+
+    def restore_generation_rng_state(self, state: Dict[str, Any]) -> None:
+        """Restore a flow RNG snapshot without touching either policy."""
+        self.np_rng.bit_generator.state = copy.deepcopy(state["numpy"])
+        self.rng.setstate(state["python"])
+        if self.torch is not None and "torch_cpu" in state:
+            self.torch.set_rng_state(state["torch_cpu"])
+            if (self.dev is not None and self.dev.type == "cuda"
+                    and "torch_cuda" in state):
+                self.torch.cuda.set_rng_state(state["torch_cuda"], self.dev)
+
+    def _generate(self, specs: List[Dict[str, Any]], noise: float, temperature: float,
+                  flow_model=None):
         torch = self.torch
         F = torch.nn.functional
+        active_model = self.model if flow_model is None else flow_model
         b = len(specs)
         width = max(int(s["length"]) for s in specs)
         width = max(12, min(self.block, width))
@@ -1653,7 +1732,7 @@ class Optimizer:
         with torch.no_grad():
             for step in range(steps):
                 with torch.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
-                    logits = self.model(x, t, token_mask)
+                    logits = active_model(x, t, token_mask)
                 logits = logits.float()
                 if step == steps - 1:
                     # These are the generator's probabilities for counterfactual
@@ -1849,38 +1928,62 @@ class Optimizer:
         # cannot be filled with core-preserving proposals.
         deferred: List[Tuple[str, List[np.ndarray], Dict[str, Any]]] = []
         deferred_used = 0
+        # Each entry records the exact stochastic state and task-agnostic specs
+        # of one protected current-policy pass.  Nothing is replayed until every
+        # current endpoint and terminal sibling has entered the pool.
+        shadow_contexts: List[Dict[str, Any]] = []
 
         def offer(smi: Optional[str], source: str, fallback: bool, cap: float,
-                  allow_seen: bool = False, sibling: bool = False) -> bool:
+                  allow_seen: bool = False, sibling: bool = False,
+                  ema: bool = False, affects_dup: bool = True) -> bool:
             """Push one raw candidate through the local validation funnel."""
             st["raw"] += 1
+            if affects_dup:
+                st["baseline_raw"] += 1
             if fallback:
                 st["fb_raw"] += 1
             if sibling:
                 st["sibling_raw"] += 1
+            if ema:
+                st["ema_raw"] += 1
+                st["ema_sibling_raw" if sibling else "ema_endpoint_raw"] += 1
             if smi is None:
                 st["invalid"] += 1
                 if sibling:
                     st["sibling_invalid"] += 1
+                if ema:
+                    st["ema_invalid"] += 1
                 return False
             if smi in self.seen and not allow_seen:
                 st["previously_seen"] += 1
+                if affects_dup:
+                    st["baseline_duplicates"] += 1
                 if sibling:
                     st["sibling_seen"] += 1
+                if ema:
+                    st["ema_seen"] += 1
                 return False
             if smi in pool_set:
                 st["within_batch"] += 1
+                if affects_dup:
+                    st["baseline_duplicates"] += 1
                 if sibling:
                     st["sibling_duplicate"] += 1
+                if ema:
+                    st["ema_duplicate"] += 1
                 return False
             if cap < 1.0 and pool_fps:
                 fp = self.fingerprint(smi)
                 if fp is not None:
                     if max(DataStructs.BulkTanimotoSimilarity(fp, pool_fps)) > cap:
                         st["within_batch"] += 1
+                        if affects_dup:
+                            st["baseline_duplicates"] += 1
                         st["near_duplicate"] += 1
                         if sibling:
                             st["sibling_duplicate"] += 1
+                        if ema:
+                            st["ema_duplicate"] += 1
                         return False
                     pool_fps.append(fp)
             elif cap < 1.0:
@@ -1892,6 +1995,9 @@ class Optimizer:
             pool_set.add(smi)
             if sibling:
                 st["sibling_pool"] += 1
+            if ema:
+                st["ema_pool"] += 1
+                st["ema_sibling_pool" if sibling else "ema_endpoint_pool"] += 1
             return True
 
         def queue_branches(branches: Sequence[np.ndarray], spec: Dict[str, Any],
@@ -1902,6 +2008,21 @@ class Optimizer:
         def screen_branches(count: int) -> None:
             st["screened_out"] += int(count)
             st["sibling_screened"] += int(count)
+
+        def generate_current(specs: List[Dict[str, Any]], noise: float,
+                             temperature: float):
+            context = None
+            if self.ema_model is not None:
+                context = {
+                    "specs": [dict(spec) for spec in specs],
+                    "noise": float(noise),
+                    "temperature": float(temperature),
+                    "rng": self.generation_rng_state(),
+                }
+            rows, terminal_siblings = self.generate(specs, noise, temperature)
+            if context is not None and len(rows) > 0:
+                shadow_contexts.append(context)
+            return rows, terminal_siblings
 
         def consume(rows, terminal_siblings, specs, fallback: bool, cap: float) -> int:
             examined = 0
@@ -1947,7 +2068,7 @@ class Optimizer:
             specs = self.make_specs(self.pool_size(), regime, elites, has_core,
                                     force_prior)
             st["core_specs"] += sum(1 for s in specs if s.get("core_query") is not None)
-            rows, terminal_siblings = self.generate(
+            rows, terminal_siblings = generate_current(
                 specs, noise=1.0 if force_prior else noise, temperature=1.0
             )
             st["sibling_enumerated"] += sum(len(value) for value in terminal_siblings)
@@ -1976,7 +2097,7 @@ class Optimizer:
         while len(pool) < PRESCREEN_POOL and fb_passes < MAX_FALLBACK_PASSES:
             fb_passes += 1
             specs = self.prior_specs(self.pool_size())
-            rows, terminal_siblings = self.generate(
+            rows, terminal_siblings = generate_current(
                 specs, noise=1.0, temperature=1.0 + 0.1 * fb_passes
             )
             st["sibling_enumerated"] += sum(len(value) for value in terminal_siblings)
@@ -2044,7 +2165,91 @@ class Optimizer:
                 continue
             sibling_source = "sibling_" + base_source
             fallback_sibling = base_source in FALLBACK_SOURCES
-            offer(smi, sibling_source, fallback_sibling, 1.0, sibling=True)
+            offer(smi, sibling_source, fallback_sibling, 1.0, sibling=True,
+                  affects_dup=False)
+
+        # Only now is the complete current-policy endpoint-plus-sibling pool
+        # immutable.  Replay a bounded prefix of the exact contexts from the
+        # protected flow passes through the slow policy.  Replaying the full
+        # original tensor batch is important: slicing specs first would change
+        # where NumPy advances from initial source tokens to per-spec keep masks.
+        # The live post-pool RNG state is restored in all cases, so removing this
+        # block would leave every inherited future random decision unchanged.
+        current_policy_pool = len(pool)
+        matched_remaining = EMA_MATCHED_STATES
+        post_current_rng = self.generation_rng_state() \
+            if shadow_contexts and self.ema_model is not None else None
+        if post_current_rng is not None:
+            try:
+                for context in shadow_contexts:
+                    if matched_remaining <= 0:
+                        break
+                    self.restore_generation_rng_state(context["rng"])
+                    rows, terminal_siblings = self.shadow_generate(
+                        context["specs"], context["noise"], context["temperature"]
+                    )
+                    st["ema_context_replays"] += 1
+                    matched = min(matched_remaining, len(rows))
+                    matched_remaining -= matched
+                    st["ema_replayed_states"] += len(rows)
+                    st["ema_matched_states"] += matched
+                    unmatched = max(0, len(rows) - matched)
+                    st["ema_unmatched_screened"] += unmatched
+                    st["ema_endpoint_screened"] += unmatched
+                    st["screened_out"] += unmatched
+                    all_branches = sum(
+                        len(value) for value in terminal_siblings[:len(rows)]
+                    )
+                    unmatched_branches = sum(
+                        len(value) for value in terminal_siblings[matched:len(rows)]
+                    )
+                    st["sibling_enumerated"] += all_branches
+                    st["ema_sibling_enumerated"] += all_branches
+                    st["ema_sibling_screened"] += unmatched_branches
+                    screen_branches(unmatched_branches)
+                    for row_index in range(matched):
+                        row = rows[row_index]
+                        spec = context["specs"][row_index]
+                        branches = terminal_siblings[row_index] \
+                            if row_index < len(terminal_siblings) else []
+
+                        ids = [int(value) for value in row if int(value) != PAD_ID]
+                        smi = decode_sequence(ids, self.vocab) \
+                            if self.vocab is not None else None
+                        query = spec.get("core_query")
+                        base_source = str(spec.get("source", "prior"))
+                        fallback_shadow = base_source in FALLBACK_SOURCES
+                        if (query is not None and smi is not None
+                                and not self.core_ok(smi, query)):
+                            st["ema_endpoint_core_rejected"] += 1
+                            st["ema_endpoint_screened"] += 1
+                            st["screened_out"] += 1
+                        else:
+                            offer(smi, "ema_" + base_source, fallback_shadow, 1.0,
+                                  ema=True, affects_dup=False)
+
+                        # Shadow siblings enter the union independently of whether
+                        # their endpoint was already present: union deduplication
+                        # applies per molecule, and the EMA terminal posterior can
+                        # expose a distinct compatible alternative even when the
+                        # matched endpoint agrees with the fast policy.
+                        for branch in branches:
+                            branch_ids = [int(value) for value in branch
+                                          if int(value) != PAD_ID]
+                            branch_smi = decode_sequence(branch_ids, self.vocab) \
+                                if self.vocab is not None else None
+                            if (query is not None and branch_smi is not None
+                                    and not self.core_ok(branch_smi, query)):
+                                st["sibling_core_rejected"] += 1
+                                st["ema_sibling_core_rejected"] += 1
+                                st["ema_sibling_screened"] += 1
+                                screen_branches(1)
+                                continue
+                            offer(branch_smi, "sibling_ema_" + base_source,
+                                  fallback_shadow, 1.0, sibling=True, ema=True,
+                                  affects_dup=False)
+            finally:
+                self.restore_generation_rng_state(post_current_rng)
 
         selected = self.prescreen(pool)
         emitted = [pool[index] for index in selected]
@@ -2054,10 +2259,16 @@ class Optimizer:
         st["prescreened_out"] = max(0, len(pool) - len(emitted))
         fb_emitted = sum(
             count for src, count in sources.items()
-            if src in FALLBACK_SOURCES or src.startswith("sibling_fallback")
+            if (src in FALLBACK_SOURCES or src == "ema_fallback"
+                or src.startswith("sibling_fallback")
+                or src.startswith("sibling_ema_fallback"))
         )
         sibling_selected = sum(
             count for src, count in sources.items() if src.startswith("sibling_")
+        )
+        ema_selected = sum(
+            count for src, count in sources.items()
+            if src.startswith("ema_") or src.startswith("sibling_ema_")
         )
         bucket_sum = (st["invalid"] + st["within_batch"] + st["previously_seen"]
                       + st["prescreened_out"] + len(emitted))
@@ -2082,15 +2293,24 @@ class Optimizer:
         for key in sibling_fields:
             self.cum[key] += int(st[key])
         self.cum["sibling_selected"] += int(sibling_selected)
+        ema_fields = (
+            "ema_context_replays", "ema_replayed_states", "ema_matched_states",
+            "ema_unmatched_screened", "ema_raw",
+            "ema_endpoint_raw", "ema_endpoint_core_rejected",
+            "ema_endpoint_screened", "ema_endpoint_pool", "ema_sibling_enumerated",
+            "ema_sibling_raw", "ema_sibling_core_rejected", "ema_sibling_screened",
+            "ema_sibling_pool", "ema_invalid", "ema_seen", "ema_duplicate",
+            "ema_pool",
+        )
+        for key in ema_fields:
+            self.cum[key] += int(st[key])
+        self.cum["ema_selected"] += int(ema_selected)
         self.batch_index += 1
         # Keep the parent's adaptive flow-noise signal protected as well.  Local
         # collisions among appended siblings should not silently retune the next
         # uniform-source pass; only their oracle labels may influence later flow.
-        baseline_raw = st["raw"] - st["sibling_raw"]
-        baseline_duplicates = (
-            st["previously_seen"] - st["sibling_seen"]
-            + st["within_batch"] - st["sibling_duplicate"]
-        )
+        baseline_raw = st["baseline_raw"]
+        baseline_duplicates = st["baseline_duplicates"]
         self.dup_rate = baseline_duplicates / max(1, baseline_raw)
         self.optimizer_seconds += time.monotonic() - t_begin
         jlog({
@@ -2113,6 +2333,7 @@ class Optimizer:
             "near_duplicate": int(st["near_duplicate"]),
             "emitted_fallback": int(fb_emitted),
             "protected_pool": int(protected_pool),
+            "current_policy_pool": int(current_policy_pool),
             "expanded_pool": int(len(pool)),
             "sibling_enumerated": int(st["sibling_enumerated"]),
             "sibling_raw": int(st["sibling_raw"]),
@@ -2133,6 +2354,42 @@ class Optimizer:
             "sibling_invariant_ok": bool(
                 st["sibling_enumerated"]
                 == st["sibling_raw"] + st["sibling_screened"]
+            ),
+            "ema_available": bool(self.ema_model is not None),
+            "ema_decay": EMA_DECAY,
+            "ema_updates": int(self.ema_updates),
+            "ema_context_replays": int(st["ema_context_replays"]),
+            "ema_replayed_states": int(st["ema_replayed_states"]),
+            "ema_matched_states": int(st["ema_matched_states"]),
+            "ema_unmatched_screened": int(st["ema_unmatched_screened"]),
+            "ema_endpoint_raw": int(st["ema_endpoint_raw"]),
+            "ema_endpoint_core_rejected": int(st["ema_endpoint_core_rejected"]),
+            "ema_endpoint_screened": int(st["ema_endpoint_screened"]),
+            "ema_endpoint_pool": int(st["ema_endpoint_pool"]),
+            "ema_sibling_enumerated": int(st["ema_sibling_enumerated"]),
+            "ema_sibling_raw": int(st["ema_sibling_raw"]),
+            "ema_sibling_core_rejected": int(st["ema_sibling_core_rejected"]),
+            "ema_sibling_screened": int(st["ema_sibling_screened"]),
+            "ema_sibling_pool": int(st["ema_sibling_pool"]),
+            "ema_invalid": int(st["ema_invalid"]),
+            "ema_seen": int(st["ema_seen"]),
+            "ema_duplicate": int(st["ema_duplicate"]),
+            "ema_pool": int(st["ema_pool"]),
+            "ema_selected": int(ema_selected),
+            "ema_sources": {
+                key: int(value) for key, value in sorted(sources.items())
+                if key.startswith("ema_") or key.startswith("sibling_ema_")
+            },
+            "cumulative_ema": {
+                key: int(self.cum[key]) for key in ema_fields
+            } | {"ema_selected": int(self.cum["ema_selected"])},
+            "ema_endpoint_invariant_ok": bool(
+                st["ema_replayed_states"]
+                == st["ema_endpoint_raw"] + st["ema_endpoint_screened"]
+            ),
+            "ema_sibling_invariant_ok": bool(
+                st["ema_sibling_enumerated"]
+                == st["ema_sibling_raw"] + st["ema_sibling_screened"]
             ),
             "invariant_ok": bool(bucket_sum == st["raw"]),
             "prescreen_pool": int(len(pool)),
@@ -2220,6 +2477,27 @@ class Optimizer:
                 out.append((obs, adv))
         return out
 
+    def update_ema_shadow(self) -> None:
+        """Advance the slow copy immediately after one live-policy rank step."""
+        if self.ema_model is None or not self._ema_parameter_pairs:
+            return
+        try:
+            with self.torch.no_grad():
+                for shadow, current in self._ema_parameter_pairs:
+                    shadow.lerp_(current.detach(), 1.0 - EMA_DECAY)
+                # FlowNet's registered buffers are fixed rotary frequencies, but
+                # copying them keeps the shadow exactly the same architecture if
+                # that implementation detail changes in a prepared artifact.
+                for shadow, current in self._ema_buffer_pairs:
+                    shadow.copy_(current.detach())
+            self.ema_updates += 1
+        except Exception as exc:            # pragma: no cover - degraded path
+            # The live rank update has already succeeded and remains untouched.
+            self.ema_model = None
+            self._ema_parameter_pairs = []
+            self._ema_buffer_pairs = []
+            log("run: EMA shadow update failed (%r); using current flow only" % (exc,))
+
     def finetune(self, degenerate: bool, batch_modal: Optional[float]) -> None:
         if self.model is None or self.opt is None:
             return
@@ -2299,6 +2577,7 @@ class Optimizer:
                 loss.backward()
                 torch.nn.utils.clip_grad_norm_(self.model.parameters(), 1.0)
                 self.opt.step()
+                self.update_ema_shadow()
                 losses += float(loss.detach())
                 done += 1
         except Exception as exc:             # pragma: no cover - degraded path
@@ -2306,7 +2585,8 @@ class Optimizer:
         self.model.eval()
         jlog({"event": "finetune", "batch": self.batch_index, "steps": done,
               "elites": len(weighted), "loss": round(losses / max(1, done), 4),
-              "stagnation": self.stagnation})
+              "stagnation": self.stagnation,
+              "ema_updates": int(self.ema_updates)})
 
 
 # ---------------------------------------------------------------------------
