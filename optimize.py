@@ -43,6 +43,10 @@ FILL_TRANSITIONS = 32
 FILL_BETA = 1.0
 DECODER_TEMPERATURE = 0.82
 INITIALIZATION_ATTEMPTS = 64
+COMPETITIVE_PI_RATIO = 0.5
+TRACE_RESERVE_LIMIT = 512
+DIRECT_FALLBACK_ROUNDS = 32
+DIRECT_FALLBACK_BATCH_SIZE = 64
 
 MORGAN_GENERATOR = rdFingerprintGenerator.GetMorganGenerator(
     radius=MORGAN_RADIUS,
@@ -513,6 +517,15 @@ class ChainState:
 
 
 @dataclass
+class TraceCandidate:
+    """One canonical molecule decoded anywhere in the current MTM trace."""
+
+    smiles: str
+    features: np.ndarray
+    phi: float
+
+
+@dataclass
 class TransitionStats:
     forward_valid: int = 0
     reverse_valid: int = 0
@@ -571,9 +584,8 @@ class MultipleTryCowboys:
         self.attempted: set[str] = set()
         self.feature_cache: dict[str, np.ndarray] = {}
         self.chains: list[ChainState] = []
-        self.accepted_reserves: list[list[str]] = [
-            [] for _ in range(CHAIN_COUNT)
-        ]
+        self.trace_reserve: list[str] = []
+        self.generation_totals: Counter[str] = Counter()
         self.potential: TanimotoGP | ZeroPotential | None = None
         self.potential_mode = "unfitted"
         self.batch_index = 0
@@ -741,12 +753,38 @@ class MultipleTryCowboys:
         choice = int(self.rng.choice(len(log_weights), p=probabilities))
         return choice, normalization
 
+    def capture_trace(
+        self,
+        pool: dict[str, TraceCandidate],
+        smiles: Sequence[str | None],
+        features: Sequence[np.ndarray | None],
+        phi: np.ndarray,
+    ) -> None:
+        """Deduplicate valid trace decodes without changing MTM multiplicity."""
+
+        for candidate, fingerprint, value in zip(smiles, features, phi):
+            if candidate is None or fingerprint is None:
+                continue
+            score = float(value)
+            if not math.isfinite(score):
+                continue
+            if candidate in self.observed or candidate in self.attempted:
+                continue
+            previous = pool.get(candidate)
+            if previous is None or score > previous.phi:
+                pool[candidate] = TraceCandidate(
+                    smiles=candidate,
+                    features=fingerprint,
+                    phi=score,
+                )
+
     def mtm_step(
         self,
         chain_indices: Sequence[int],
         beta: float,
+        trace_pool: dict[str, TraceCandidate],
     ) -> tuple[dict[int, str], TransitionStats]:
-        """One exact K=4 MTM transition for each named chain, vectorized."""
+        """Advance exact K=4 MTM transitions and retain their decoded trace."""
 
         if len(chain_indices) == 0:
             return {}, TransitionStats()
@@ -773,6 +811,12 @@ class MultipleTryCowboys:
         flat_forward = forward_latents.reshape(-1, LATENT_DIM)
         forward_smiles, forward_features, flat_forward_phi = (
             self.decode_with_potential(flat_forward)
+        )
+        self.capture_trace(
+            trace_pool,
+            forward_smiles,
+            forward_features,
+            flat_forward_phi,
         )
         forward_phi = flat_forward_phi.reshape(len(indices), MULTIPLE_TRIES)
         forward_weights = 0.5 * (forward_phi - current_phi[:, None])
@@ -818,8 +862,16 @@ class MultipleTryCowboys:
                 device=self.device,
             )
         )
-        _, _, flat_reverse_phi = self.decode_with_potential(
-            reverse_latents.reshape(-1, LATENT_DIM)
+        reverse_smiles, reverse_features, flat_reverse_phi = (
+            self.decode_with_potential(
+                reverse_latents.reshape(-1, LATENT_DIM)
+            )
+        )
+        self.capture_trace(
+            trace_pool,
+            reverse_smiles,
+            reverse_features,
+            flat_reverse_phi,
         )
         reverse_phi = flat_reverse_phi.reshape(
             len(selected_rows), MULTIPLE_TRIES - 1
@@ -864,47 +916,187 @@ class MultipleTryCowboys:
             stats.accepted += 1
         return accepted_states, stats
 
-    def capture_unseen(
+    def merge_reserve(
         self,
-        accepted_states: dict[int, str],
-        outputs: list[str | None],
-        batch_seen: set[str],
-    ) -> None:
-        for chain_index in sorted(accepted_states):
-            candidate = accepted_states[chain_index]
-            if (
-                candidate in self.observed
-                or candidate in self.attempted
-                or candidate in batch_seen
-            ):
-                continue
-            if outputs[chain_index] is None:
-                outputs[chain_index] = candidate
-                batch_seen.add(candidate)
-            elif candidate not in self.accepted_reserves[chain_index]:
-                self.accepted_reserves[chain_index].append(candidate)
+        pool: dict[str, TraceCandidate],
+    ) -> set[str]:
+        """Rescore bounded de novo reserves under the latest GP before use."""
 
-    def capture_reserved(
+        if self.potential is None:
+            raise RuntimeError("cannot rescore reserves without a potential")
+        candidates = [
+            smiles
+            for smiles in self.trace_reserve
+            if smiles not in self.observed
+            and smiles not in self.attempted
+            and smiles not in pool
+        ]
+        if not candidates:
+            return set()
+        matrix = np.stack([self.feature_cache[smiles] for smiles in candidates])
+        values = self.potential.values(matrix)
+        before = set(pool)
+        self.capture_trace(
+            pool,
+            candidates,
+            [self.feature_cache[smiles] for smiles in candidates],
+            values,
+        )
+        return set(pool).difference(before)
+
+    def direct_de_novo_fallback(
         self,
-        outputs: list[str | None],
-        batch_seen: set[str],
-    ) -> None:
-        """Use only chain-local states accepted by earlier MTM transitions."""
+        pool: dict[str, TraceCandidate],
+    ) -> tuple[int, int, set[str]]:
+        """Bounded prior decoding used only if MTM traces and reserves are short."""
 
-        for chain_index, reserve in enumerate(self.accepted_reserves):
-            if outputs[chain_index] is not None:
-                continue
-            while reserve:
-                candidate = reserve.pop(0)
-                if (
-                    candidate in self.observed
-                    or candidate in self.attempted
-                    or candidate in batch_seen
-                ):
-                    continue
-                outputs[chain_index] = candidate
-                batch_seen.add(candidate)
+        draws = 0
+        valid = 0
+        before = set(pool)
+        for _ in range(DIRECT_FALLBACK_ROUNDS):
+            if len(pool) >= PROPOSAL_BATCH_SIZE:
                 break
+            latents = torch.randn(
+                (DIRECT_FALLBACK_BATCH_SIZE, LATENT_DIM),
+                dtype=torch.float32,
+                device=self.device,
+            )
+            smiles, features, phi = self.decode_with_potential(latents)
+            draws += len(smiles)
+            valid += sum(
+                candidate is not None and fingerprint is not None
+                for candidate, fingerprint in zip(smiles, features)
+            )
+            self.capture_trace(pool, smiles, features, phi)
+        return draws, valid, set(pool).difference(before)
+
+    def select_quality_diverse(
+        self,
+        pool: dict[str, TraceCandidate],
+        count: int,
+    ) -> list[str]:
+        """Select by LogPI first, then repel sequentially within its frontier."""
+
+        if len(pool) < count:
+            raise RuntimeError("too few unseen trace molecules for acquisition")
+        candidates = sorted(
+            pool.values(),
+            key=lambda candidate: candidate.phi,
+            reverse=True,
+        )
+        fingerprints = np.stack(
+            [candidate.features for candidate in candidates]
+        )
+        norms = np.einsum("ij,ij->i", fingerprints, fingerprints)
+        phi = np.asarray(
+            [candidate.phi for candidate in candidates],
+            dtype=np.float64,
+        )
+        available = np.ones(len(candidates), dtype=bool)
+        max_similarity = np.zeros(len(candidates), dtype=np.float64)
+        selected: list[int] = []
+        # ``phi`` is LogPI, so this frontier retains candidates whose PI is at
+        # least half of the best remaining candidate before applying repulsion.
+        log_competitive_ratio = math.log(COMPETITIVE_PI_RATIO)
+
+        for _ in range(count):
+            ordered = np.flatnonzero(available)
+            remaining_needed = count - len(selected)
+            best_phi = float(phi[ordered[0]])
+            competitive = ordered[
+                phi[ordered] >= best_phi + log_competitive_ratio
+            ]
+            if len(competitive) < remaining_needed:
+                competitive = ordered[:remaining_needed]
+
+            if not selected:
+                chosen = int(competitive[0])
+            else:
+                frontier_similarity = max_similarity[competitive]
+                least_similarity = float(frontier_similarity.min())
+                tied = competitive[
+                    frontier_similarity <= least_similarity + 1.0e-12
+                ]
+                # ``competitive`` inherits the descending LogPI order, so the
+                # stable first tie is always the highest-quality molecule.
+                chosen = int(tied[0])
+
+            selected.append(chosen)
+            available[chosen] = False
+            intersections = fingerprints @ fingerprints[chosen]
+            unions = (
+                norms + norms[chosen] - intersections
+            ).clip(min=1.0e-12)
+            similarities = intersections / unions
+            max_similarity = np.maximum(max_similarity, similarities)
+
+        return [candidates[index].smiles for index in selected]
+
+    def update_trace_reserve(
+        self,
+        pool: dict[str, TraceCandidate],
+    ) -> None:
+        """Keep a bounded chain-agnostic reserve, always rescored when ranked."""
+
+        if self.potential is None:
+            raise RuntimeError("cannot update reserves without a potential")
+        candidates = list(
+            dict.fromkeys(
+                self.trace_reserve + list(pool)
+            )
+        )
+        candidates = [
+            smiles
+            for smiles in candidates
+            if smiles not in self.observed and smiles not in self.attempted
+        ]
+        if not candidates:
+            self.trace_reserve = []
+            return
+        matrix = np.stack([self.feature_cache[smiles] for smiles in candidates])
+        values = self.potential.values(matrix)
+        ranking = np.argsort(-values, kind="stable")
+        self.trace_reserve = [
+            candidates[int(index)]
+            for index in ranking[:TRACE_RESERVE_LIMIT]
+        ]
+
+    def emit_generation_stats(
+        self,
+        batch_stats: dict[str, int | float | str],
+    ) -> None:
+        cumulative_keys = (
+            "main_forward_valid",
+            "main_reverse_valid",
+            "main_all_invalid",
+            "main_selected",
+            "main_accepted",
+            "main_trace_unique",
+            "fallback_steps",
+            "fallback_forward_valid",
+            "fallback_reverse_valid",
+            "fallback_all_invalid",
+            "fallback_selected",
+            "fallback_accepted",
+            "current_trace_unique",
+            "reserve_added",
+            "direct_draws",
+            "direct_valid",
+            "selection_pool_unique",
+            "reserve_selected",
+            "direct_selected",
+            "emitted",
+        )
+        self.generation_totals["batches"] += 1
+        for key in cumulative_keys:
+            self.generation_totals[key] += int(batch_stats[key])
+        payload = dict(batch_stats)
+        payload["event"] = "generation_stats"
+        payload["batch"] = self.batch_index
+        payload["generation_stats_cumulative"] = dict(
+            self.generation_totals
+        )
+        diagnostic(json.dumps(payload, sort_keys=True, separators=(",", ":")))
 
     def suggest(self) -> list[str]:
         if self.potential is None:
@@ -913,40 +1105,49 @@ class MultipleTryCowboys:
             self.initialize_chains()
         self.refresh_chain_potentials()
 
-        outputs: list[str | None] = [None] * CHAIN_COUNT
-        batch_seen: set[str] = set()
+        trace_pool: dict[str, TraceCandidate] = {}
         main_stats = TransitionStats()
         for _ in range(MAIN_TRANSITIONS):
-            accepted, step_stats = self.mtm_step(
+            _, step_stats = self.mtm_step(
                 range(CHAIN_COUNT),
                 PCN_BETA,
+                trace_pool,
             )
             main_stats.add(step_stats)
-            self.capture_unseen(accepted, outputs, batch_seen)
+        main_trace_unique = len(trace_pool)
 
         fill_stats = TransitionStats()
-        fill_counts = np.zeros(CHAIN_COUNT, dtype=np.int64)
+        fill_steps = 0
         for _ in range(FILL_TRANSITIONS):
-            missing = [
-                index for index, candidate in enumerate(outputs) if candidate is None
-            ]
-            if not missing:
+            if len(trace_pool) >= PROPOSAL_BATCH_SIZE:
                 break
-            fill_counts[np.asarray(missing, dtype=np.int64)] += 1
-            accepted, step_stats = self.mtm_step(missing, FILL_BETA)
-            fill_stats.add(step_stats)
-            self.capture_unseen(accepted, outputs, batch_seen)
-
-        self.capture_reserved(outputs, batch_seen)
-        missing = [
-            index for index, candidate in enumerate(outputs) if candidate is None
-        ]
-        if missing:
-            raise RuntimeError(
-                "chain-local MTM refreshes could not fill ten unique proposals: "
-                + ",".join(str(index) for index in missing)
+            _, step_stats = self.mtm_step(
+                range(CHAIN_COUNT),
+                FILL_BETA,
+                trace_pool,
             )
-        suggestions = [str(candidate) for candidate in outputs]
+            fill_stats.add(step_stats)
+            fill_steps += 1
+
+        current_trace_unique = len(trace_pool)
+        reserve_added: set[str] = set()
+        if len(trace_pool) < PROPOSAL_BATCH_SIZE:
+            reserve_added = self.merge_reserve(trace_pool)
+        direct_draws = 0
+        direct_valid = 0
+        direct_added: set[str] = set()
+        if len(trace_pool) < PROPOSAL_BATCH_SIZE:
+            direct_draws, direct_valid, direct_added = (
+                self.direct_de_novo_fallback(trace_pool)
+            )
+        if len(trace_pool) < PROPOSAL_BATCH_SIZE:
+            raise RuntimeError(
+                "bounded de novo generation could not fill ten unique proposals"
+            )
+        suggestions = self.select_quality_diverse(
+            trace_pool,
+            PROPOSAL_BATCH_SIZE,
+        )
         if len(suggestions) != PROPOSAL_BATCH_SIZE:
             raise RuntimeError("suggestion batch is not exactly ten molecules")
         if len(set(suggestions)) != PROPOSAL_BATCH_SIZE:
@@ -954,6 +1155,49 @@ class MultipleTryCowboys:
         if any(candidate in self.attempted for candidate in suggestions):
             raise RuntimeError("suggestion batch contains an attempted molecule")
         self.attempted.update(suggestions)
+        self.update_trace_reserve(trace_pool)
+
+        selected_phi = np.asarray(
+            [trace_pool[smiles].phi for smiles in suggestions],
+            dtype=np.float64,
+        )
+        if direct_added:
+            generation_path = "mtm_trace_direct_fallback"
+        elif reserve_added:
+            generation_path = "mtm_trace_reserve_fallback"
+        elif fill_steps:
+            generation_path = "extended_mtm_trace"
+        else:
+            generation_path = "mtm_trace_quality_diverse"
+        batch_stats: dict[str, int | float | str] = {
+            "path": generation_path,
+            "main_forward_valid": main_stats.forward_valid,
+            "main_reverse_valid": main_stats.reverse_valid,
+            "main_all_invalid": main_stats.all_invalid,
+            "main_selected": main_stats.selected,
+            "main_accepted": main_stats.accepted,
+            "main_trace_unique": main_trace_unique,
+            "fallback_steps": fill_steps,
+            "fallback_forward_valid": fill_stats.forward_valid,
+            "fallback_reverse_valid": fill_stats.reverse_valid,
+            "fallback_all_invalid": fill_stats.all_invalid,
+            "fallback_selected": fill_stats.selected,
+            "fallback_accepted": fill_stats.accepted,
+            "current_trace_unique": current_trace_unique,
+            "reserve_added": len(reserve_added),
+            "direct_draws": direct_draws,
+            "direct_valid": direct_valid,
+            "selection_pool_unique": len(trace_pool),
+            "reserve_selected": sum(
+                smiles in reserve_added for smiles in suggestions
+            ),
+            "direct_selected": sum(
+                smiles in direct_added for smiles in suggestions
+            ),
+            "selected_logpi_max": float(selected_phi.max()),
+            "selected_logpi_min": float(selected_phi.min()),
+            "emitted": len(suggestions),
+        }
 
         diagnostic(
             f"multiple_try_pcn batch={self.batch_index} "
@@ -963,9 +1207,12 @@ class MultipleTryCowboys:
             f"main_forward_valid={main_stats.forward_valid} "
             f"main_reverse_valid={main_stats.reverse_valid} "
             f"main_all_invalid={main_stats.all_invalid} "
-            f"fill_max={int(fill_counts.max(initial=0))}/{FILL_TRANSITIONS} "
-            f"fill_accept={fill_stats.accepted}/{fill_stats.selected}"
+            f"trace_unique={main_trace_unique} "
+            f"fill_steps={fill_steps}/{FILL_TRANSITIONS} "
+            f"fill_accept={fill_stats.accepted}/{fill_stats.selected} "
+            f"selection_pool={len(trace_pool)}"
         )
+        self.emit_generation_stats(batch_stats)
         self.batch_index += 1
         return suggestions
 
