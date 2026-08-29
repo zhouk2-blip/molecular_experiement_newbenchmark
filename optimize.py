@@ -48,29 +48,39 @@ Method (InVirtuoGen family, arXiv:2509.26405 / github.com/invirtuolabs/InVirtuoG
   prior-plus-length-diversity.
 * Acquisition ....... every accepted batch also updates predictive-likelihood
   weights over complementary Tanimoto-kernel Gaussian processes (ECFP, FCFP,
-  path, atom-pair, torsion, and MACCS views).  The next round decodes a broad
-  pool from the same de novo flow channels.  Every original valid endpoint is
-  protected, then the final uniform-flow categorical state is branched at its
+  path, atom-pair, torsion, and MACCS views).  Every round decodes the complete
+  broad pool from the same de novo flow channels.  Every original valid endpoint
+  is protected, then the final uniform-flow categorical state is branched at its
   highest-probability compatible fragment-internal token positions.  Separator
   and paired attachment tokens never change, so the appended one-hop siblings
   are alternative terminal outcomes of the same costly trajectory rather than
-  new anchors or surrogate-steered paths.  The unchanged ensemble computes
-  uncertainty-aware expected improvement over the expanded union and greedily
-  local-penalizes similar choices before selecting the ten molecules that consume
-  oracle calls.  Thus the flow remains the proposal generator while score
-  feedback directly decides which of its generated molecules are evaluated.
+  new anchors or surrogate-steered paths.  Every canonical, unseen endpoint and
+  sibling joins a task-local persistent reservoir; candidates not selected in
+  their birth round survive for delayed reconsideration.  After each feedback
+  update, the unchanged ensemble recomputes absolute expected improvement over
+  the union of the complete fresh pool and all surviving reservoir molecules,
+  then applies the same greedy local penalization before selecting the ten
+  molecules that consume oracle calls.  Similarity is evaluated only against
+  already selected columns, which is exactly equivalent to materializing the
+  full pairwise matrix but remains bounded as the reservoir grows.  Thus the
+  flow remains the proposal generator while later score feedback can revise an
+  earlier prescreening decision.
 * Fallback .......... if the flow cannot fill a batch, the bounded fallback is
   prior sampling from the same flow at a raised temperature; the last resort is
   attachment-typed recombination of fragments taken from the scored molecules,
   which stays inside the same fragment representation and never reranks corpus
   rows.
 
-Generation accounting: ``raw_generated`` counts every candidate that entered the
-local validation funnel and equals ``local_invalid + within_batch_duplicate +
-previously_seen + prescreened_out + emitted`` exactly.  Valid candidates not
-selected by the GP acquisition are ``prescreened_out``.  Sequences produced by
-a sampling pass after the pool was full, and core-losing constrained candidates
-that the pool never needed, never enter the funnel and are ``screened_out``, with
+Generation accounting: ``raw_generated`` counts every *fresh* candidate that
+entered the local validation funnel and equals ``local_invalid +
+within_batch_duplicate + previously_seen + prescreened_out + fresh_emitted``
+exactly.  Here ``prescreened_out`` means a valid fresh construction not emitted
+in this batch; unlike the parent, it remains eligible in the reservoir.  The
+``reservoir_*`` fields separately account for new and regenerated canonical
+entries, fresh versus historical selections, selected/seen removals, and the
+live size before and after selection.  Sequences produced by a sampling pass
+after the fresh pool was full, and core-losing constrained candidates that the
+fresh pool never needed, never enter the funnel and are ``screened_out``, with
 ``total_generated = raw_generated + screened_out``; the per-batch ``core_specs``
 / ``core_kept`` / ``core_rejected`` / ``core_deferred_used`` fields keep the
 constrained channel's conversion rate directly readable.
@@ -129,7 +139,7 @@ MAX_DEFERRED = 64
 MAX_PRIMARY_PASSES = 6
 MAX_FALLBACK_PASSES = 4
 MAX_RECOMBINATIONS = 400
-PRESCREEN_POOL = 64             # broad flow pool ranked before ten oracle calls
+PRESCREEN_POOL = 64             # complete fresh endpoint pool before reservoir union
 SIBLINGS_PER_STATE = 2          # bounded alternative terminal branches per endpoint
 GP_NOISE = 0.10                 # observation variance in standardized-score space
 GP_JITTER = 1e-6
@@ -981,6 +991,38 @@ class Observation:
         self.frag_keys: List[Tuple[str, int, int]] = []
 
 
+class ReservoirEntry:
+    """Task-local record for one canonical unevaluated flow construction.
+
+    Metadata is deliberately descriptive only: neither source nor age enters
+    acquisition.  Keeping the complete generation history makes canonical
+    re-encounters and delayed selections exactly auditable without introducing
+    source credit, quotas, or surrogate pruning.
+    """
+
+    __slots__ = (
+        "smiles", "first_source", "last_source", "first_batch", "last_batch",
+        "generations", "source_counts", "is_sibling",
+    )
+
+    def __init__(self, smiles: str, source: str, batch: int, is_sibling: bool):
+        self.smiles = smiles
+        self.first_source = source
+        self.last_source = source
+        self.first_batch = int(batch)
+        self.last_batch = int(batch)
+        self.generations = 1
+        self.source_counts: collections.Counter = collections.Counter((source,))
+        self.is_sibling = bool(is_sibling)
+
+    def note_generation(self, source: str, batch: int, is_sibling: bool) -> None:
+        self.last_source = source
+        self.last_batch = int(batch)
+        self.generations += 1
+        self.source_counts[source] += 1
+        self.is_sibling = bool(self.is_sibling or is_sibling)
+
+
 class Optimizer:
     def __init__(self, artifact_dir: str, device: str, seed: int):
         self.started = time.monotonic()
@@ -1057,6 +1099,10 @@ class Optimizer:
         self.observations: List[Observation] = []
         self.by_smiles: Dict[str, Observation] = {}
         self.seen: set = set()
+        # Canonical SMILES -> complete task-local metadata.  The dictionary is
+        # insertion ordered, so acquisition tie-breaking remains deterministic.
+        # It is intentionally uncapped and is never pruned by surrogate rank.
+        self.reservoir: Dict[str, ReservoirEntry] = {}
         self.round = 0
         self.total_rounds = 29
         self.degenerate_last = False
@@ -1327,6 +1373,11 @@ class Optimizer:
         if any(vec is None for vec in vectors):
             return None
         test = np.stack(vectors, axis=0)
+        return self.gp_predict_matrix(model, test)
+
+    def gp_predict_matrix(self, model: Dict[str, Any], test: np.ndarray
+                          ) -> Optional[Tuple[np.ndarray, np.ndarray]]:
+        """Predict from an already materialized binary fingerprint matrix."""
         cross = self.tanimoto_matrix(model["train"], test)
         mean_z = cross.T @ model["alpha"]
         try:
@@ -1364,23 +1415,33 @@ class Optimizer:
                 self.gp_log_weights[kind] -= offset
 
     def gp_expected_improvement(self, pool: Sequence[str]
-                                ) -> Tuple[Optional[np.ndarray], Optional[np.ndarray]]:
-        """Likelihood-weighted EI and weighted structural similarity for a pool."""
+                                ) -> Tuple[Optional[np.ndarray], Optional[Any]]:
+        """Likelihood-weighted EI plus exact, bounded similarity views.
+
+        The parent materialized a dense ``len(pool) ** 2`` weighted similarity
+        matrix even though greedy local penalization ever reads only the columns
+        belonging to at most ten selected candidates.  Returning each model's
+        binary view and weight preserves the identical weighted Tanimoto values
+        while avoiding quadratic reservoir memory and work.
+        """
         models = self.fit_gp_models()
         weights = self.gp_last_weights
         if not models or not weights or not pool:
             return None, None
         best = max(self.scores())
         acquisition = np.zeros(len(pool), dtype=np.float64)
-        similarity = np.zeros((len(pool), len(pool)), dtype=np.float64)
+        similarity_views: List[Tuple[float, np.ndarray, np.ndarray]] = []
         used_weight = 0.0
         for kind, model in models.items():
             weight = weights.get(kind, 0.0)
             if weight <= 0.0:
                 continue
-            predicted = self.gp_predict_model(model, pool)
             vectors = [self.gp_fingerprint(smi, kind) for smi in pool]
-            if predicted is None or any(vec is None for vec in vectors):
+            if any(vec is None for vec in vectors):
+                continue
+            matrix = np.stack(vectors, axis=0)
+            predicted = self.gp_predict_matrix(model, matrix)
+            if predicted is None:
                 continue
             mean, variance = predicted
             sigma = np.sqrt(np.maximum(variance, 1e-12))
@@ -1392,16 +1453,36 @@ class Optimizer:
                               for v in z], dtype=np.float64)
             pdf = np.exp(-0.5 * z * z) / math.sqrt(2.0 * math.pi)
             acquisition += weight * (gain * cdf + sigma * pdf)
-            matrix = np.stack(vectors, axis=0)
-            similarity += weight * self.tanimoto_matrix(matrix, matrix)
+            bit_counts = matrix.sum(axis=1, dtype=np.int32)
+            similarity_views.append((weight, matrix, bit_counts))
             used_weight += weight
         if used_weight <= 0.0:
             return None, None
         acquisition /= used_weight
-        similarity /= used_weight
         acquisition = np.maximum(acquisition, 1e-15)
         self.gp_last_ei = (float(acquisition.min()), float(acquisition.max()))
-        return acquisition, similarity
+        return acquisition, (similarity_views, used_weight)
+
+    @staticmethod
+    def gp_similarity_column(similarity_state: Any, chosen: int,
+                             size: int) -> np.ndarray:
+        """Exact weighted-Tanimoto column used by local penalization."""
+        views, used_weight = similarity_state
+        similarity = np.zeros(size, dtype=np.float64)
+        for weight, matrix, bit_counts in views:
+            intersection = np.bitwise_and(matrix, matrix[chosen]).sum(
+                axis=1, dtype=np.int32
+            )
+            denominator = bit_counts + int(bit_counts[chosen]) - intersection
+            values = np.divide(
+                intersection,
+                denominator,
+                out=np.zeros(size, dtype=np.float64),
+                where=denominator > 0,
+            )
+            similarity += weight * values
+        similarity /= used_weight
+        return similarity
 
     def prescreen(self, pool: Sequence[str]) -> List[int]:
         """Select a quality-seeking, locally penalized ten from de novo proposals."""
@@ -1410,14 +1491,14 @@ class Optimizer:
             # evaluator returns this batch, even if there is nothing to rank.
             self.fit_gp_models()
             return list(range(len(pool)))
-        acquisition, similarity = self.gp_expected_improvement(pool)
-        if acquisition is None or similarity is None:
+        acquisition, similarity_state = self.gp_expected_improvement(pool)
+        if acquisition is None or similarity_state is None:
             return list(range(BATCH_SIZE))
         selected: List[int] = []
         available = np.ones(len(pool), dtype=bool)
+        nearest = np.zeros(len(pool), dtype=np.float64)
         while len(selected) < BATCH_SIZE and bool(available.any()):
             if selected:
-                nearest = np.max(similarity[:, selected], axis=1)
                 # Greedy local penalization is batch-aware: a second candidate
                 # must offer EI not already covered by the selected structures.
                 novelty = np.maximum(0.05, 1.0 - nearest)
@@ -1428,6 +1509,10 @@ class Optimizer:
             chosen = int(np.argmax(utility))
             selected.append(chosen)
             available[chosen] = False
+            column = self.gp_similarity_column(
+                similarity_state, chosen, len(pool)
+            )
+            nearest = np.maximum(nearest, column)
         return selected
 
     def mol_for(self, smiles: str):
@@ -1838,8 +1923,21 @@ class Optimizer:
         force_prior = (regime == "blind")
 
         st: collections.Counter = collections.Counter()
+        batch_number = self.batch_index + 1
+        reservoir_before_cleanup = len(self.reservoir)
+        for smi in [key for key in self.reservoir if key in self.seen]:
+            self.reservoir.pop(smi, None)
+            st["reservoir_seen_removed"] += 1
+        reservoir_start = len(self.reservoir)
+        historical_keys = list(self.reservoir)
+
+        # This is the parent's complete fresh construction state.  Reservoir
+        # rows are deliberately absent from every stopping condition, similarity
+        # cap, and generation pass below, so history can never reduce fresh flow
+        # work or alter endpoint/sibling construction.
         pool: List[str] = []
         pool_sources: List[str] = []
+        pool_siblings: List[bool] = []
         pool_set: set = set()
         pool_fps: List[Any] = []
         sibling_queue: List[Tuple[np.ndarray, Dict[str, Any], str]] = []
@@ -1889,6 +1987,7 @@ class Optimizer:
                     pool_fps.append(fp)
             pool.append(smi)
             pool_sources.append(source)
+            pool_siblings.append(bool(sibling))
             pool_set.add(smi)
             if sibling:
                 st["sibling_pool"] += 1
@@ -2046,21 +2145,105 @@ class Optimizer:
             fallback_sibling = base_source in FALLBACK_SOURCES
             offer(smi, sibling_source, fallback_sibling, 1.0, sibling=True)
 
-        selected = self.prescreen(pool)
-        emitted = [pool[index] for index in selected]
-        selected_sources = [pool_sources[index] for index in selected]
+        # Persist every canonical, valid, unseen member of the complete fresh
+        # endpoint-and-sibling pool *before* acquisition.  Re-encounters update
+        # metadata but never create a second acquisition row.
+        for smi, source, is_sibling in zip(pool, pool_sources, pool_siblings):
+            if smi in self.seen:
+                # Only the parent's unreachable repeat fallback can land here.
+                st["reservoir_seen_skipped"] += 1
+                continue
+            entry = self.reservoir.get(smi)
+            if entry is None:
+                self.reservoir[smi] = ReservoirEntry(
+                    smi, source, batch_number, is_sibling
+                )
+                st["reservoir_new"] += 1
+            else:
+                entry.note_generation(source, batch_number, is_sibling)
+                st["reservoir_regenerated"] += 1
+
+        # Fresh rows lead only to preserve the parent's deterministic ordering
+        # on exact acquisition ties.  Every surviving historical row follows in
+        # insertion order.  The selector sees one global, quota-free union.
+        selection_pool: List[str] = list(pool)
+        selection_sources: List[str] = list(pool_sources)
+        selection_siblings: List[bool] = list(pool_siblings)
+        selection_fresh: List[bool] = [True] * len(pool)
+        for smi in historical_keys:
+            if smi in pool_set or smi in self.seen:
+                continue
+            entry = self.reservoir.get(smi)
+            if entry is None:
+                continue
+            selection_pool.append(smi)
+            selection_sources.append(entry.last_source)
+            selection_siblings.append(entry.is_sibling)
+            selection_fresh.append(False)
+
+        selected = self.prescreen(selection_pool)
+        emitted = [selection_pool[index] for index in selected]
+        selected_sources = [selection_sources[index] for index in selected]
+        fresh_selected = sum(1 for index in selected if selection_fresh[index])
+        historical_selected = len(selected) - fresh_selected
+        selected_reservoir_entries = 0
+        selected_reservoir_fresh = 0
+        selected_reservoir_historical = 0
+        selected_new_entries = 0
+        selected_ages: List[int] = []
+        for index in selected:
+            smi = selection_pool[index]
+            entry = self.reservoir.pop(smi, None)
+            if entry is None:
+                continue
+            selected_reservoir_entries += 1
+            if selection_fresh[index]:
+                selected_reservoir_fresh += 1
+            else:
+                selected_reservoir_historical += 1
+            selected_new_entries += int(entry.first_batch == batch_number)
+            selected_ages.append(batch_number - entry.first_batch)
+
+        reservoir_after = len(self.reservoir)
+        st["reservoir_selected"] = selected_reservoir_entries
+        st["reservoir_selected_fresh"] = selected_reservoir_fresh
+        st["reservoir_selected_historical"] = selected_reservoir_historical
+        st["reservoir_new_selected"] = selected_new_entries
+        st["reservoir_new_retained"] = max(
+            0, st["reservoir_new"] - selected_new_entries
+        )
         sources = collections.Counter(selected_sources)
         all_sources = collections.Counter(pool_sources)
-        st["prescreened_out"] = max(0, len(pool) - len(emitted))
+        union_sources = collections.Counter(selection_sources)
+        historical_sources = collections.Counter(
+            selection_sources[index] for index in selected
+            if not selection_fresh[index]
+        )
+        st["prescreened_out"] = max(0, len(pool) - fresh_selected)
         fb_emitted = sum(
             count for src, count in sources.items()
             if src in FALLBACK_SOURCES or src.startswith("sibling_fallback")
         )
         sibling_selected = sum(
-            count for src, count in sources.items() if src.startswith("sibling_")
+            1 for index in selected if selection_siblings[index]
+        )
+        selected_sibling_sources = collections.Counter(
+            selection_sources[index] for index in selected
+            if selection_siblings[index]
         )
         bucket_sum = (st["invalid"] + st["within_batch"] + st["previously_seen"]
-                      + st["prescreened_out"] + len(emitted))
+                      + st["prescreened_out"] + fresh_selected)
+        reservoir_invariant = (
+            st["reservoir_new"] + st["reservoir_regenerated"]
+            + st["reservoir_seen_skipped"] == len(pool)
+            and len(selection_pool) == reservoir_start + st["reservoir_new"]
+            + st["reservoir_seen_skipped"]
+            and reservoir_after == reservoir_start + st["reservoir_new"]
+            - selected_reservoir_entries
+            and selected_reservoir_entries
+            == selected_reservoir_fresh + selected_reservoir_historical
+            and len(emitted) == fresh_selected + historical_selected
+        )
         record = {
             "raw_generated": int(st["raw"]),
             "local_invalid": int(st["invalid"]),
@@ -2069,6 +2252,8 @@ class Optimizer:
             "prescreened_out": int(st["prescreened_out"]),
             "fallback_generated": int(st["fb_raw"]),
             "emitted": int(len(emitted)),
+            "fresh_emitted": int(fresh_selected),
+            "historical_emitted": int(historical_selected),
             "screened_out": int(st["screened_out"]),
             "total_generated": int(st["raw"] + st["screened_out"]),
         }
@@ -2082,6 +2267,14 @@ class Optimizer:
         for key in sibling_fields:
             self.cum[key] += int(st[key])
         self.cum["sibling_selected"] += int(sibling_selected)
+        reservoir_event_fields = (
+            "reservoir_new", "reservoir_regenerated", "reservoir_seen_skipped",
+            "reservoir_seen_removed", "reservoir_selected",
+            "reservoir_selected_fresh", "reservoir_selected_historical",
+            "reservoir_new_selected", "reservoir_new_retained",
+        )
+        for key in reservoir_event_fields:
+            self.cum[key] += int(st[key])
         self.batch_index += 1
         # Keep the parent's adaptive flow-noise signal protected as well.  Local
         # collisions among appended siblings should not silently retune the next
@@ -2114,6 +2307,7 @@ class Optimizer:
             "emitted_fallback": int(fb_emitted),
             "protected_pool": int(protected_pool),
             "expanded_pool": int(len(pool)),
+            "fresh_pool": int(len(pool)),
             "sibling_enumerated": int(st["sibling_enumerated"]),
             "sibling_raw": int(st["sibling_raw"]),
             "sibling_invalid": int(st["sibling_invalid"]),
@@ -2124,8 +2318,8 @@ class Optimizer:
             "sibling_pool": int(st["sibling_pool"]),
             "sibling_selected": int(sibling_selected),
             "sibling_sources": {
-                key: int(value) for key, value in sorted(sources.items())
-                if key.startswith("sibling_")
+                key: int(value)
+                for key, value in sorted(selected_sibling_sources.items())
             },
             "cumulative_siblings": {
                 key: int(self.cum[key]) for key in sibling_fields
@@ -2135,8 +2329,41 @@ class Optimizer:
                 == st["sibling_raw"] + st["sibling_screened"]
             ),
             "invariant_ok": bool(bucket_sum == st["raw"]),
-            "prescreen_pool": int(len(pool)),
+            "reservoir_before_cleanup": int(reservoir_before_cleanup),
+            "reservoir_seen_removed": int(st["reservoir_seen_removed"]),
+            "reservoir_before_generation": int(reservoir_start),
+            "reservoir_new": int(st["reservoir_new"]),
+            "reservoir_regenerated": int(st["reservoir_regenerated"]),
+            "reservoir_seen_skipped": int(st["reservoir_seen_skipped"]),
+            "reservoir_selected": int(st["reservoir_selected"]),
+            "reservoir_selected_fresh": int(st["reservoir_selected_fresh"]),
+            "reservoir_selected_historical": int(
+                st["reservoir_selected_historical"]
+            ),
+            "reservoir_new_selected": int(st["reservoir_new_selected"]),
+            "reservoir_new_retained": int(st["reservoir_new_retained"]),
+            "reservoir_after_selection": int(reservoir_after),
+            "reservoir_selected_age_range": (
+                [int(min(selected_ages)), int(max(selected_ages))]
+                if selected_ages else [0, 0]
+            ),
+            "reservoir_selected_historical_sources": {
+                k: int(v) for k, v in sorted(historical_sources.items())
+            },
+            "reservoir_invariant_ok": bool(reservoir_invariant),
+            "reservoir_cumulative_invariant_ok": bool(
+                reservoir_after
+                == self.cum["reservoir_new"] - self.cum["reservoir_selected"]
+                - self.cum["reservoir_seen_removed"]
+            ),
+            "cumulative_reservoir": {
+                key: int(self.cum[key]) for key in reservoir_event_fields
+            },
+            "prescreen_pool": int(len(selection_pool)),
             "pool_sources": {k: int(v) for k, v in sorted(all_sources.items())},
+            "selection_union_sources": {
+                k: int(v) for k, v in sorted(union_sources.items())
+            },
             "sources": {k: int(v) for k, v in sorted(sources.items())},
             "gp_models": sorted(self.gp_models),
             "gp_weights": {k: round(v, 6)
@@ -2144,6 +2371,9 @@ class Optimizer:
             "gp_ei_range": [round(v, 8) for v in self.gp_last_ei],
             "optimizer_seconds": round(self.optimizer_seconds, 2),
             "elapsed_s": round(self.elapsed(), 1),
+            "batch_size_invariant_ok": bool(
+                len(emitted) == BATCH_SIZE and len(set(emitted)) == BATCH_SIZE
+            ),
             **record,
             "cumulative": {k: int(self.cum[k]) for k in record},
         })
@@ -2162,6 +2392,9 @@ class Optimizer:
             canon = Chem.MolFromSmiles(smi)
             if canon is not None:
                 smi = Chem.MolToSmiles(canon, canonical=True, isomericSmiles=True)
+            # Selected rows are removed in ``propose``; this canonical removal
+            # also covers evaluator-normalized accepted identities exactly.
+            self.reservoir.pop(smi, None)
             labeled.append((smi, float(entry["score"])))
 
         # The fitted models predate this batch, so this is honest predictive
