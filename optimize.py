@@ -540,12 +540,13 @@ def stable_cholesky(matrix: Tensor) -> Tensor:
 
 
 class ParallelKnowledgeGradient:
-    """Discrete one-step qKG with antithetic common-random-number fantasies."""
+    """Incumbent-grounded realized-value qKG with common-random fantasies."""
 
     def __init__(
         self,
         gp: ExactTanimotoGP,
         support_features: np.ndarray,
+        incumbent_score: float,
         rng: np.random.Generator,
     ) -> None:
         if len(support_features) != INNER_SUPPORT_SIZE:
@@ -554,7 +555,19 @@ class ParallelKnowledgeGradient:
         self.support, self.support_mean, self.support_whitened = gp._query_terms(
             support_features
         )
-        self.current_value = float(self.support_mean.max().item())
+        self.incumbent = float(
+            (incumbent_score - gp.target_mean) / gp.target_scale
+        )
+        if not math.isfinite(self.incumbent):
+            raise ValueError("parallel KG requires a finite incumbent")
+        # The pre-observation utility includes both what has actually been
+        # attained and the best recommendation on the generated support.  The
+        # same two alternatives, plus the realized candidate outcomes, enter
+        # every post-observation fantasy below.
+        self.current_value = max(
+            self.incumbent,
+            float(self.support_mean.max().item()),
+        )
         base_normals = rng.standard_normal(
             (FANTASY_COUNT // 2, PROPOSAL_BATCH_SIZE)
         )
@@ -570,7 +583,9 @@ class ParallelKnowledgeGradient:
     def score(self, features: np.ndarray) -> float:
         if len(features) != PROPOSAL_BATCH_SIZE:
             raise ValueError("parallel KG is defined on a ten-molecule batch")
-        candidate, _, candidate_whitened = self.gp._query_terms(features)
+        candidate, candidate_mean, candidate_whitened = self.gp._query_terms(
+            features
+        )
         candidate_covariance = (
             tanimoto_kernel(candidate, candidate)
             - candidate_whitened.T @ candidate_whitened
@@ -598,11 +613,34 @@ class ParallelKnowledgeGradient:
             support_candidate_covariance.T,
             upper=False,
         )
-        fantasy_means = (
+        updated_support_means = (
             self.support_mean[None, :]
             + self.normal_draws @ transferred
         )
-        future_value = fantasy_means.max(dim=1).values.mean()
+        # The old utility ended at the updated support maximum.  That rewards
+        # information about a freshly regenerated support even when none of
+        # the ten molecules charged to the oracle is itself competitive.  Use
+        # the same observation fantasies for all three realizable outcomes:
+        # keep the observed incumbent, take a new best directly from this
+        # candidate batch, or retain the one-step updated recommendation.
+        candidate_outcomes = (
+            candidate_mean[None, :]
+            + self.normal_draws @ fantasy_factor.T
+        )
+        incumbent_values = torch.full(
+            (FANTASY_COUNT,),
+            self.incumbent,
+            dtype=torch.float64,
+            device=self.gp.device,
+        )
+        fantasy_values = torch.maximum(
+            incumbent_values,
+            torch.maximum(
+                candidate_outcomes.max(dim=1).values,
+                updated_support_means.max(dim=1).values,
+            ),
+        )
+        future_value = fantasy_values.mean()
         value = float((future_value - self.current_value).item())
         self.evaluations += 1
         if not math.isfinite(value):
@@ -982,7 +1020,12 @@ class CowboysParallelKGOptimizer:
         generated_pool, stats = self.fresh_generated_pool()
         support, seed_pool = self.select_inner_support(generated_pool, gp)
         support_features = np.stack([point.features for point in support])
-        kg = ParallelKnowledgeGradient(gp, support_features, self.rng)
+        kg = ParallelKnowledgeGradient(
+            gp,
+            support_features,
+            float(targets.max()),
+            self.rng,
+        )
         states = self.initial_joint_states(seed_pool, kg)
 
         trace: dict[tuple[str, ...], float] = {}
@@ -1081,7 +1124,9 @@ class CowboysParallelKGOptimizer:
             raise RuntimeError("qKG-tilted pCN failed to form a unique batch of ten")
         self.attempted.update(chosen)
 
-        stats["path"] = "parallel_kg_exponential_coordinate_pcn"
+        stats["path"] = (
+            "incumbent_grounded_realized_value_parallel_kg_coordinate_pcn"
+        )
         stats["inner_support_size"] = INNER_SUPPORT_SIZE
         stats["fantasies"] = FANTASY_COUNT
         stats["antithetic_pairs"] = FANTASY_COUNT // 2
@@ -1098,10 +1143,17 @@ class CowboysParallelKGOptimizer:
         stats["pcn_acceptance"] = accepted_total / max(proposed, 1)
         stats["kg_evaluations"] = kg.evaluations
         stats["selected_parallel_kg"] = float(selected_kg)
+        stats["selected_realized_value_qkg"] = float(selected_kg)
+        stats["qkg_incumbent_in_fantasy_max"] = 1
+        stats["qkg_candidate_outcomes_in_fantasy_max"] = 1
+        stats["qkg_updated_support_in_fantasy_max"] = 1
+        stats["qkg_incumbent_standardized"] = float(kg.incumbent)
+        stats["qkg_current_value"] = float(kg.current_value)
         stats["kg_exponential_tilt"] = KG_EXPONENTIAL_TILT
         self.emit_generation_stats(stats)
         diagnostic(
-            f"parallel_kg_pcn labels={len(targets)} support=96 fantasies=16 "
+            f"realized_value_parallel_kg_pcn labels={len(targets)} "
+            f"support=96 fantasies=16 "
             f"trace_batches={len(trace)} "
             f"acceptance={accepted_total / max(proposed, 1):.3f}"
         )
