@@ -54,11 +54,16 @@ Method (InVirtuoGen family, arXiv:2509.26405 / github.com/invirtuolabs/InVirtuoG
   highest-probability compatible fragment-internal token positions.  Separator
   and paired attachment tokens never change, so the appended one-hop siblings
   are alternative terminal outcomes of the same costly trajectory rather than
-  new anchors or surrogate-steered paths.  The unchanged ensemble computes
-  uncertainty-aware expected improvement over the expanded union and greedily
-  local-penalizes similar choices before selecting the ten molecules that consume
-  oracle calls.  Thus the flow remains the proposal generator while score
-  feedback directly decides which of its generated molecules are evaluated.
+  new anchors or surrogate-steered paths.  Exact sequence-probability ratios
+  under that learned terminal categorical state are normalized within each
+  endpoint-and-siblings family and carried with the decoded canonical molecule;
+  probability mass is combined when distinct sequences canonicalize identically.
+  That generator support Bayesian-multiplies the unchanged ensemble's absolute
+  expected improvement before the unchanged greedy local penalty selects the ten
+  molecules that consume oracle calls.  Thus low-support enumerations no longer
+  masquerade as ordinary endpoints, while the flow remains the proposal generator
+  and score feedback directly decides which of its generated molecules are
+  evaluated.
 * Fallback .......... if the flow cannot fill a batch, the bounded fallback is
   prior sampling from the same flow at a raised temperature; the last resort is
   attachment-typed recombination of fragments taken from the scored molecules,
@@ -1074,6 +1079,8 @@ class Optimizer:
         self.gp_models: Dict[str, Dict[str, Any]] = {}
         self.gp_last_weights: Dict[str, float] = {}
         self.gp_last_ei: Tuple[float, float] = (0.0, 0.0)
+        self.gp_last_fused_ei: Tuple[float, float] = (0.0, 0.0)
+        self.generator_last_log_support: Tuple[float, float] = (0.0, 0.0)
         self.mol_cache: Dict[str, Any] = {}
         self.bond_cache: Dict[str, List[Any]] = {}
         self.block_cache: Dict[str, Any] = {}
@@ -1403,8 +1410,30 @@ class Optimizer:
         self.gp_last_ei = (float(acquisition.min()), float(acquisition.max()))
         return acquisition, similarity
 
-    def prescreen(self, pool: Sequence[str]) -> List[int]:
-        """Select a quality-seeking, locally penalized ten from de novo proposals."""
+    def prescreen(self, pool: Sequence[str],
+                  generator_log_support: Optional[Sequence[float]] = None
+                  ) -> List[int]:
+        """Bayesian-fuse flow support with absolute EI, then local-penalize.
+
+        ``generator_log_support`` is the canonical-molecule mass inherited from
+        normalized terminal trajectory families.  Multiplication is performed
+        after a common log offset for stability; the offset cannot affect the
+        ranking.  The six GP predictions, their absolute expected improvement,
+        and the existing greedy structural penalty are otherwise unchanged.
+        """
+        if (generator_log_support is None
+                or len(generator_log_support) != len(pool)):
+            support_log = np.zeros(len(pool), dtype=np.float64)
+        else:
+            support_log = np.asarray(generator_log_support, dtype=np.float64)
+        finite_support = support_log[np.isfinite(support_log)]
+        if finite_support.size:
+            self.generator_last_log_support = (
+                float(finite_support.min()), float(finite_support.max())
+            )
+        else:
+            self.generator_last_log_support = (0.0, 0.0)
+        self.gp_last_fused_ei = (0.0, 0.0)
         if len(pool) <= BATCH_SIZE:
             # Still fit: its state supplies held-out likelihood evidence when the
             # evaluator returns this batch, even if there is nothing to rank.
@@ -1413,6 +1442,19 @@ class Optimizer:
         acquisition, similarity = self.gp_expected_improvement(pool)
         if acquisition is None or similarity is None:
             return list(range(BATCH_SIZE))
+
+        # Each trajectory contributes one normalized unit of prior mass rather
+        # than one unit per enumerated molecule.  A shared offset avoids
+        # underflow without changing the Bayesian product's ordering.
+        if finite_support.size:
+            support_factor = np.exp(support_log - float(finite_support.max()))
+            support_factor[~np.isfinite(support_factor)] = 0.0
+        else:
+            support_factor = np.ones(len(pool), dtype=np.float64)
+        fused_acquisition = acquisition * support_factor
+        self.gp_last_fused_ei = (
+            float(fused_acquisition.min()), float(fused_acquisition.max())
+        )
         selected: List[int] = []
         available = np.ones(len(pool), dtype=bool)
         while len(selected) < BATCH_SIZE and bool(available.any()):
@@ -1421,9 +1463,9 @@ class Optimizer:
                 # Greedy local penalization is batch-aware: a second candidate
                 # must offer EI not already covered by the selected structures.
                 novelty = np.maximum(0.05, 1.0 - nearest)
-                utility = acquisition * novelty
+                utility = fused_acquisition * novelty
             else:
-                utility = acquisition.copy()
+                utility = fused_acquisition.copy()
             utility[~available] = -np.inf
             chosen = int(np.argmax(utility))
             selected.append(chosen)
@@ -1578,7 +1620,7 @@ class Optimizer:
     # -- flow sampling -----------------------------------------------------
 
     def generate(self, specs: List[Dict[str, Any]], noise: float, temperature: float):
-        """Return baseline rows and aligned terminal siblings for one flow pass."""
+        """Return baseline rows and aligned probability-calibrated families."""
         if self.model is None or self.vocab is None or not specs:
             return np.zeros((0, 0), dtype=np.int64), []
         try:
@@ -1656,11 +1698,12 @@ class Optimizer:
                     logits = self.model(x, t, token_mask)
                 logits = logits.float()
                 if step == steps - 1:
-                    # These are the generator's probabilities for counterfactual
-                    # outcomes of the same final categorical update.  Capture them
-                    # before incidental Gumbel noise so sibling ordering reflects
-                    # the learned flow rather than a second source of randomness.
-                    terminal_logits = logits.detach()
+                    # These are the learned generator's categorical probabilities
+                    # for counterfactual outcomes of this final state.  Preserve
+                    # the requested sampling temperature, but exclude incidental
+                    # Gumbel exploration so support measures the flow posterior
+                    # rather than a second random draw.
+                    terminal_logits = (logits / temperature).detach()
                 if noise > 0:
                     u = torch.rand(logits.shape, device=dev).clamp_(1e-9, 1.0 - 1e-7)
                     gum = -torch.log(-torch.log(u))
@@ -1681,19 +1724,25 @@ class Optimizer:
             x = torch.where(token_mask, x, torch.full_like(x, PAD_ID))
         rows = x.cpu().numpy()
         if terminal_logits is None:
-            return rows, [[] for _ in range(len(rows))]
+            return rows, [
+                {"baseline_log_support": 0.0, "siblings": []}
+                for _ in range(len(rows))
+            ]
         try:
             logits_np = terminal_logits.cpu().numpy()
-            siblings = self._terminal_sibling_rows(rows, logits_np, clampn)
+            families = self._terminal_sibling_rows(rows, logits_np, clampn)
         except Exception as exc:             # baseline flow output stays protected
             log("run: terminal sibling enumeration failed (%r); using baseline pool" % (exc,))
-            siblings = [[] for _ in range(len(rows))]
-        return rows, siblings
+            families = [
+                {"baseline_log_support": 0.0, "siblings": []}
+                for _ in range(len(rows))
+            ]
+        return rows, families
 
     def _terminal_sibling_rows(self, rows: np.ndarray, logits: np.ndarray,
                                immutable: Optional[np.ndarray] = None
-                               ) -> List[List[np.ndarray]]:
-        """Enumerate bounded high-probability branches of final flow states.
+                               ) -> List[Dict[str, Any]]:
+        """Enumerate and calibrate bounded branches of final flow states.
 
         Each output differs from its protected baseline at one atom token.  The
         replacement comes from the same syntactic class, while fragment
@@ -1701,14 +1750,22 @@ class Optimizer:
         stereochemical markers are immutable.  Taking the highest-probability
         alternative under the pre-sampling final logits makes each row a genuine
         counterfactual terminal outcome of the existing uniform-source path; no
-        oracle surrogate participates in this expansion.
+        oracle surrogate participates in this expansion.  Because the terminal
+        update samples positions independently, a sibling's exact sequence
+        probability ratio to its endpoint is simply ``exp(l_alt - l_endpoint)``
+        at the one changed position.  Log ratios are normalized over the endpoint
+        and its at-most-two siblings before decoding, then remain attached to the
+        sequence through canonicalization.
         """
-        output: List[List[np.ndarray]] = []
+        output: List[Dict[str, Any]] = []
         if self.vocab is None or not self.sibling_ids_by_class:
-            return [[] for _ in range(len(rows))]
+            return [
+                {"baseline_log_support": 0.0, "siblings": []}
+                for _ in range(len(rows))
+            ]
         for row_index, row in enumerate(rows):
             fragment = 0
-            choices: List[Tuple[float, int, int, int]] = []
+            choices: List[Tuple[float, int, int, int, float]] = []
             for position, raw_token_id in enumerate(row):
                 token_id = int(raw_token_id)
                 if token_id == PAD_ID:
@@ -1735,10 +1792,13 @@ class Optimizer:
                     max(1e-30, float(np.exp(local - maximum).sum()))
                 )
                 log_probability = float(local[alternative]) - log_normalizer
-                choices.append((log_probability, fragment, position, alternative))
+                log_ratio = float(local[alternative]) - float(local[token_id])
+                if math.isfinite(log_probability) and math.isfinite(log_ratio):
+                    choices.append((log_probability, fragment, position,
+                                    alternative, log_ratio))
 
             choices.sort(key=lambda value: (-value[0], value[1], value[2], value[3]))
-            selected: List[Tuple[float, int, int, int]] = []
+            selected: List[Tuple[float, int, int, int, float]] = []
             used_fragments: set = set()
             # Prefer branches in distinct BRICS fragments, then fill the bounded
             # quota from another position when a sequence has only one fragment.
@@ -1759,12 +1819,22 @@ class Optimizer:
                     if len(selected) >= SIBLINGS_PER_STATE:
                         break
 
-            siblings: List[np.ndarray] = []
-            for _score, _fragment, position, alternative in selected:
+            # These are full-sequence ratios, not token-probability proxies: all
+            # other simultaneously sampled positions are identical and cancel.
+            log_ratios = [0.0] + [choice[4] for choice in selected]
+            maximum_ratio = max(log_ratios)
+            family_log_normalizer = maximum_ratio + math.log(sum(
+                math.exp(value - maximum_ratio) for value in log_ratios
+            ))
+            siblings: List[Tuple[np.ndarray, float]] = []
+            for _score, _fragment, position, alternative, log_ratio in selected:
                 sibling = row.copy()
                 sibling[position] = alternative
-                siblings.append(sibling)
-            output.append(siblings)
+                siblings.append((sibling, log_ratio - family_log_normalizer))
+            output.append({
+                "baseline_log_support": -family_log_normalizer,
+                "siblings": siblings,
+            })
         return output
 
     # -- proposal construction --------------------------------------------
@@ -1840,19 +1910,29 @@ class Optimizer:
         st: collections.Counter = collections.Counter()
         pool: List[str] = []
         pool_sources: List[str] = []
+        pool_log_support: List[float] = []
         pool_set: set = set()
+        pool_index: Dict[str, int] = {}
         pool_fps: List[Any] = []
-        sibling_queue: List[Tuple[np.ndarray, Dict[str, Any], str]] = []
+        sibling_queue: List[Tuple[np.ndarray, float, Dict[str, Any], str]] = []
         kinds: collections.Counter = collections.Counter()
         # candidates from the constrained channel that lost the clamped core are
         # deferred, not thrown away: they enter the funnel only if the broad pool
         # cannot be filled with core-preserving proposals.
-        deferred: List[Tuple[str, List[np.ndarray], Dict[str, Any]]] = []
+        deferred: List[Tuple[str, Dict[str, Any], Dict[str, Any]]] = []
         deferred_used = 0
 
         def offer(smi: Optional[str], source: str, fallback: bool, cap: float,
-                  allow_seen: bool = False, sibling: bool = False) -> bool:
-            """Push one raw candidate through the local validation funnel."""
+                  allow_seen: bool = False, sibling: bool = False,
+                  generator_log_support: float = 0.0) -> bool:
+            """Push a candidate and its generator mass through canonical dedup.
+
+            All molecular producers already return canonical isomeric SMILES.
+            If several terminal sequences decode to that same identity, the
+            candidate remains unique but their normalized family masses are
+            log-summed here.  Thus canonicalization cannot discard the exact
+            generator support used by acquisition.
+            """
             st["raw"] += 1
             if fallback:
                 st["fb_raw"] += 1
@@ -1872,6 +1952,10 @@ class Optimizer:
                 st["within_batch"] += 1
                 if sibling:
                     st["sibling_duplicate"] += 1
+                index = pool_index[smi]
+                pool_log_support[index] = float(np.logaddexp(
+                    pool_log_support[index], generator_log_support
+                ))
                 return False
             if cap < 1.0 and pool_fps:
                 fp = self.fingerprint(smi)
@@ -1889,35 +1973,44 @@ class Optimizer:
                     pool_fps.append(fp)
             pool.append(smi)
             pool_sources.append(source)
+            pool_log_support.append(float(generator_log_support))
             pool_set.add(smi)
+            pool_index[smi] = len(pool) - 1
             if sibling:
                 st["sibling_pool"] += 1
             return True
 
-        def queue_branches(branches: Sequence[np.ndarray], spec: Dict[str, Any],
-                           source: str) -> None:
-            for branch in branches:
-                sibling_queue.append((branch, dict(spec), source))
+        def queue_branches(branches: Sequence[Tuple[np.ndarray, float]],
+                           spec: Dict[str, Any], source: str) -> None:
+            for branch, log_support in branches:
+                sibling_queue.append(
+                    (branch, float(log_support), dict(spec), source)
+                )
 
         def screen_branches(count: int) -> None:
             st["screened_out"] += int(count)
             st["sibling_screened"] += int(count)
 
-        def consume(rows, terminal_siblings, specs, fallback: bool, cap: float) -> int:
+        def consume(rows, terminal_families, specs,
+                    fallback: bool, cap: float) -> int:
             examined = 0
             for row_index, (row, spec) in enumerate(zip(rows, specs)):
                 if len(pool) >= PRESCREEN_POOL:
                     break
                 examined += 1
-                branches = terminal_siblings[row_index] \
-                    if row_index < len(terminal_siblings) else []
+                family = terminal_families[row_index] \
+                    if row_index < len(terminal_families) else {
+                        "baseline_log_support": 0.0, "siblings": []
+                    }
+                branches = family["siblings"]
+                baseline_log_support = float(family["baseline_log_support"])
                 ids = [int(v) for v in row if int(v) != PAD_ID]
                 smi = decode_sequence(ids, self.vocab) if self.vocab is not None else None
                 query = None if fallback else spec.get("core_query")
                 if query is not None and smi is not None and not self.core_ok(smi, query):
                     st["core_rejected"] += 1
                     if len(deferred) < MAX_DEFERRED:
-                        deferred.append((smi, list(branches), dict(spec)))
+                        deferred.append((smi, dict(family), dict(spec)))
                     else:
                         st["screened_out"] += 1
                         screen_branches(len(branches))
@@ -1927,7 +2020,8 @@ class Optimizer:
                     kinds[spec.get("core_kind", "core")] += 1
                 source = "fallback" if fallback else spec["source"]
                 accepted = offer(smi, source, fallback,
-                                 CORE_SIM_CAP if query is not None else cap)
+                                 CORE_SIM_CAP if query is not None else cap,
+                                 generator_log_support=baseline_log_support)
                 if accepted:
                     queue_branches(branches, spec, source)
                 else:
@@ -1935,7 +2029,8 @@ class Optimizer:
             # Terminal alternatives belonging to an unexamined base row never
             # displace a protected endpoint when the original pool becomes full.
             screen_branches(sum(
-                len(branches) for branches in terminal_siblings[examined:len(rows)]
+                len(family["siblings"])
+                for family in terminal_families[examined:len(rows)]
             ))
             return examined
 
@@ -1947,14 +2042,16 @@ class Optimizer:
             specs = self.make_specs(self.pool_size(), regime, elites, has_core,
                                     force_prior)
             st["core_specs"] += sum(1 for s in specs if s.get("core_query") is not None)
-            rows, terminal_siblings = self.generate(
+            rows, terminal_families = self.generate(
                 specs, noise=1.0 if force_prior else noise, temperature=1.0
             )
-            st["sibling_enumerated"] += sum(len(value) for value in terminal_siblings)
+            st["sibling_enumerated"] += sum(
+                len(family["siblings"]) for family in terminal_families
+            )
             passes += 1
             if len(rows) == 0:
                 break
-            examined = consume(rows, terminal_siblings, specs, False, SIM_CAP)
+            examined = consume(rows, terminal_families, specs, False, SIM_CAP)
             st["screened_out"] += max(0, len(rows) - examined)
             if self.elapsed() > 3200:
                 break
@@ -1962,9 +2059,13 @@ class Optimizer:
         # core-losing constrained candidates are still valid flow proposals: use
         # them before falling back to the unconditional prior.
         while len(pool) < PRESCREEN_POOL and deferred_used < len(deferred):
-            smi, branches, origin_spec = deferred[deferred_used]
+            smi, family, origin_spec = deferred[deferred_used]
             deferred_used += 1
-            accepted = offer(smi, "constrained_offcore", False, SIM_CAP)
+            branches = family["siblings"]
+            accepted = offer(
+                smi, "constrained_offcore", False, SIM_CAP,
+                generator_log_support=float(family["baseline_log_support"]),
+            )
             if accepted:
                 offcore_spec = dict(origin_spec)
                 offcore_spec.pop("core_query", None)
@@ -1976,13 +2077,15 @@ class Optimizer:
         while len(pool) < PRESCREEN_POOL and fb_passes < MAX_FALLBACK_PASSES:
             fb_passes += 1
             specs = self.prior_specs(self.pool_size())
-            rows, terminal_siblings = self.generate(
+            rows, terminal_families = self.generate(
                 specs, noise=1.0, temperature=1.0 + 0.1 * fb_passes
             )
-            st["sibling_enumerated"] += sum(len(value) for value in terminal_siblings)
+            st["sibling_enumerated"] += sum(
+                len(family["siblings"]) for family in terminal_families
+            )
             if len(rows) == 0:
                 break
-            examined = consume(rows, terminal_siblings, specs, True, 1.0)
+            examined = consume(rows, terminal_families, specs, True, 1.0)
             st["screened_out"] += max(0, len(rows) - examined)
             if self.elapsed() > 3400:
                 break
@@ -2024,9 +2127,9 @@ class Optimizer:
 
         # Deferred baselines and their already-enumerated branches that were never
         # needed never entered the validation funnel.
-        for _smi, branches, _spec in deferred[deferred_used:]:
+        for _smi, family, _spec in deferred[deferred_used:]:
             st["screened_out"] += 1
-            screen_branches(len(branches))
+            screen_branches(len(family["siblings"]))
 
         # The complete parent pool is now protected.  Only after it has been
         # assembled do counterfactual terminal branches enter the same canonical
@@ -2034,7 +2137,7 @@ class Optimizer:
         # queued again or surrogate-steered during this proposal; any sibling that
         # is actually evaluated joins later feedback through the inherited path.
         protected_pool = len(pool)
-        for branch, origin_spec, base_source in sibling_queue:
+        for branch, branch_log_support, origin_spec, base_source in sibling_queue:
             ids = [int(value) for value in branch if int(value) != PAD_ID]
             smi = decode_sequence(ids, self.vocab) if self.vocab is not None else None
             query = origin_spec.get("core_query")
@@ -2044,9 +2147,12 @@ class Optimizer:
                 continue
             sibling_source = "sibling_" + base_source
             fallback_sibling = base_source in FALLBACK_SOURCES
-            offer(smi, sibling_source, fallback_sibling, 1.0, sibling=True)
+            offer(
+                smi, sibling_source, fallback_sibling, 1.0, sibling=True,
+                generator_log_support=branch_log_support,
+            )
 
-        selected = self.prescreen(pool)
+        selected = self.prescreen(pool, pool_log_support)
         emitted = [pool[index] for index in selected]
         selected_sources = [pool_sources[index] for index in selected]
         sources = collections.Counter(selected_sources)
@@ -2142,6 +2248,12 @@ class Optimizer:
             "gp_weights": {k: round(v, 6)
                            for k, v in sorted(self.gp_last_weights.items())},
             "gp_ei_range": [round(v, 8) for v in self.gp_last_ei],
+            "generator_log_support_range": [
+                round(v, 8) for v in self.generator_last_log_support
+            ],
+            "gp_fused_ei_range": [
+                round(v, 8) for v in self.gp_last_fused_ei
+            ],
             "optimizer_seconds": round(self.optimizer_seconds, 2),
             "elapsed_s": round(self.elapsed(), 1),
             **record,
