@@ -1288,11 +1288,48 @@ class MolecularOptimizer:
             used.add(exact_smiles)
         return retained
 
-    def suggest(self) -> list[str]:
+    def expand_starved_scope(self, exact_local_yield: int) -> bool:
+        """Persistently open and refit the next BAxUS scope after starvation."""
+
+        if exact_local_yield >= 10:
+            return False
+        if self.dimension_index + 1 >= len(SUBSPACE_DIMENSIONS):
+            diagnostic(
+                "run: starvation_transition "
+                f"batch={self.batch_index} exact_local_yield={exact_local_yield} "
+                f"action=full_dimension_fill dim={self.target_dim}->{self.target_dim} "
+                f"radius={self.radius:.6f}->{self.radius:.6f} persistent=true"
+            )
+            return False
+
+        old_dim = self.target_dim
+        old_radius = self.radius
+        self.dimension_index += 1
+        self.radius = INITIAL_RADIUS
+        self.failure_batches = 0
+        diagnostic(
+            "run: starvation_transition "
+            f"batch={self.batch_index} exact_local_yield={exact_local_yield} "
+            f"action=embedding_split_refit_regenerate "
+            f"dim={old_dim}->{self.target_dim} "
+            f"radius={old_radius:.6f}->{self.radius:.6f} persistent=true"
+        )
+        self.refit_gp()
+        return True
+
+    def generate_local_scope(
+        self,
+    ) -> tuple[
+        dict[str, Proposal],
+        list[Proposal],
+        ThompsonDraw,
+        int,
+        int,
+    ]:
+        """Decode one bounded local pool in the currently active BAxUS scope."""
+
         if self.gp is None:
             raise RuntimeError("the subspace GP is not fitted")
-        self.batch_index += 1
-        self.best_before_suggest = float(self.score_rows().max())
         thompson_draw = self.gp.make_thompson_draw()
         anchors, _ = self.choose_anchors()
         matrix = self.projection_matrix()
@@ -1324,8 +1361,41 @@ class MolecularOptimizer:
             values,
             "subspace",
         )
-        subspace_unique = len(pool)
+        # Single-latent decoding is the submission-time round-trip criterion.
+        # Its exact yield, rather than the optimistic batched decoder count,
+        # therefore controls whether this scope has enough local support.
         selected = self.individually_redecode(pool, [])
+        diagnostic(
+            "run: scope_generation "
+            f"batch={self.batch_index} dim={self.target_dim} "
+            f"radius={self.radius:.6f} attempts={SUBSPACE_DECODE_CAP} "
+            f"valid={valid} novel={novel} canonical_unique={len(pool)} "
+            f"exact_local_yield={len(selected)}"
+        )
+        return pool, selected, thompson_draw, valid, novel
+
+    def suggest(self) -> list[str]:
+        if self.gp is None:
+            raise RuntimeError("the subspace GP is not fitted")
+        self.batch_index += 1
+        self.best_before_suggest = float(self.score_rows().max())
+        scope_dimensions: list[int] = []
+        total_subspace_valid = 0
+        total_subspace_novel = 0
+        starvation_expansions = 0
+        while True:
+            scope_dimensions.append(self.target_dim)
+            pool, selected, thompson_draw, valid, novel = (
+                self.generate_local_scope()
+            )
+            total_subspace_valid += valid
+            total_subspace_novel += novel
+            if not self.expand_starved_scope(len(selected)):
+                break
+            starvation_expansions += 1
+
+        subspace_unique = len(pool)
+        exact_local_yield = len(selected)
         unconditional_attempts = 0
         unconditional_valid = 0
         unconditional_novel = 0
@@ -1367,9 +1437,14 @@ class MolecularOptimizer:
         )
         diagnostic(
             "run: generation_pool "
-            f"batch={self.batch_index} subspace_attempts={SUBSPACE_DECODE_CAP} "
-            f"subspace_valid={valid} subspace_novel={novel} "
+            f"batch={self.batch_index} "
+            f"subspace_attempts={SUBSPACE_DECODE_CAP * len(scope_dimensions)} "
+            f"subspace_valid={total_subspace_valid} "
+            f"subspace_novel={total_subspace_novel} "
             f"subspace_unique={subspace_unique} "
+            f"exact_local_yield={exact_local_yield} "
+            f"scope_dimensions={scope_dimensions} "
+            f"starvation_expansions={starvation_expansions} "
             f"total_unique={len(pool)} unconditional_attempts={unconditional_attempts} "
             f"unconditional_valid={unconditional_valid} "
             f"unconditional_novel={unconditional_novel} selected=10"
