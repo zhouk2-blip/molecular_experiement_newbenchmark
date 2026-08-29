@@ -1,83 +1,33 @@
 #!/usr/bin/env python3
-"""Refinement-based black-box molecular optimization with a uniform-source
-discrete flow-matching generator over BRICS-fragmented SMILES.
+"""Hierarchical uniform-source co-flow molecular optimization.
 
-Method (InVirtuoGen family, arXiv:2509.26405 / github.com/invirtuolabs/InVirtuoGen_results):
+This InVirtuoGen-family implementation represents every BRICS molecule at two
+coupled levels.  An open-vocabulary content stream contains fragment-internal
+SMILES tokens, generic ``<attach>`` sites, and fragment separators.  A separate
+topology stream assigns paired edge labels to the attachment sites.  Attachment
+topology is therefore an explicit random variable rather than an accidental
+consequence of flat lexical ``[k*]`` edits.
 
-* Representation .... a molecule is broken on up to ``MAX_FRAGS - 1`` BRICS bonds;
-  the broken ends carry paired isotope attachment labels ``[k*]``.  The fragment
-  SMILES are ordered canonically and concatenated with an explicit separator
-  token, giving a fixed-length token sequence padded with PAD.
-* Generator ......... a DDiT-style transformer denoiser trained unsupervised in
-  ``prepare`` as a *uniform-source* discrete flow: ``x_0`` is uniform over the
-  content vocabulary (NOT an absorbing mask), the conditional path is
-  ``p_t(x^i | x_0, x_1) = (1 - t) d_{x_0} + t d_{x_1}``, and the loss supervises
-  the ``x_1`` prediction at *every* position with the reference weighting
-  ``1 / (1 - t^2)``.  Consequently every already-placed token stays revisable at
-  sampling time -- the model refines rather than completes.
-* Sampler ........... the discrete-flow update of the reference implementation,
-  ``p(x_{t+h}^i) = d_{x_t^i} + h / (1 - t) * (p_{1|t}(. | x_t) - d_{x_t^i})``,
-  applied to *all* positions simultaneously with Gumbel noise damped by
-  ``(1 - t)``.  ``ETA = 1`` keeps the sampling trajectory on the training path
-  (the fraction of positions still holding source noise stays ``1 - t``), so a
-  partially re-noised elite is a genuine ``x_t`` of that elite, and the final
-  step re-refines every position at once.
-* Proposal .......... each candidate is produced by partially RE-NOISING an
-  already-scored elite back to flow time ``t`` and then re-refining ALL token
-  positions simultaneously.  ``t`` is the continuous, scale-free
-  exploration-radius dial (small ``t`` -> de novo, large ``t`` -> tight analog);
-  it replaces every absolute score threshold.  A second proposal channel is
-  TOPOLOGY-AWARE core-constrained conditioning: the clamp is a *connected*
-  subgraph of the labeled top scorers -- the maximum common substructure of the
-  distinguished elites when at least two of them exist, otherwise a random
-  connected block of the single distinguished molecule's BRICS fragment graph --
-  and the donor is re-fragmented so that NO bond internal to that core is ever
-  broken, so the whole core (including the small connector fragments that a
-  size-filtered fragment selection would discard) is clamped as one unit while
-  the decorations around it are partially re-noised and re-refined.  Each such
-  candidate is verified against the core substructure derived from the same
-  labeled observations before it enters the batch, and candidates that lost the
-  core are deferred rather than discarded.  A third channel draws
-  unconditionally from the prior with corpus length diversity.
-* Feedback .......... after every accepted batch the flow denoiser is fine-tuned
-  with scale-free quantile-rank advantages (no raw score magnitude, no absolute
-  epsilon) plus an unlabeled-corpus anchor term that keeps the generator on the
-  drug-like manifold.  A tie-fraction guard zeroes the advantage of every label
-  that is bit-identical to the modal label of a tie-saturated batch and, when
-  the history carries no above-modal molecule at all, reverts sampling to
-  prior-plus-length-diversity.
-* Acquisition ....... every accepted batch also updates predictive-likelihood
-  weights over complementary Tanimoto-kernel Gaussian processes (ECFP, FCFP,
-  path, atom-pair, torsion, and MACCS views).  The next round decodes a broad
-  pool from the same de novo flow channels.  Every original valid endpoint is
-  protected, then the final uniform-flow categorical state is branched at its
-  highest-probability compatible fragment-internal token positions.  Separator
-  and paired attachment tokens never change, so the appended one-hop siblings
-  are alternative terminal outcomes of the same costly trajectory rather than
-  new anchors or surrogate-steered paths.  The unchanged ensemble computes
-  uncertainty-aware expected improvement over the expanded union and greedily
-  local-penalizes similar choices before selecting the ten molecules that consume
-  oracle calls.  Thus the flow remains the proposal generator while score
-  feedback directly decides which of its generated molecules are evaluated.
-* Fallback .......... if the flow cannot fill a batch, the bounded fallback is
-  prior sampling from the same flow at a raised temperature; the last resort is
-  attachment-typed recombination of fragments taken from the scored molecules,
-  which stays inside the same fragment representation and never reranks corpus
-  rows.
+The shared DDiT-style transformer is pretrained with uniform (never absorbing-
+mask) sources at both levels.  Content, topology, fragment identity, and flow
+time enter the same hidden state; separate heads predict clean internal tokens
+and clean paired topology.  Sampling applies the reference discrete-flow update
+simultaneously to both levels.  An exact bounded matching decoder converts the
+topology posterior into a connected attachment-paired fragment tree.
 
-Generation accounting: ``raw_generated`` counts every candidate that entered the
-local validation funnel and equals ``local_invalid + within_batch_duplicate +
-previously_seen + prescreened_out + emitted`` exactly.  Valid candidates not
-selected by the GP acquisition are ``prescreened_out``.  Sequences produced by
-a sampling pass after the pool was full, and core-losing constrained candidates
-that the pool never needed, never enter the funnel and are ``screened_out``, with
-``total_generated = raw_generated + screened_out``; the per-batch ``core_specs``
-/ ``core_kept`` / ``core_rejected`` / ``core_deferred_used`` fields keep the
-constrained channel's conversion rate directly readable.
-Terminal branches obey the same ledger: every enumerated sibling is either
-``sibling_raw`` (entered canonical validation) or ``sibling_screened`` (its
-protected baseline was unusable/unneeded or its inherited core was lost), and
-``sibling_invariant_ok`` checks that partition on every batch.
+Normal proposals partially re-noise both hierarchy levels of the same scored
+elite and jointly re-refine them.  Connected labeled cores clamp their internal
+content and incident topology while surrounding fragments remain revisable.  An
+unconditional channel draws corpus-derived structural layouts but samples all
+fragment content and topology de novo.  After each accepted batch, quantile-rank
+advantages fine-tune both heads and the shared trunk, with paired unlabeled
+anchors and the original tie guard.  The existing likelihood-weighted GP
+ensemble ranks a broad co-flow pool and never constructs or steers a trajectory.
+
+Generation accounting keeps ``raw_generated = local_invalid +
+within_batch_duplicate + previously_seen + prescreened_out + emitted`` and
+``total_generated = raw_generated + screened_out``.  Per-batch topology counters
+make the structural co-flow's normal-path activity visible.
 """
 from __future__ import annotations
 
@@ -109,9 +59,12 @@ RDLogger.DisableLog("rdApp.*")
 
 PAD_ID = 0
 SEP = "<sep>"
+ATTACH = "<attach>"
 MAX_FRAGS = 5
 BLOCK = 128
 MAX_LABELS = 6
+TOPO_NONE = 0
+TOPO_SIZE = MAX_LABELS + 1
 BATCH_SIZE = 10                 # fixed by the protocol
 ELITE_K = 48
 N_AUG = 4                       # cached fragmentations per observed molecule
@@ -129,8 +82,7 @@ MAX_DEFERRED = 64
 MAX_PRIMARY_PASSES = 6
 MAX_FALLBACK_PASSES = 4
 MAX_RECOMBINATIONS = 400
-PRESCREEN_POOL = 64             # broad flow pool ranked before ten oracle calls
-SIBLINGS_PER_STATE = 2          # bounded alternative terminal branches per endpoint
+PRESCREEN_POOL = 64             # broad co-flow pool ranked before ten oracle calls
 GP_NOISE = 0.10                 # observation variance in standardized-score space
 GP_JITTER = 1e-6
 GP_FINGERPRINTS = ("ecfp", "fcfp", "rdk", "atom_pair", "torsion", "maccs")
@@ -139,11 +91,6 @@ DUMMY_RE = re.compile(r"\[(\d+)\*\]")
 LAST_RESORT_TAILS = ("O", "N", "OC", "C(=O)O", "C(=O)N", "OCC", "S", "F",
                      "c1ccccc1", "C1CCCCC1", "c1ccncc1", "C#N")
 FALLBACK_SOURCES = ("fallback", "recombination", "last_resort", "repeat")
-
-PLAIN_ALIPHATIC_ATOMS = frozenset((
-    "B", "C", "N", "O", "P", "S", "F", "Cl", "Br", "I", "Si", "Se", "As",
-))
-PLAIN_AROMATIC_ATOMS = frozenset(("b", "c", "n", "o", "p", "s", "se"))
 
 
 def log(msg: str) -> None:
@@ -154,31 +101,6 @@ def log(msg: str) -> None:
 def jlog(payload: Dict[str, Any]) -> None:
     sys.stderr.write(json.dumps(payload, separators=(",", ":"), sort_keys=True) + "\n")
     sys.stderr.flush()
-
-
-def sibling_token_class(token: str) -> Optional[str]:
-    """Compatibility class for a fragment-internal terminal branch.
-
-    The lexical flow vocabulary also contains attachment labels, fragment
-    separators, ring closures, branches, bonds, and stereochemical markers.  A
-    one-token alternative is chemically conservative only for atom tokens of the
-    same broad syntactic kind.  In particular, attachment labels and separators
-    return ``None`` and therefore remain bit-identical in every sibling.
-    """
-    if token in PLAIN_ALIPHATIC_ATOMS:
-        return "plain_aliphatic_atom"
-    if token in PLAIN_AROMATIC_ATOMS:
-        return "plain_aromatic_atom"
-    if not (token.startswith("[") and token.endswith("]")):
-        return None
-    if DUMMY_RE.fullmatch(token) or "*" in token:
-        return None
-    body = token[1:-1]
-    match = re.match(r"\d*(se|as|[bcnops]|[A-Z][a-z]?)", body)
-    if match is None:
-        return None
-    atom = match.group(1)
-    return "bracket_aromatic_atom" if atom[0].islower() else "bracket_aliphatic_atom"
 
 
 # ---------------------------------------------------------------------------
@@ -477,6 +399,39 @@ def fragments_to_tokens(frags: Sequence[str]) -> List[str]:
     return tokens
 
 
+def fragments_to_hierarchy(frags: Sequence[str]
+                           ) -> Optional[Tuple[List[str], List[int]]]:
+    """Split labeled fragment SMILES into content and paired-edge streams.
+
+    Attachment isotope numbers are removed from the lexical vocabulary.  Their
+    positions remain explicit generic attachment sites in ``content`` and their
+    pairing labels live only in ``topology``.
+    """
+    content: List[str] = []
+    topology: List[int] = []
+    counts: collections.Counter = collections.Counter()
+    for token in fragments_to_tokens(frags):
+        match = DUMMY_RE.fullmatch(token)
+        if match is None:
+            content.append(token)
+            topology.append(TOPO_NONE)
+            continue
+        label = int(match.group(1))
+        if label < 1 or label > MAX_LABELS:
+            return None
+        content.append(ATTACH)
+        topology.append(label)
+        counts[label] += 1
+    if any(count != 2 for count in counts.values()):
+        return None
+    n_fragments = 1 + sum(token == SEP for token in content)
+    if counts and len(counts) != n_fragments - 1:
+        return None
+    if not counts and n_fragments != 1:
+        return None
+    return content, topology
+
+
 def tokens_to_fragments(tokens: Sequence[str]) -> Optional[List[str]]:
     pieces: List[List[str]] = [[]]
     for tok in tokens:
@@ -495,7 +450,9 @@ class Vocab:
         self.itos = list(tokens)
         self.stoi = {tok: i for i, tok in enumerate(self.itos)}
         self.size = len(self.itos)
-        self.first_content = 1
+        self.sep_id = self.stoi[SEP]
+        self.attach_id = self.stoi[ATTACH]
+        self.first_lexical = max(self.sep_id, self.attach_id) + 1
 
     def encode(self, tokens: Sequence[str]) -> Optional[List[int]]:
         out = []
@@ -510,27 +467,193 @@ class Vocab:
         return [self.itos[i] for i in ids if i != PAD_ID]
 
 
-def encode_molecule(smiles: str, vocab: Vocab, rng: random.Random) -> Optional[List[int]]:
+def encode_fragments(frags: Sequence[str], vocab: Vocab
+                     ) -> Optional[Tuple[List[int], List[int]]]:
+    hierarchy = fragments_to_hierarchy(frags)
+    if hierarchy is None:
+        return None
+    tokens, topology = hierarchy
+    if not tokens or len(tokens) > BLOCK:
+        return None
+    content = vocab.encode(tokens)
+    if content is None:
+        return None
+    return content, topology
+
+
+def encode_molecule(smiles: str, vocab: Vocab, rng: random.Random
+                    ) -> Optional[Tuple[List[int], List[int]]]:
     frags = fragment_smiles(smiles, rng)
     if not frags:
         return None
-    tokens = fragments_to_tokens([f[0] for f in frags])
-    if not tokens or len(tokens) > BLOCK:
+    return encode_fragments([f[0] for f in frags], vocab)
+
+
+def fragment_ids(content_ids: Sequence[int], vocab: Vocab) -> List[int]:
+    """Fragment-node index aligned to the flattened content stream."""
+    fragment = 0
+    output: List[int] = []
+    for value in content_ids:
+        output.append(min(fragment, MAX_FRAGS - 1))
+        if int(value) == vocab.sep_id:
+            fragment += 1
+    return output
+
+
+def topology_pairs(topology: Sequence[int]) -> Optional[Tuple[Tuple[int, int], ...]]:
+    grouped: Dict[int, List[int]] = {}
+    for position, raw_label in enumerate(topology):
+        label = int(raw_label)
+        if label > 0:
+            grouped.setdefault(label, []).append(position)
+    if any(len(positions) != 2 for positions in grouped.values()):
         return None
-    return vocab.encode(tokens)
+    return tuple(sorted(tuple(sorted(positions)) for positions in grouped.values()))
 
 
-def decode_sequence(ids: Sequence[int], vocab: Vocab) -> Optional[str]:
-    tokens = vocab.decode(ids)
+def attachment_bond_types(content: Sequence[int], vocab: Vocab
+                          ) -> Optional[Dict[int, str]]:
+    """Bond-order compatibility for every generic attachment site."""
+    token_rows: List[List[Tuple[str, int]]] = [[]]
+    for position, value in enumerate(content):
+        token = vocab.itos[int(value)]
+        if token == SEP:
+            token_rows.append([])
+        else:
+            token_rows[-1].append((token, position))
+    output: Dict[int, str] = {}
+    for row in token_rows:
+        text = "".join(
+            ("[%d*]" % (position + 1)) if token == ATTACH else token
+            for token, position in row
+        )
+        mol = Chem.MolFromSmiles(text)
+        if mol is None:
+            return None
+        for atom in mol.GetAtoms():
+            if atom.GetAtomicNum() != 0:
+                continue
+            position = int(atom.GetIsotope()) - 1
+            bonds = list(atom.GetBonds())
+            if position < 0 or len(bonds) != 1:
+                return None
+            output[position] = str(bonds[0].GetBondType())
+    return output
+
+
+def attachment_matching(content: Sequence[int], topology: Sequence[int], vocab: Vocab,
+                        logits: Optional[np.ndarray] = None
+                        ) -> Optional[Tuple[Tuple[int, int], ...]]:
+    """Highest-scoring connected perfect matching of attachment sites.
+
+    BRICS fragmentation yields at most eight sites, so exhaustive matching is
+    tiny (at most 105 pairings).  Requiring a connected ``F - 1`` edge matching
+    makes every decoded topology an attachment-paired fragment tree.  Posterior
+    agreement across the two endpoints supplies the score; the sampled co-flow
+    state breaks otherwise close ties and therefore remains causally active.
+    """
+    sites = [i for i, value in enumerate(content) if int(value) == vocab.attach_id]
+    fragments = fragment_ids(content, vocab)
+    n_fragments = 1 + sum(int(value) == vocab.sep_id for value in content)
+    if n_fragments < 1 or n_fragments > MAX_FRAGS:
+        return None
+    if n_fragments == 1:
+        return () if not sites else None
+    if len(sites) != 2 * (n_fragments - 1):
+        return None
+    bond_types = attachment_bond_types(content, vocab)
+    if bond_types is None or any(site not in bond_types for site in sites):
+        return None
+
+    def pair_score(left: int, right: int) -> float:
+        sampled = (int(topology[left]) > 0
+                   and int(topology[left]) == int(topology[right]))
+        score = 2.0 if sampled else 0.0
+        if logits is not None and logits.ndim == 2 and logits.shape[0] > right:
+            joint = (np.asarray(logits[left, 1:TOPO_SIZE], dtype=np.float64)
+                     + np.asarray(logits[right, 1:TOPO_SIZE], dtype=np.float64))
+            if joint.size:
+                maximum = float(joint.max())
+                score += maximum + math.log(
+                    max(1e-30, float(np.exp(joint - maximum).sum()))
+                )
+        return score
+
+    best_score = -math.inf
+    best_pairs: Optional[Tuple[Tuple[int, int], ...]] = None
+
+    def connected(pairs: Sequence[Tuple[int, int]]) -> bool:
+        parent = list(range(n_fragments))
+
+        def root(value: int) -> int:
+            while parent[value] != value:
+                parent[value] = parent[parent[value]]
+                value = parent[value]
+            return value
+
+        for left, right in pairs:
+            a, b = root(fragments[left]), root(fragments[right])
+            if a == b:
+                return False
+            parent[b] = a
+        return len({root(i) for i in range(n_fragments)}) == 1
+
+    def search(remaining: Tuple[int, ...], pairs: List[Tuple[int, int]],
+               score: float) -> None:
+        nonlocal best_score, best_pairs
+        if not remaining:
+            normalized = tuple(sorted(tuple(sorted(pair)) for pair in pairs))
+            if connected(normalized) and (score > best_score or
+                    (score == best_score and
+                     (best_pairs is None or normalized < best_pairs))):
+                best_score = score
+                best_pairs = normalized
+            return
+        left = remaining[0]
+        for offset in range(1, len(remaining)):
+            right = remaining[offset]
+            if (fragments[left] == fragments[right]
+                    or bond_types[left] != bond_types[right]):
+                continue
+            rest = remaining[1:offset] + remaining[offset + 1:]
+            search(rest, pairs + [(left, right)], score + pair_score(left, right))
+
+    search(tuple(sites), [], 0.0)
+    return best_pairs
+
+
+def decode_sequence(ids: Sequence[int], topology: Sequence[int], vocab: Vocab,
+                    topology_logits: Optional[np.ndarray] = None
+                    ) -> Tuple[Optional[str], Optional[Tuple[Tuple[int, int], ...]]]:
+    trimmed = [int(value) for value in ids if int(value) != PAD_ID]
+    tokens = vocab.decode(trimmed)
     if not tokens:
-        return None
-    frags = tokens_to_fragments(tokens)
-    if frags is None or len(frags) > MAX_FRAGS + 1:
-        return None
+        return None, None
+    topo = [int(topology[i]) if i < len(topology) else TOPO_NONE
+            for i in range(len(trimmed))]
+    pairs = attachment_matching(trimmed, topo, vocab, topology_logits)
+    if pairs is None:
+        return None, None
+    labels: Dict[int, int] = {}
+    for label, (left, right) in enumerate(pairs, 1):
+        labels[left] = label
+        labels[right] = label
+    rebuilt: List[str] = []
+    for position, token in enumerate(tokens):
+        if token == ATTACH:
+            label = labels.get(position)
+            if label is None:
+                return None, None
+            rebuilt.append("[%d*]" % label)
+        else:
+            rebuilt.append(token)
+    frags = tokens_to_fragments(rebuilt)
+    if frags is None or len(frags) > MAX_FRAGS:
+        return None, None
     for frag in frags:
         if Chem.MolFromSmiles(frag) is None:
-            return None
-    return bridge_fragments(frags)
+            return None, None
+    return bridge_fragments(frags), pairs
 
 
 def strip_labels(frag: str) -> Optional[str]:
@@ -598,15 +721,17 @@ def _worker_chunk(job: Tuple[int, List[str]]) -> bytes:
     index, lines = job
     vocab: Vocab = _G["vocab"]
     rng = random.Random(_G["seed"] * 1000003 + index)
-    rows = np.zeros((len(lines), BLOCK), dtype=np.uint8)
+    rows = np.zeros((len(lines), 2, BLOCK), dtype=np.uint8)
     kept = 0
     for smi in lines:
         if "." in smi:
             continue
-        ids = encode_molecule(smi, vocab, rng)
-        if ids is None:
+        encoded = encode_molecule(smi, vocab, rng)
+        if encoded is None:
             continue
-        rows[kept, : len(ids)] = np.asarray(ids, dtype=np.uint8)
+        content, topology = encoded
+        rows[kept, 0, : len(content)] = np.asarray(content, dtype=np.uint8)
+        rows[kept, 1, : len(topology)] = np.asarray(topology, dtype=np.uint8)
         kept += 1
     return rows[:kept].tobytes()
 
@@ -714,12 +839,19 @@ def make_model_classes(torch):
             x = x + gate2 * F.dropout(self.mlp(h), self.dropout, self.training)
             return x
 
-    class FlowNet(nn.Module):
+    class HierarchicalFlowNet(nn.Module):
         def __init__(self, vocab_size: int, dim: int, layers: int, heads: int,
                      cond: int = 128, dropout: float = 0.05):
             super().__init__()
-            self.embed = nn.Embedding(vocab_size, dim)
-            self.time = TimeEmbed(cond)
+            self.content_embed = nn.Embedding(vocab_size, dim)
+            self.topology_embed = nn.Embedding(TOPO_SIZE, dim)
+            self.fragment_embed = nn.Embedding(MAX_FRAGS, dim)
+            self.input_mix = nn.Linear(3 * dim, dim, bias=False)
+            self.content_time = TimeEmbed(cond)
+            self.topology_time = TimeEmbed(cond)
+            self.co_time = nn.Sequential(
+                nn.Linear(2 * cond, cond), nn.SiLU(), nn.Linear(cond, cond)
+            )
             self.rotary = Rotary(dim // heads)
             self.blocks = nn.ModuleList(
                 [Block(dim, heads, cond, dropout) for _ in range(layers)]
@@ -728,22 +860,35 @@ def make_model_classes(torch):
             self.ada_out = nn.Linear(cond, 2 * dim)
             self.ada_out.weight.data.zero_()
             self.ada_out.bias.data.zero_()
-            self.head = nn.Linear(dim, vocab_size)
-            self.head.weight.data.zero_()
-            self.head.bias.data.zero_()
+            self.content_head = nn.Linear(dim, vocab_size)
+            self.topology_head = nn.Linear(dim, TOPO_SIZE)
+            self.content_head.weight.data.zero_()
+            self.content_head.bias.data.zero_()
+            self.topology_head.weight.data.zero_()
+            self.topology_head.bias.data.zero_()
 
-        def forward(self, x, t, mask):
-            h = self.embed(x)
-            c = F.silu(self.time(t))
-            rot = self.rotary(x.shape[1], x.device, h.dtype)
+        def forward(self, content, topology, t_content, t_topology, mask,
+                    fragment_index):
+            # The two noised states are fused before every attention block.  A
+            # topology change therefore alters the lexical posterior and vice
+            # versa; this is a co-flow, not two independently decoded models.
+            h = self.input_mix(torch.cat([
+                self.content_embed(content),
+                self.topology_embed(topology),
+                self.fragment_embed(fragment_index.clamp(0, MAX_FRAGS - 1)),
+            ], dim=-1))
+            c = F.silu(self.co_time(torch.cat([
+                self.content_time(t_content), self.topology_time(t_topology)
+            ], dim=-1)))
+            rot = self.rotary(content.shape[1], content.device, h.dtype)
             attn = mask[:, None, None, :]
             for block in self.blocks:
                 h = block(h, rot, c, attn)
             shift, scale = self.ada_out(c)[:, None].chunk(2, dim=2)
             h = self.norm_out(h) * (1 + scale) + shift
-            return self.head(h)
+            return self.content_head(h), self.topology_head(h)
 
-    return FlowNet
+    return HierarchicalFlowNet
 
 
 def sample_path(torch, t, x0, x1):
@@ -775,12 +920,14 @@ def build_vocab(corpus_path: str, seed: int, scan: int = 40000) -> List[str]:
             frags = fragment_smiles(smi, rng)
             if not frags:
                 continue
-            counter.update(fragments_to_tokens([f[0] for f in frags]))
+            hierarchy = fragments_to_hierarchy([f[0] for f in frags])
+            if hierarchy is None:
+                continue
+            counter.update(hierarchy[0])
             seen += 1
             if seen >= scan:
                 break
-    tokens = ["<pad>", SEP]
-    tokens += ["[%d*]" % i for i in range(1, MAX_LABELS + 1)]
+    tokens = ["<pad>", SEP, ATTACH]
     forced = set(tokens)
     for tok, count in sorted(counter.items(), key=lambda kv: (-kv[1], kv[0])):
         if tok in forced:
@@ -834,7 +981,7 @@ def run_prepare(args) -> int:
         with ctx.Pool(workers, initializer=_worker_init,
                       initargs=(vocab_tokens, seed)) as pool:
             for payload in pool.imap_unordered(_worker_chunk, jobs, chunksize=2):
-                arr = np.frombuffer(payload, dtype=np.uint8).reshape(-1, BLOCK)
+                arr = np.frombuffer(payload, dtype=np.uint8).reshape(-1, 2, BLOCK)
                 if arr.size:
                     blocks.append(arr.copy())
                 if time.time() > frag_deadline:
@@ -843,21 +990,22 @@ def run_prepare(args) -> int:
     else:
         _worker_init(vocab_tokens, seed)
         for job in jobs:
-            arr = np.frombuffer(_worker_chunk(job), dtype=np.uint8).reshape(-1, BLOCK)
+            arr = np.frombuffer(_worker_chunk(job), dtype=np.uint8).reshape(-1, 2, BLOCK)
             if arr.size:
                 blocks.append(arr.copy())
             if time.time() > frag_deadline:
                 break
 
     del lines, jobs
-    data = np.concatenate(blocks, axis=0) if blocks else np.zeros((0, BLOCK), np.uint8)
+    data = (np.concatenate(blocks, axis=0) if blocks
+            else np.zeros((0, 2, BLOCK), np.uint8))
     del blocks
     log("prepare: fragmented %d sequences (%.1fs, %d workers)"
         % (data.shape[0], time.time() - started, workers))
     if data.shape[0] < 1000:
         raise RuntimeError("fragmentation produced too few sequences")
 
-    lengths = (data != PAD_ID).sum(axis=1)
+    lengths = (data[:, 0] != PAD_ID).sum(axis=1)
     hist = np.bincount(lengths, minlength=BLOCK + 1).astype(np.int64)
 
     rng = np.random.default_rng(seed + 7)
@@ -866,7 +1014,7 @@ def run_prepare(args) -> int:
 
     torch = build_torch(device)
     torch.manual_seed(seed)
-    FlowNet = make_model_classes(torch)
+    HierarchicalFlowNet = make_model_classes(torch)
 
     if device == "cuda" and torch.cuda.is_available():
         dev = torch.device("cuda:0")
@@ -878,9 +1026,10 @@ def run_prepare(args) -> int:
         dim, layers, heads, batch = 192, 4, 4, 64
         train_deadline = started + 1500.0
 
-    model = FlowNet(vocab.size, dim, layers, heads).to(dev)
+    model = HierarchicalFlowNet(vocab.size, dim, layers, heads).to(dev)
     n_params = sum(p.numel() for p in model.parameters())
-    log("prepare: model dim=%d layers=%d params=%.2fM" % (dim, layers, n_params / 1e6))
+    log("prepare: hierarchical co-flow dim=%d layers=%d params=%.2fM"
+        % (dim, layers, n_params / 1e6))
 
     base_lr = 3e-4
     opt = torch.optim.AdamW(model.parameters(), lr=base_lr, betas=(0.9, 0.98),
@@ -904,18 +1053,30 @@ def run_prepare(args) -> int:
         if step % 25 == 0 and now > train_deadline:
             break
         idx = torch.randint(0, n_rows, (batch,), generator=gen)
-        x1 = data_t[idx].long().to(dev)
-        token_mask = x1 != PAD_ID
+        x1_content = data_t[idx, 0].long().to(dev)
+        x1_topology = data_t[idx, 1].long().to(dev)
+        token_mask = x1_content != PAD_ID
         width = max(int(token_mask.sum(dim=1).max().item()), 8)
-        x1 = x1[:, :width].contiguous()
+        x1_content = x1_content[:, :width].contiguous()
+        x1_topology = x1_topology[:, :width].contiguous()
         token_mask = token_mask[:, :width].contiguous()
+        separator_mask = x1_content == vocab.sep_id
+        attachment_mask = x1_content == vocab.attach_id
+        internal_mask = token_mask & ~separator_mask & ~attachment_mask
+        fragment_index = (torch.cumsum(separator_mask.long(), dim=1)
+                          - separator_mask.long()).clamp(0, MAX_FRAGS - 1)
 
         u0 = torch.rand(1, device=dev)
         offs = torch.arange(1, batch + 1, device=dev, dtype=torch.float32) / batch
         t = ((u0 + offs) % 1.0) * 0.98
-        x0 = torch.randint(vocab.first_content, vocab.size, x1.shape, device=dev)
-        xt, _ = sample_path(torch, t, x0, x1)
-        xt = torch.where(token_mask, xt, torch.full_like(xt, PAD_ID))
+        x0_content = torch.randint(vocab.first_lexical, vocab.size,
+                                   x1_content.shape, device=dev)
+        xt_content, _ = sample_path(torch, t, x0_content, x1_content)
+        xt_content = torch.where(internal_mask, xt_content, x1_content)
+        x0_topology = torch.randint(1, TOPO_SIZE, x1_topology.shape, device=dev)
+        xt_topology, _ = sample_path(torch, t, x0_topology, x1_topology)
+        xt_topology = torch.where(attachment_mask, xt_topology,
+                                  torch.zeros_like(xt_topology))
 
         progress = min(1.0, (now - train_start) / span)
         cosine = 0.1 + 0.9 * 0.5 * (1.0 + math.cos(math.pi * progress))
@@ -923,12 +1084,21 @@ def run_prepare(args) -> int:
         for group in opt.param_groups:
             group["lr"] = lr
         with torch.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
-            logits = model(xt, t, token_mask)
-        loss_tok = torch.nn.functional.cross_entropy(
-            logits.float().transpose(1, 2), x1, reduction="none"
+            content_logits, topology_logits = model(
+                xt_content, xt_topology, t, t, token_mask, fragment_index
+            )
+        content_tok = torch.nn.functional.cross_entropy(
+            content_logits.float().transpose(1, 2), x1_content, reduction="none"
+        )
+        topology_tok = torch.nn.functional.cross_entropy(
+            topology_logits.float().transpose(1, 2), x1_topology, reduction="none"
         )
         weight = time_weight(torch, t)
-        loss = (loss_tok * token_mask.float() * weight[:, None]).sum() / token_mask.sum()
+        content_loss = (content_tok * internal_mask.float()
+                        * weight[:, None]).sum() / internal_mask.sum().clamp_min(1)
+        topology_loss = (topology_tok * attachment_mask.float()
+                         * weight[:, None]).sum() / attachment_mask.sum().clamp_min(1)
+        loss = 0.7 * content_loss + 0.3 * topology_loss
         opt.zero_grad(set_to_none=True)
         loss.backward()
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
@@ -955,6 +1125,8 @@ def run_prepare(args) -> int:
                 "heads": heads,
                 "block": BLOCK,
                 "max_frags": MAX_FRAGS,
+                "hierarchy_version": 1,
+                "topology_size": TOPO_SIZE,
                 "device": device,
                 "train_steps": step,
                 "train_rows": int(n_rows),
@@ -977,7 +1149,7 @@ class Observation:
     def __init__(self, smiles: str, score: float):
         self.smiles = smiles
         self.score = score
-        self.encodings: List[List[int]] = []
+        self.encodings: List[Tuple[List[int], List[int]]] = []
         self.frag_keys: List[Tuple[str, int, int]] = []
 
 
@@ -990,7 +1162,6 @@ class Optimizer:
         self.np_rng = np.random.default_rng(seed)
 
         self.vocab: Optional[Vocab] = None
-        self.sibling_ids_by_class: Dict[str, List[int]] = {}
         self.block = BLOCK
         self.model = None
         self.torch = None
@@ -1002,12 +1173,10 @@ class Optimizer:
         try:
             with open(os.path.join(artifact_dir, "config.json"), "r", encoding="utf-8") as fh:
                 cfg = json.load(fh)
+            if int(cfg.get("hierarchy_version", 0)) != 1:
+                raise ValueError("prepared artifact is not hierarchical co-flow v1")
             self.vocab = Vocab(cfg["vocab"])
             self.block = int(cfg.get("block", BLOCK))
-            for token_id, token in enumerate(self.vocab.itos):
-                token_class = sibling_token_class(token)
-                if token_class is not None:
-                    self.sibling_ids_by_class.setdefault(token_class, []).append(token_id)
         except Exception as exc:            # pragma: no cover - degraded path
             cfg = None
             log("run: artifact config unavailable (%r); fragment recombination only" % (exc,))
@@ -1031,14 +1200,16 @@ class Optimizer:
             try:
                 self.torch = build_torch(device)
                 self.torch.manual_seed(seed)
-                FlowNet = make_model_classes(self.torch)
+                HierarchicalFlowNet = make_model_classes(self.torch)
                 if device == "cuda" and self.torch.cuda.is_available():
                     self.dev = self.torch.device("cuda:0")
                     self.torch.cuda.manual_seed_all(seed)
                 else:
                     self.dev = self.torch.device("cpu")
-                model = FlowNet(self.vocab.size, int(cfg["dim"]), int(cfg["layers"]),
-                                int(cfg["heads"])).to(self.dev)
+                model = HierarchicalFlowNet(
+                    self.vocab.size, int(cfg["dim"]), int(cfg["layers"]),
+                    int(cfg["heads"])
+                ).to(self.dev)
                 state = self.torch.load(os.path.join(artifact_dir, "model.pt"),
                                         map_location="cpu", weights_only=True)
                 model.load_state_dict(state)
@@ -1047,6 +1218,8 @@ class Optimizer:
                 self.opt = self.torch.optim.AdamW(model.parameters(), lr=1e-4,
                                                   betas=(0.9, 0.98), weight_decay=0.0)
                 anchor = np.load(os.path.join(artifact_dir, "anchor.npy"))
+                if anchor.ndim != 3 or anchor.shape[1] != 2:
+                    raise ValueError("paired content/topology anchors are missing")
                 self.anchor = self.torch.from_numpy(anchor.astype(np.int64))
             except Exception as exc:        # pragma: no cover - degraded path
                 self.model = None
@@ -1522,16 +1695,37 @@ class Optimizer:
         if pieces is None:
             return None
         core_frag, others = pieces
-        tokens = TOKEN_RE.findall(core_frag)
-        if not tokens or len(tokens) + 1 > self.block - 8:
+        encoded = encode_fragments([core_frag] + list(others), self.vocab)
+        if encoded is None:
             return None
-        prompt = self.vocab.encode(tokens + [SEP])
-        if prompt is None:
+        content, topology = encoded
+        if len(content) > self.block:
             return None
-        tail_tokens = fragments_to_tokens(others) if others else []
-        tail = self.vocab.encode(tail_tokens) if tail_tokens else None
-        return {"prompt": prompt, "tail": tail, "kind": kind,
-                "query": core_query(mol, core), "core_atoms": len(core)}
+        try:
+            core_end = content.index(self.vocab.sep_id)
+        except ValueError:
+            return None
+        query_mol = core_query(mol, core)
+        if query_mol is None:
+            return None
+        # Generic attachment carriers are part of the fixed layout.  Clamping
+        # the core's lexical interior and its incident topology endpoints keeps
+        # the labeled subgraph intact while the partner endpoints and every
+        # surrounding fragment remain co-flow variables.
+        content_clamp = [position < core_end for position in range(len(content))]
+        topology_clamp = [
+            position < core_end and value > TOPO_NONE
+            for position, value in enumerate(topology)
+        ]
+        return {
+            "data_content": content,
+            "data_topology": topology,
+            "content_clamp": content_clamp,
+            "topology_clamp": topology_clamp,
+            "kind": kind,
+            "query": query_mol,
+            "core_atoms": len(core),
+        }
 
     def core_ok(self, smiles: str, query) -> bool:
         """Does a candidate still carry the clamped core?"""
@@ -1578,15 +1772,18 @@ class Optimizer:
     # -- flow sampling -----------------------------------------------------
 
     def generate(self, specs: List[Dict[str, Any]], noise: float, temperature: float):
-        """Return baseline rows and aligned terminal siblings for one flow pass."""
+        """Jointly sample content rows, topology rows, and topology posteriors."""
         if self.model is None or self.vocab is None or not specs:
-            return np.zeros((0, 0), dtype=np.int64), []
+            empty = np.zeros((0, 0), dtype=np.int64)
+            return empty, empty, np.zeros((0, 0, TOPO_SIZE), dtype=np.float32)
         try:
             return self._generate(specs, noise, temperature)
         except Exception as exc:            # pragma: no cover - degraded path
-            log("run: flow sampling failed (%r); falling back to recombination" % (exc,))
+            log("run: hierarchical co-flow failed (%r); falling back to recombination"
+                % (exc,))
             self.model = None
-            return np.zeros((0, 0), dtype=np.int64), []
+            empty = np.zeros((0, 0), dtype=np.int64)
+            return empty, empty, np.zeros((0, 0, TOPO_SIZE), dtype=np.float32)
 
     def _generate(self, specs: List[Dict[str, Any]], noise: float, temperature: float):
         torch = self.torch
@@ -1597,49 +1794,90 @@ class Optimizer:
         dev = self.dev
         V = self.vocab.size
 
-        xn = self.np_rng.integers(self.vocab.first_content, V, size=(b, width),
-                                  dtype=np.int64)
-        initn = np.zeros((b, width), dtype=np.int64)
-        clampn = np.zeros((b, width), dtype=bool)
+        contentn = self.np_rng.integers(
+            self.vocab.first_lexical, V, size=(b, width), dtype=np.int64
+        )
+        topologyn = self.np_rng.integers(1, TOPO_SIZE, size=(b, width),
+                                         dtype=np.int64)
+        init_contentn = np.zeros((b, width), dtype=np.int64)
+        init_topologyn = np.zeros((b, width), dtype=np.int64)
+        content_clampn = np.zeros((b, width), dtype=bool)
+        topology_clampn = np.zeros((b, width), dtype=bool)
         maskn = np.zeros((b, width), dtype=bool)
+        internaln = np.zeros((b, width), dtype=bool)
+        attachmentn = np.zeros((b, width), dtype=bool)
+        fragmentn = np.zeros((b, width), dtype=np.int64)
         tstartn = np.zeros(b, dtype=np.float32)
 
         for i, spec in enumerate(specs):
-            length = max(12, min(width, int(spec["length"])))
+            data_content = np.asarray(spec["data_content"], dtype=np.int64)
+            data_topology = np.asarray(spec["data_topology"], dtype=np.int64)
+            length = min(width, int(spec["length"]), len(data_content),
+                         len(data_topology))
+            if length <= 0:
+                continue
             maskn[i, :length] = True
-            n_data = 0
-            data_ids = spec.get("data")
-            if data_ids:
-                arr = np.asarray(data_ids[:length], dtype=np.int64)
-                m = int(arr.shape[0])
-                keep = self.np_rng.random(m) < float(spec.get("keep_t", 0.0))
-                xn[i, :m] = np.where(keep, arr, xn[i, :m])
-                n_data += int(keep.sum())
-            prompt = spec.get("prompt")
-            if prompt:
-                arr = np.asarray(prompt[:length], dtype=np.int64)
-                p = int(arr.shape[0])
-                xn[i, :p] = arr
-                initn[i, :p] = arr
-                clampn[i, :p] = True
-                n_data += p
-                tail = spec.get("tail_data")
-                if tail:
-                    seg = np.asarray(tail[: max(0, length - p)], dtype=np.int64)
-                    m = int(seg.shape[0])
-                    if m > 0:
-                        keep = self.np_rng.random(m) < float(spec.get("tail_keep", 0.5))
-                        xn[i, p:p + m] = np.where(keep, seg, xn[i, p:p + m])
-                        n_data += int(keep.sum())
-            tstartn[i] = min(0.92, n_data / float(length))
+            layout = data_content[:length]
+            structural = ((layout == self.vocab.sep_id)
+                          | (layout == self.vocab.attach_id))
+            attach = layout == self.vocab.attach_id
+            internal = ~structural
+            internaln[i, :length] = internal
+            attachmentn[i, :length] = attach
+            # Separators and generic attachment sites define the structural
+            # carrier layout.  Their identities are fixed; the *pairing* of the
+            # attachment sites is the separately refined topology state.
+            contentn[i, :length] = np.where(
+                structural, layout, contentn[i, :length]
+            )
+            topologyn[i, :length] = np.where(
+                attach, topologyn[i, :length], TOPO_NONE
+            )
+            frag = fragment_ids(layout.tolist(), self.vocab)
+            fragmentn[i, :length] = np.asarray(frag, dtype=np.int64)
 
-        xn = np.where(maskn, xn, PAD_ID)
-        has_clamp = bool(clampn.any())
-        x = torch.from_numpy(xn).to(dev)
+            keep_t = float(spec.get("keep_t", 0.0))
+            if keep_t > 0.0:
+                keep_content = self.np_rng.random(length) < keep_t
+                keep_topology = self.np_rng.random(length) < keep_t
+                contentn[i, :length] = np.where(
+                    internal & keep_content, layout, contentn[i, :length]
+                )
+                topologyn[i, :length] = np.where(
+                    attach & keep_topology, data_topology[:length],
+                    topologyn[i, :length]
+                )
+
+            raw_content_clamp = spec.get("content_clamp")
+            if raw_content_clamp is not None:
+                local = np.asarray(raw_content_clamp[:length], dtype=bool) & internal
+                content_clampn[i, :length] = local
+                init_contentn[i, :length] = layout
+                contentn[i, :length] = np.where(local, layout,
+                                                contentn[i, :length])
+            raw_topology_clamp = spec.get("topology_clamp")
+            if raw_topology_clamp is not None:
+                local = np.asarray(raw_topology_clamp[:length], dtype=bool) & attach
+                topology_clampn[i, :length] = local
+                init_topologyn[i, :length] = data_topology[:length]
+                topologyn[i, :length] = np.where(
+                    local, data_topology[:length], topologyn[i, :length]
+                )
+            tstartn[i] = min(0.92, max(0.0, keep_t))
+
+        contentn = np.where(maskn, contentn, PAD_ID)
+        topologyn = np.where(attachmentn, topologyn, TOPO_NONE)
+        x_content = torch.from_numpy(contentn).to(dev)
+        x_topology = torch.from_numpy(topologyn).to(dev)
         token_mask = torch.from_numpy(maskn).to(dev)
+        internal_mask = torch.from_numpy(internaln).to(dev)
+        attachment_mask = torch.from_numpy(attachmentn).to(dev)
+        fragment_index = torch.from_numpy(fragmentn).to(dev)
         t_start = torch.from_numpy(tstartn).to(dev)
-        clamp = torch.from_numpy(clampn).to(dev) if has_clamp else None
-        init = torch.from_numpy(initn).to(dev) if has_clamp else None
+        content_clamp = torch.from_numpy(content_clampn).to(dev)
+        topology_clamp = torch.from_numpy(topology_clampn).to(dev)
+        init_content = torch.from_numpy(init_contentn).to(dev)
+        init_topology = torch.from_numpy(init_topologyn).to(dev)
 
         steps = self.flow_steps()
         dt = (1.0 - t_start) / steps
@@ -1649,123 +1887,70 @@ class Optimizer:
 
         # no_grad (not inference_mode): the rotary cache is populated here and is
         # reused by the fine-tuning forward, which needs ordinary autograd tensors.
-        terminal_logits = None
+        terminal_topology_logits = None
         with torch.no_grad():
             for step in range(steps):
                 with torch.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
-                    logits = self.model(x, t, token_mask)
-                logits = logits.float()
+                    content_logits, topology_logits = self.model(
+                        x_content, x_topology, t, t, token_mask, fragment_index
+                    )
+                content_logits = content_logits.float()
+                topology_logits = topology_logits.float()
                 if step == steps - 1:
-                    # These are the generator's probabilities for counterfactual
-                    # outcomes of the same final categorical update.  Capture them
-                    # before incidental Gumbel noise so sibling ordering reflects
-                    # the learned flow rather than a second source of randomness.
-                    terminal_logits = logits.detach()
+                    terminal_topology_logits = topology_logits.detach()
                 if noise > 0:
-                    u = torch.rand(logits.shape, device=dev).clamp_(1e-9, 1.0 - 1e-7)
-                    gum = -torch.log(-torch.log(u))
-                    logits = logits + gum * noise * (1.0 - t)[:, None, None]
+                    u_content = torch.rand(content_logits.shape, device=dev).clamp_(
+                        1e-9, 1.0 - 1e-7
+                    )
+                    u_topology = torch.rand(topology_logits.shape, device=dev).clamp_(
+                        1e-9, 1.0 - 1e-7
+                    )
+                    content_logits = content_logits - torch.log(-torch.log(u_content)) \
+                        * noise * (1.0 - t)[:, None, None]
+                    topology_logits = topology_logits - torch.log(-torch.log(u_topology)) \
+                        * noise * (1.0 - t)[:, None, None]
                 if temperature != 1.0:
-                    logits = logits / temperature
-                probs = torch.softmax(logits, dim=-1)
+                    content_logits = content_logits / temperature
+                    topology_logits = topology_logits / temperature
+                # Structural carrier tokens are never produced lexically, and
+                # topology class zero is unavailable at attachment sites.
+                content_logits[:, :, :self.vocab.first_lexical] = -torch.inf
+                topology_logits[:, :, TOPO_NONE] = -torch.inf
+                content_probs = torch.softmax(content_logits, dim=-1)
+                topology_probs = torch.softmax(topology_logits, dim=-1)
                 remain = (1.0 - t).clamp_min(1e-6)
                 h = torch.minimum(ETA * dt, remain)
                 coef = (h / remain).clamp(0.0, 1.0)[:, None, None]
-                onehot = F.one_hot(x, V).float()
-                mixed = (onehot + coef * (probs - onehot)).clamp_min(0.0)
-                new = torch.multinomial(mixed.view(-1, V), 1).view(b, width)
-                x = torch.where(token_mask, new, x)
-                if clamp is not None:
-                    x = torch.where(clamp, init, x)
+                content_onehot = F.one_hot(x_content, V).float()
+                content_mixed = (content_onehot + coef
+                                 * (content_probs - content_onehot)).clamp_min(0.0)
+                new_content = torch.multinomial(
+                    content_mixed.view(-1, V), 1
+                ).view(b, width)
+                topology_onehot = F.one_hot(x_topology, TOPO_SIZE).float()
+                topology_mixed = (topology_onehot + coef
+                                  * (topology_probs - topology_onehot)).clamp_min(0.0)
+                new_topology = torch.multinomial(
+                    topology_mixed.view(-1, TOPO_SIZE), 1
+                ).view(b, width)
+                x_content = torch.where(internal_mask, new_content, x_content)
+                x_topology = torch.where(attachment_mask, new_topology,
+                                         torch.zeros_like(x_topology))
+                x_content = torch.where(content_clamp, init_content, x_content)
+                x_topology = torch.where(topology_clamp, init_topology, x_topology)
                 t = t + dt
-            x = torch.where(token_mask, x, torch.full_like(x, PAD_ID))
-        rows = x.cpu().numpy()
-        if terminal_logits is None:
-            return rows, [[] for _ in range(len(rows))]
-        try:
-            logits_np = terminal_logits.cpu().numpy()
-            siblings = self._terminal_sibling_rows(rows, logits_np, clampn)
-        except Exception as exc:             # baseline flow output stays protected
-            log("run: terminal sibling enumeration failed (%r); using baseline pool" % (exc,))
-            siblings = [[] for _ in range(len(rows))]
-        return rows, siblings
-
-    def _terminal_sibling_rows(self, rows: np.ndarray, logits: np.ndarray,
-                               immutable: Optional[np.ndarray] = None
-                               ) -> List[List[np.ndarray]]:
-        """Enumerate bounded high-probability branches of final flow states.
-
-        Each output differs from its protected baseline at one atom token.  The
-        replacement comes from the same syntactic class, while fragment
-        separators, paired attachment labels, ring closures, branches, bonds, and
-        stereochemical markers are immutable.  Taking the highest-probability
-        alternative under the pre-sampling final logits makes each row a genuine
-        counterfactual terminal outcome of the existing uniform-source path; no
-        oracle surrogate participates in this expansion.
-        """
-        output: List[List[np.ndarray]] = []
-        if self.vocab is None or not self.sibling_ids_by_class:
-            return [[] for _ in range(len(rows))]
-        for row_index, row in enumerate(rows):
-            fragment = 0
-            choices: List[Tuple[float, int, int, int]] = []
-            for position, raw_token_id in enumerate(row):
-                token_id = int(raw_token_id)
-                if token_id == PAD_ID:
-                    continue
-                token = self.vocab.itos[token_id]
-                if token == SEP:
-                    fragment += 1
-                    continue
-                if immutable is not None and bool(immutable[row_index, position]):
-                    continue
-                token_class = sibling_token_class(token)
-                if token_class is None:
-                    continue
-                allowed = [value for value in self.sibling_ids_by_class[token_class]
-                           if value != token_id]
-                if not allowed:
-                    continue
-                local = logits[row_index, position]
-                allowed_logits = local[np.asarray(allowed, dtype=np.int64)]
-                alternative_offset = int(np.argmax(allowed_logits))
-                alternative = int(allowed[alternative_offset])
-                maximum = float(np.max(local))
-                log_normalizer = maximum + math.log(
-                    max(1e-30, float(np.exp(local - maximum).sum()))
-                )
-                log_probability = float(local[alternative]) - log_normalizer
-                choices.append((log_probability, fragment, position, alternative))
-
-            choices.sort(key=lambda value: (-value[0], value[1], value[2], value[3]))
-            selected: List[Tuple[float, int, int, int]] = []
-            used_fragments: set = set()
-            # Prefer branches in distinct BRICS fragments, then fill the bounded
-            # quota from another position when a sequence has only one fragment.
-            for choice in choices:
-                if choice[1] in used_fragments:
-                    continue
-                selected.append(choice)
-                used_fragments.add(choice[1])
-                if len(selected) >= SIBLINGS_PER_STATE:
-                    break
-            if len(selected) < SIBLINGS_PER_STATE:
-                used_positions = {choice[2] for choice in selected}
-                for choice in choices:
-                    if choice[2] in used_positions:
-                        continue
-                    selected.append(choice)
-                    used_positions.add(choice[2])
-                    if len(selected) >= SIBLINGS_PER_STATE:
-                        break
-
-            siblings: List[np.ndarray] = []
-            for _score, _fragment, position, alternative in selected:
-                sibling = row.copy()
-                sibling[position] = alternative
-                siblings.append(sibling)
-            output.append(siblings)
-        return output
+            x_content = torch.where(
+                token_mask, x_content, torch.full_like(x_content, PAD_ID)
+            )
+            x_topology = torch.where(
+                attachment_mask, x_topology, torch.zeros_like(x_topology)
+            )
+        if terminal_topology_logits is None:
+            terminal_topology_logits = torch.zeros(
+                (b, width, TOPO_SIZE), device=dev, dtype=torch.float32
+            )
+        return (x_content.cpu().numpy(), x_topology.cpu().numpy(),
+                terminal_topology_logits.float().cpu().numpy())
 
     # -- proposal construction --------------------------------------------
 
@@ -1787,47 +1972,88 @@ class Optimizer:
                    has_core: bool, force_prior: bool) -> List[Dict[str, Any]]:
         specs: List[Dict[str, Any]] = []
         lo, hi = self.t_window()
-        lengths = self.sample_length(n)
+
+        def prior_spec(source: str) -> Optional[Dict[str, Any]]:
+            if self.anchor is None or int(self.anchor.shape[0]) <= 0:
+                return None
+            index = int(self.np_rng.integers(0, int(self.anchor.shape[0])))
+            content_row = self.anchor[index, 0].numpy()
+            topology_row = self.anchor[index, 1].numpy()
+            length = int(np.count_nonzero(content_row))
+            if length <= 0:
+                return None
+            return {
+                "length": length,
+                "data_content": content_row[:length].astype(np.int64).tolist(),
+                "data_topology": topology_row[:length].astype(np.int64).tolist(),
+                "keep_t": 0.0,
+                "source": source,
+            }
+
         if force_prior or regime == "blind" or not elites:
-            for i in range(n):
-                specs.append({"length": int(lengths[i]), "source": "prior"})
+            for _ in range(n):
+                spec = prior_spec("prior")
+                if spec is not None:
+                    specs.append(spec)
             return specs
         weights = self.mixture(regime, has_core)
         keys = list(weights.keys())
         probs = [weights[k] for k in keys]
-        for i in range(n):
+        for _ in range(n):
             source = self.rng.choices(keys, weights=probs, k=1)[0]
             if source == "prior":
-                specs.append({"length": int(lengths[i]), "source": "prior"})
-                continue
+                spec = prior_spec("prior")
+                if spec is not None:
+                    specs.append(spec)
+                    continue
             if source == "constrained":
                 con = self.core_constraint(elites)
                 if con is not None:
-                    prompt = con["prompt"]
-                    tail = con["tail"] or []
-                    room = len(prompt) + len(tail) + self.rng.randint(-2, 10)
-                    length = min(self.block, max(room, len(prompt) + 8))
-                    spec: Dict[str, Any] = {"length": length, "prompt": prompt,
-                                            "source": "constrained",
-                                            "core_query": con["query"],
-                                            "core_kind": con["kind"]}
-                    if tail:
-                        spec["tail_data"] = tail
-                        spec["tail_keep"] = lo + (hi - lo) * self.rng.random()
+                    t_keep = lo + (hi - lo) * self.rng.random()
+                    spec = {
+                        "length": len(con["data_content"]),
+                        "data_content": con["data_content"],
+                        "data_topology": con["data_topology"],
+                        "content_clamp": con["content_clamp"],
+                        "topology_clamp": con["topology_clamp"],
+                        "keep_t": t_keep,
+                        "source": "constrained",
+                        "core_query": con["query"],
+                        "core_kind": con["kind"],
+                    }
                     specs.append(spec)
                     continue
             parent = self.pick_parent(elites)
-            ids = self.rng.choice(parent.encodings)
+            content, topology = self.rng.choice(parent.encodings)
             t_keep = lo + (hi - lo) * self.rng.random()
-            jitter = self.rng.randint(-6, 6)
-            length = max(12, min(self.block, len(ids) + jitter))
-            specs.append({"length": length, "data": ids, "keep_t": t_keep,
-                          "source": "renoise"})
+            specs.append({
+                "length": len(content),
+                "data_content": content,
+                "data_topology": topology,
+                "keep_t": t_keep,
+                "source": "renoise",
+            })
         return specs
 
     def prior_specs(self, n: int) -> List[Dict[str, Any]]:
-        lengths = self.sample_length(n)
-        return [{"length": int(lengths[i]), "source": "fallback"} for i in range(n)]
+        if self.anchor is None or int(self.anchor.shape[0]) <= 0:
+            return []
+        specs: List[Dict[str, Any]] = []
+        for _ in range(n):
+            index = int(self.np_rng.integers(0, int(self.anchor.shape[0])))
+            content_row = self.anchor[index, 0].numpy()
+            topology_row = self.anchor[index, 1].numpy()
+            length = int(np.count_nonzero(content_row))
+            if length <= 0:
+                continue
+            specs.append({
+                "length": length,
+                "data_content": content_row[:length].astype(np.int64).tolist(),
+                "data_topology": topology_row[:length].astype(np.int64).tolist(),
+                "keep_t": 0.0,
+                "source": "fallback",
+            })
+        return specs
 
     # -- batch assembly ----------------------------------------------------
 
@@ -1842,36 +2068,32 @@ class Optimizer:
         pool_sources: List[str] = []
         pool_set: set = set()
         pool_fps: List[Any] = []
-        sibling_queue: List[Tuple[np.ndarray, Dict[str, Any], str]] = []
         kinds: collections.Counter = collections.Counter()
         # candidates from the constrained channel that lost the clamped core are
         # deferred, not thrown away: they enter the funnel only if the broad pool
         # cannot be filled with core-preserving proposals.
-        deferred: List[Tuple[str, List[np.ndarray], Dict[str, Any]]] = []
+        deferred: List[Tuple[str, Dict[str, Any]]] = []
         deferred_used = 0
 
         def offer(smi: Optional[str], source: str, fallback: bool, cap: float,
-                  allow_seen: bool = False, sibling: bool = False) -> bool:
+                  allow_seen: bool = False) -> bool:
             """Push one raw candidate through the local validation funnel."""
             st["raw"] += 1
             if fallback:
                 st["fb_raw"] += 1
-            if sibling:
-                st["sibling_raw"] += 1
             if smi is None:
                 st["invalid"] += 1
-                if sibling:
-                    st["sibling_invalid"] += 1
                 return False
+            mol = Chem.MolFromSmiles(smi)
+            if mol is None:
+                st["invalid"] += 1
+                return False
+            smi = Chem.MolToSmiles(mol, canonical=True, isomericSmiles=True)
             if smi in self.seen and not allow_seen:
                 st["previously_seen"] += 1
-                if sibling:
-                    st["sibling_seen"] += 1
                 return False
             if smi in pool_set:
                 st["within_batch"] += 1
-                if sibling:
-                    st["sibling_duplicate"] += 1
                 return False
             if cap < 1.0 and pool_fps:
                 fp = self.fingerprint(smi)
@@ -1879,8 +2101,6 @@ class Optimizer:
                     if max(DataStructs.BulkTanimotoSimilarity(fp, pool_fps)) > cap:
                         st["within_batch"] += 1
                         st["near_duplicate"] += 1
-                        if sibling:
-                            st["sibling_duplicate"] += 1
                         return False
                     pool_fps.append(fp)
             elif cap < 1.0:
@@ -1890,53 +2110,48 @@ class Optimizer:
             pool.append(smi)
             pool_sources.append(source)
             pool_set.add(smi)
-            if sibling:
-                st["sibling_pool"] += 1
             return True
 
-        def queue_branches(branches: Sequence[np.ndarray], spec: Dict[str, Any],
-                           source: str) -> None:
-            for branch in branches:
-                sibling_queue.append((branch, dict(spec), source))
-
-        def screen_branches(count: int) -> None:
-            st["screened_out"] += int(count)
-            st["sibling_screened"] += int(count)
-
-        def consume(rows, terminal_siblings, specs, fallback: bool, cap: float) -> int:
+        def consume(content_rows, topology_rows, topology_logits, specs,
+                    fallback: bool, cap: float) -> int:
             examined = 0
-            for row_index, (row, spec) in enumerate(zip(rows, specs)):
+            for row_index, (content_row, topology_row, spec) in enumerate(
+                    zip(content_rows, topology_rows, specs)):
                 if len(pool) >= PRESCREEN_POOL:
                     break
                 examined += 1
-                branches = terminal_siblings[row_index] \
-                    if row_index < len(terminal_siblings) else []
-                ids = [int(v) for v in row if int(v) != PAD_ID]
-                smi = decode_sequence(ids, self.vocab) if self.vocab is not None else None
+                length = min(int(spec["length"]), len(content_row), len(topology_row))
+                ids = [int(value) for value in content_row[:length]]
+                topo = [int(value) for value in topology_row[:length]]
+                posterior = (topology_logits[row_index, :length]
+                             if row_index < len(topology_logits) else None)
+                if self.vocab is not None:
+                    smi, pairs = decode_sequence(ids, topo, self.vocab, posterior)
+                else:
+                    smi, pairs = None, None
+                if pairs is not None:
+                    st["topology_decoded"] += 1
+                    reference = topology_pairs(spec["data_topology"][:length])
+                    if float(spec.get("keep_t", 0.0)) > 0.0 and reference:
+                        st["topology_compared"] += 1
+                        if pairs != reference:
+                            st["topology_rewired"] += 1
+                        else:
+                            st["topology_preserved"] += 1
                 query = None if fallback else spec.get("core_query")
                 if query is not None and smi is not None and not self.core_ok(smi, query):
                     st["core_rejected"] += 1
                     if len(deferred) < MAX_DEFERRED:
-                        deferred.append((smi, list(branches), dict(spec)))
+                        deferred.append((smi, dict(spec)))
                     else:
                         st["screened_out"] += 1
-                        screen_branches(len(branches))
                     continue
                 if query is not None and smi is not None:
                     st["core_kept"] += 1
                     kinds[spec.get("core_kind", "core")] += 1
                 source = "fallback" if fallback else spec["source"]
-                accepted = offer(smi, source, fallback,
-                                 CORE_SIM_CAP if query is not None else cap)
-                if accepted:
-                    queue_branches(branches, spec, source)
-                else:
-                    screen_branches(len(branches))
-            # Terminal alternatives belonging to an unexamined base row never
-            # displace a protected endpoint when the original pool becomes full.
-            screen_branches(sum(
-                len(branches) for branches in terminal_siblings[examined:len(rows)]
-            ))
+                offer(smi, source, fallback,
+                      CORE_SIM_CAP if query is not None else cap)
             return examined
 
         noise = 0.3 + 0.5 * min(1.0, self.dup_rate)
@@ -1947,43 +2162,37 @@ class Optimizer:
             specs = self.make_specs(self.pool_size(), regime, elites, has_core,
                                     force_prior)
             st["core_specs"] += sum(1 for s in specs if s.get("core_query") is not None)
-            rows, terminal_siblings = self.generate(
+            content_rows, topology_rows, topology_logits = self.generate(
                 specs, noise=1.0 if force_prior else noise, temperature=1.0
             )
-            st["sibling_enumerated"] += sum(len(value) for value in terminal_siblings)
             passes += 1
-            if len(rows) == 0:
+            if len(content_rows) == 0:
                 break
-            examined = consume(rows, terminal_siblings, specs, False, SIM_CAP)
-            st["screened_out"] += max(0, len(rows) - examined)
+            examined = consume(content_rows, topology_rows, topology_logits,
+                               specs, False, SIM_CAP)
+            st["screened_out"] += max(0, len(content_rows) - examined)
             if self.elapsed() > 3200:
                 break
 
         # core-losing constrained candidates are still valid flow proposals: use
         # them before falling back to the unconditional prior.
         while len(pool) < PRESCREEN_POOL and deferred_used < len(deferred):
-            smi, branches, origin_spec = deferred[deferred_used]
+            smi, _origin_spec = deferred[deferred_used]
             deferred_used += 1
-            accepted = offer(smi, "constrained_offcore", False, SIM_CAP)
-            if accepted:
-                offcore_spec = dict(origin_spec)
-                offcore_spec.pop("core_query", None)
-                queue_branches(branches, offcore_spec, "constrained_offcore")
-            else:
-                screen_branches(len(branches))
+            offer(smi, "constrained_offcore", False, SIM_CAP)
 
         fb_passes = 0
         while len(pool) < PRESCREEN_POOL and fb_passes < MAX_FALLBACK_PASSES:
             fb_passes += 1
             specs = self.prior_specs(self.pool_size())
-            rows, terminal_siblings = self.generate(
+            content_rows, topology_rows, topology_logits = self.generate(
                 specs, noise=1.0, temperature=1.0 + 0.1 * fb_passes
             )
-            st["sibling_enumerated"] += sum(len(value) for value in terminal_siblings)
-            if len(rows) == 0:
+            if len(content_rows) == 0:
                 break
-            examined = consume(rows, terminal_siblings, specs, True, 1.0)
-            st["screened_out"] += max(0, len(rows) - examined)
+            examined = consume(content_rows, topology_rows, topology_logits,
+                               specs, True, 1.0)
+            st["screened_out"] += max(0, len(content_rows) - examined)
             if self.elapsed() > 3400:
                 break
 
@@ -2022,29 +2231,10 @@ class Optimizer:
                     break
                 offer(obs.smiles, "repeat", True, 1.0, allow_seen=True)
 
-        # Deferred baselines and their already-enumerated branches that were never
-        # needed never entered the validation funnel.
-        for _smi, branches, _spec in deferred[deferred_used:]:
+        # Deferred core-losing co-flow states that were never needed did not enter
+        # the canonical validation funnel.
+        for _smi, _spec in deferred[deferred_used:]:
             st["screened_out"] += 1
-            screen_branches(len(branches))
-
-        # The complete parent pool is now protected.  Only after it has been
-        # assembled do counterfactual terminal branches enter the same canonical
-        # validation funnel.  They are a single bounded hop: siblings are never
-        # queued again or surrogate-steered during this proposal; any sibling that
-        # is actually evaluated joins later feedback through the inherited path.
-        protected_pool = len(pool)
-        for branch, origin_spec, base_source in sibling_queue:
-            ids = [int(value) for value in branch if int(value) != PAD_ID]
-            smi = decode_sequence(ids, self.vocab) if self.vocab is not None else None
-            query = origin_spec.get("core_query")
-            if query is not None and smi is not None and not self.core_ok(smi, query):
-                st["sibling_core_rejected"] += 1
-                screen_branches(1)
-                continue
-            sibling_source = "sibling_" + base_source
-            fallback_sibling = base_source in FALLBACK_SOURCES
-            offer(smi, sibling_source, fallback_sibling, 1.0, sibling=True)
 
         selected = self.prescreen(pool)
         emitted = [pool[index] for index in selected]
@@ -2054,10 +2244,7 @@ class Optimizer:
         st["prescreened_out"] = max(0, len(pool) - len(emitted))
         fb_emitted = sum(
             count for src, count in sources.items()
-            if src in FALLBACK_SOURCES or src.startswith("sibling_fallback")
-        )
-        sibling_selected = sum(
-            count for src, count in sources.items() if src.startswith("sibling_")
+            if src in FALLBACK_SOURCES
         )
         bucket_sum = (st["invalid"] + st["within_batch"] + st["previously_seen"]
                       + st["prescreened_out"] + len(emitted))
@@ -2074,24 +2261,15 @@ class Optimizer:
         }
         for key, value in record.items():
             self.cum[key] += value
-        sibling_fields = (
-            "sibling_enumerated", "sibling_raw", "sibling_invalid",
-            "sibling_seen", "sibling_duplicate", "sibling_core_rejected",
-            "sibling_screened", "sibling_pool",
+        topology_fields = (
+            "topology_decoded", "topology_compared", "topology_rewired",
+            "topology_preserved",
         )
-        for key in sibling_fields:
+        for key in topology_fields:
             self.cum[key] += int(st[key])
-        self.cum["sibling_selected"] += int(sibling_selected)
         self.batch_index += 1
-        # Keep the parent's adaptive flow-noise signal protected as well.  Local
-        # collisions among appended siblings should not silently retune the next
-        # uniform-source pass; only their oracle labels may influence later flow.
-        baseline_raw = st["raw"] - st["sibling_raw"]
-        baseline_duplicates = (
-            st["previously_seen"] - st["sibling_seen"]
-            + st["within_batch"] - st["sibling_duplicate"]
-        )
-        self.dup_rate = baseline_duplicates / max(1, baseline_raw)
+        self.dup_rate = (st["previously_seen"] + st["within_batch"]) \
+            / max(1, st["raw"])
         self.optimizer_seconds += time.monotonic() - t_begin
         jlog({
             "event": "generation_stats",
@@ -2112,28 +2290,18 @@ class Optimizer:
             "degenerate_previous": bool(self.degenerate_last),
             "near_duplicate": int(st["near_duplicate"]),
             "emitted_fallback": int(fb_emitted),
-            "protected_pool": int(protected_pool),
-            "expanded_pool": int(len(pool)),
-            "sibling_enumerated": int(st["sibling_enumerated"]),
-            "sibling_raw": int(st["sibling_raw"]),
-            "sibling_invalid": int(st["sibling_invalid"]),
-            "sibling_seen": int(st["sibling_seen"]),
-            "sibling_duplicate": int(st["sibling_duplicate"]),
-            "sibling_core_rejected": int(st["sibling_core_rejected"]),
-            "sibling_screened": int(st["sibling_screened"]),
-            "sibling_pool": int(st["sibling_pool"]),
-            "sibling_selected": int(sibling_selected),
-            "sibling_sources": {
-                key: int(value) for key, value in sorted(sources.items())
-                if key.startswith("sibling_")
-            },
-            "cumulative_siblings": {
-                key: int(self.cum[key]) for key in sibling_fields
-            } | {"sibling_selected": int(self.cum["sibling_selected"])},
-            "sibling_invariant_ok": bool(
-                st["sibling_enumerated"]
-                == st["sibling_raw"] + st["sibling_screened"]
+            "hierarchy": "attachment_graph_plus_open_content",
+            "coflow_pool": int(len(pool)),
+            "topology_decoded": int(st["topology_decoded"]),
+            "topology_compared": int(st["topology_compared"]),
+            "topology_rewired": int(st["topology_rewired"]),
+            "topology_preserved": int(st["topology_preserved"]),
+            "topology_rewire_rate": round(
+                st["topology_rewired"] / max(1, st["topology_compared"]), 6
             ),
+            "cumulative_topology": {
+                key: int(self.cum[key]) for key in topology_fields
+            },
             "invariant_ok": bool(bucket_sum == st["raw"]),
             "prescreen_pool": int(len(pool)),
             "pool_sources": {k: int(v) for k, v in sorted(all_sources.items())},
@@ -2246,66 +2414,117 @@ class Optimizer:
         amp_dtype = torch.bfloat16 if use_amp else torch.float32
         self.model.train()
         losses = 0.0
+        content_losses = 0.0
+        topology_losses = 0.0
         done = 0
         try:
             for _ in range(steps):
-                rows: List[List[int]] = []
+                rows: List[Tuple[List[int], List[int]]] = []
                 w: List[float] = []
                 for obs, adv in weighted:
                     rows.append(self.rng.choice(obs.encodings))
                     w.append(adv)
-                width = max(len(r) for r in rows)
+                width = max(len(content) for content, _topology in rows)
                 anchor_rows = None
                 if anchor_n:
                     idx = self.np_rng.integers(0, self.anchor.shape[0], size=anchor_n)
                     anchor_rows = self.anchor[idx]
-                    width = max(width, int((anchor_rows != PAD_ID).sum(dim=1).max().item()))
+                    width = max(
+                        width,
+                        int((anchor_rows[:, 0] != PAD_ID).sum(dim=1).max().item()),
+                    )
                 width = max(8, min(width, self.block))
                 b = len(rows) + anchor_n
-                x1 = torch.zeros((b, width), dtype=torch.long)
-                for i, row in enumerate(rows):
-                    seg = row[:width]
-                    x1[i, : len(seg)] = torch.tensor(seg, dtype=torch.long)
+                x1_content = torch.zeros((b, width), dtype=torch.long)
+                x1_topology = torch.zeros((b, width), dtype=torch.long)
+                for i, (content, topology) in enumerate(rows):
+                    content_seg = content[:width]
+                    topology_seg = topology[:width]
+                    x1_content[i, :len(content_seg)] = torch.tensor(
+                        content_seg, dtype=torch.long
+                    )
+                    x1_topology[i, :len(topology_seg)] = torch.tensor(
+                        topology_seg, dtype=torch.long
+                    )
                 if anchor_n:
-                    x1[len(rows):] = anchor_rows[:, :width]
+                    x1_content[len(rows):] = anchor_rows[:, 0, :width]
+                    x1_topology[len(rows):] = anchor_rows[:, 1, :width]
                 weights = torch.tensor(w + [lam] * anchor_n, dtype=torch.float32)
-                x1 = x1.to(dev)
+                x1_content = x1_content.to(dev)
+                x1_topology = x1_topology.to(dev)
                 weights = weights.to(dev)
-                token_mask = x1 != PAD_ID
+                token_mask = x1_content != PAD_ID
                 keep_any = token_mask.any(dim=1)
                 if not bool(keep_any.all()):
-                    x1 = x1[keep_any]
+                    x1_content = x1_content[keep_any]
+                    x1_topology = x1_topology[keep_any]
                     weights = weights[keep_any]
                     token_mask = token_mask[keep_any]
-                bb = int(x1.shape[0])
+                bb = int(x1_content.shape[0])
                 if bb == 0:
                     break
+                separator_mask = x1_content == self.vocab.sep_id
+                attachment_mask = x1_content == self.vocab.attach_id
+                internal_mask = token_mask & ~separator_mask & ~attachment_mask
+                fragment_index = (torch.cumsum(separator_mask.long(), dim=1)
+                                  - separator_mask.long()).clamp(0, MAX_FRAGS - 1)
                 u0 = torch.rand(1, device=dev)
                 offs = torch.arange(1, bb + 1, device=dev, dtype=torch.float32) / bb
                 t = ((u0 + offs) % 1.0) * 0.98
-                x0 = torch.randint(self.vocab.first_content, self.vocab.size,
-                                   x1.shape, device=dev)
-                xt, _ = sample_path(torch, t, x0, x1)
-                xt = torch.where(token_mask, xt, torch.full_like(xt, PAD_ID))
+                x0_content = torch.randint(
+                    self.vocab.first_lexical, self.vocab.size,
+                    x1_content.shape, device=dev
+                )
+                xt_content, _ = sample_path(torch, t, x0_content, x1_content)
+                xt_content = torch.where(internal_mask, xt_content, x1_content)
+                x0_topology = torch.randint(
+                    1, TOPO_SIZE, x1_topology.shape, device=dev
+                )
+                xt_topology, _ = sample_path(torch, t, x0_topology, x1_topology)
+                xt_topology = torch.where(
+                    attachment_mask, xt_topology, torch.zeros_like(xt_topology)
+                )
                 with torch.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
-                    logits = self.model(xt, t, token_mask)
-                loss_tok = torch.nn.functional.cross_entropy(
-                    logits.float().transpose(1, 2), x1, reduction="none")
+                    content_logits, topology_logits = self.model(
+                        xt_content, xt_topology, t, t, token_mask, fragment_index
+                    )
+                content_tok = torch.nn.functional.cross_entropy(
+                    content_logits.float().transpose(1, 2), x1_content,
+                    reduction="none"
+                )
+                topology_tok = torch.nn.functional.cross_entropy(
+                    topology_logits.float().transpose(1, 2), x1_topology,
+                    reduction="none"
+                )
                 tw = time_weight(torch, t)
-                per_seq = (loss_tok * token_mask.float()).sum(dim=1) / \
-                    token_mask.float().sum(dim=1).clamp_min(1.0)
+                per_content = (content_tok * internal_mask.float()).sum(dim=1) \
+                    / internal_mask.float().sum(dim=1).clamp_min(1.0)
+                per_topology = (topology_tok * attachment_mask.float()).sum(dim=1) \
+                    / attachment_mask.float().sum(dim=1).clamp_min(1.0)
+                has_topology = attachment_mask.any(dim=1)
+                per_seq = torch.where(
+                    has_topology,
+                    0.7 * per_content + 0.3 * per_topology,
+                    per_content,
+                )
                 loss = (per_seq * weights * tw).sum() / weights.sum().clamp_min(1e-6)
                 self.opt.zero_grad(set_to_none=True)
                 loss.backward()
                 torch.nn.utils.clip_grad_norm_(self.model.parameters(), 1.0)
                 self.opt.step()
                 losses += float(loss.detach())
+                content_losses += float(per_content.mean().detach())
+                if bool(has_topology.any()):
+                    topology_losses += float(per_topology[has_topology].mean().detach())
                 done += 1
         except Exception as exc:             # pragma: no cover - degraded path
             log("run: fine-tuning failed (%r); continuing with the frozen flow" % (exc,))
         self.model.eval()
         jlog({"event": "finetune", "batch": self.batch_index, "steps": done,
               "elites": len(weighted), "loss": round(losses / max(1, done), 4),
+              "content_loss": round(content_losses / max(1, done), 4),
+              "topology_loss": round(topology_losses / max(1, done), 4),
+              "updated_levels": ["fragment_content", "attachment_topology"],
               "stagnation": self.stagnation})
 
 
@@ -2337,7 +2556,7 @@ def run_loop(args) -> int:
         opt.add_observation(smi, float(entry["score"]))
     budget = int(init.get("budget_remaining", 290))
     opt.total_rounds = max(1, math.ceil(budget / BATCH_SIZE))
-    log("run: device=%s budget=%d observations=%d flow=%s"
+    log("run: device=%s budget=%d observations=%d hierarchical_coflow=%s"
         % (device, budget, len(opt.observations), opt.model is not None))
 
     oracle_seconds = 0.0
@@ -2381,7 +2600,9 @@ def run_loop(args) -> int:
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
-    parser = argparse.ArgumentParser(description="uniform-source discrete flow optimizer")
+    parser = argparse.ArgumentParser(
+        description="hierarchical uniform-source discrete co-flow optimizer"
+    )
     sub = parser.add_subparsers(dest="mode", required=True)
 
     prep = sub.add_parser("prepare")
