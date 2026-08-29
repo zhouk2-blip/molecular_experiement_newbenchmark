@@ -48,15 +48,19 @@ Method (InVirtuoGen family, arXiv:2509.26405 / github.com/invirtuolabs/InVirtuoG
   prior-plus-length-diversity.
 * Acquisition ....... every accepted batch also updates predictive-likelihood
   weights over complementary Tanimoto-kernel Gaussian processes (ECFP, FCFP,
-  path, atom-pair, torsion, and MACCS views).  The next round decodes a broad
-  pool from the same de novo flow channels.  Every original valid endpoint is
-  protected, then the final uniform-flow categorical state is branched at its
-  highest-probability compatible fragment-internal token positions.  Separator
-  and paired attachment tokens never change, so the appended one-hop siblings
-  are alternative terminal outcomes of the same costly trajectory rather than
-  new anchors or surrogate-steered paths.  The unchanged ensemble computes
-  uncertainty-aware expected improvement over the expanded union and greedily
-  local-penalizes similar choices before selecting the ten molecules that consume
+  path, atom-pair, torsion, and MACCS views), and retains each view's honest
+  pre-batch predictive density for every returned molecule.  The next round
+  decodes a broad pool from the same de novo flow channels.  Every original
+  valid endpoint is protected, then the final uniform-flow categorical state is
+  branched at its highest-probability compatible fragment-internal token
+  positions.  Separator and paired attachment tokens never change, so the
+  appended one-hop siblings are alternative terminal outcomes of the same
+  costly trajectory rather than new anchors or surrogate-steered paths.  Over
+  this unchanged union, a hierarchical local stack uses Tanimoto-near
+  prequential residual evidence to give every candidate its own mixture of the
+  six GP views; the inherited global likelihood weights act as pseudo-evidence
+  wherever local history is sparse.  Candidate-local expected improvement and
+  the same greedy local penalization then select the ten molecules that consume
   oracle calls.  Thus the flow remains the proposal generator while score
   feedback directly decides which of its generated molecules are evaluated.
 * Fallback .......... if the flow cannot fill a batch, the bounded fallback is
@@ -1073,6 +1077,14 @@ class Optimizer:
         # out-of-sample predictive-likelihood weight updates, then invalidates it.
         self.gp_models: Dict[str, Dict[str, Any]] = {}
         self.gp_last_weights: Dict[str, float] = {}
+        # Honest prequential component densities are retained per returned
+        # molecule.  They are task-local (the Optimizer is recreated for every
+        # objective) and are the only labels used to gate candidate-local GP
+        # mixtures.  Initial observations deliberately have no such record:
+        # no model predicted them before their labels were known.
+        self.gp_prequential: List[Dict[str, Any]] = []
+        self.gp_last_local_ranges: Dict[str, Tuple[float, float]] = {}
+        self.gp_last_local_prior: Tuple[float, float, float] = (1.0, 1.0, 1.0)
         self.gp_last_ei: Tuple[float, float] = (0.0, 0.0)
         self.mol_cache: Dict[str, Any] = {}
         self.bond_cache: Dict[str, List[Any]] = {}
@@ -1340,11 +1352,20 @@ class Optimizer:
         return mean, variance
 
     def update_gp_likelihood(self, labeled: Sequence[Tuple[str, float]]) -> None:
-        """Update critic weights using only genuinely held-out batch labels."""
+        """Update global and local reliability from genuinely held-out labels.
+
+        ``self.gp_models`` was fitted before this batch was selected.  Its
+        Gaussian log densities are therefore prequential rather than an
+        in-sample reconstruction score.  The parent keeps their batch means as
+        global model evidence; this implementation additionally retains each
+        molecule's component densities so later candidates can stack the views
+        using evidence from structurally similar evaluated chemistry.
+        """
         if not labeled or not self.gp_models:
             return
         smiles = [smi for smi, _ in labeled]
         actual = np.asarray([score for _, score in labeled], dtype=np.float64)
+        heldout: Dict[str, np.ndarray] = {}
         for kind, model in self.gp_models.items():
             predicted = self.gp_predict_model(model, smiles)
             if predicted is None:
@@ -1354,29 +1375,161 @@ class Optimizer:
             variance = np.maximum(variance, 1e-12)
             logp = -0.5 * ((actual - mean) ** 2 / variance
                            + np.log(2.0 * math.pi * variance))
+            # The same clipping used for the inherited global evidence also
+            # bounds the influence of one surprising local residual.  The
+            # resulting values remain proper relative component reliabilities.
+            logp = np.clip(logp, -20.0, 20.0)
+            heldout[kind] = logp
             # A batch contributes one unit of evidence, preventing its ten
             # correlated members from making a critic irreversible at once.
-            evidence = float(np.mean(np.clip(logp, -20.0, 20.0)))
+            evidence = float(np.mean(logp))
             self.gp_log_weights[kind] += evidence
+        if heldout:
+            # Preserve pointwise rather than batch-averaged reliability.  Rows
+            # with a missing component remain usable by later subsets of the
+            # ensemble; the local stack itself requires all currently active
+            # components and otherwise falls back to the global prior.
+            for index, smi in enumerate(smiles):
+                self.gp_prequential.append({
+                    "smiles": smi,
+                    "logp": {
+                        kind: float(values[index])
+                        for kind, values in heldout.items()
+                    },
+                })
         if self.gp_log_weights:
             offset = max(self.gp_log_weights.values())
             for kind in self.gp_log_weights:
                 self.gp_log_weights[kind] -= offset
 
+    def gp_candidate_local_weights(
+        self,
+        pool: Sequence[str],
+        models: Dict[str, Dict[str, Any]],
+        global_weights: Dict[str, float],
+    ) -> Tuple[List[str], np.ndarray]:
+        """Hierarchically stack GP views for every proposed molecule.
+
+        Each historical row contains the densities assigned before that row's
+        label was observed.  For candidate ``c``, the stacking objective is the
+        Tanimoto-local weighted log density of a mixture of those component
+        predictions.  A deterministic EM solve obtains the mixture weights.
+        The inherited global likelihood weights contribute one pseudo-row per
+        active view, so candidates with little nearby evidence recover the
+        parent's acquisition while evidence-rich neighborhoods can select a
+        different structural representation.
+
+        Locality is the squared consensus Tanimoto similarity across the same
+        active fingerprint views.  This is continuous and task agnostic: no
+        score threshold, task branch, radius, or round schedule decides when the
+        mechanism turns on.
+        """
+        kinds = [kind for kind in GP_FINGERPRINTS
+                 if kind in models and global_weights.get(kind, 0.0) > 0.0]
+        n_pool = len(pool)
+        if not kinds or n_pool == 0:
+            self.gp_last_local_ranges = {}
+            self.gp_last_local_prior = (1.0, 1.0, 1.0)
+            return kinds, np.zeros((n_pool, len(kinds)), dtype=np.float64)
+
+        prior = np.asarray([global_weights[kind] for kind in kinds],
+                           dtype=np.float64)
+        prior /= max(float(prior.sum()), 1e-12)
+        weights = np.tile(prior[None, :], (n_pool, 1))
+
+        records = [record for record in self.gp_prequential
+                   if all(kind in record["logp"] for kind in kinds)]
+        if not records:
+            self.gp_last_local_ranges = {
+                kind: (float(prior[index]), float(prior[index]))
+                for index, kind in enumerate(kinds)
+            }
+            self.gp_last_local_prior = (1.0, 1.0, 1.0)
+            return kinds, weights
+
+        record_smiles = [str(record["smiles"]) for record in records]
+        log_density = np.asarray([
+            [float(record["logp"][kind]) for kind in kinds]
+            for record in records
+        ], dtype=np.float64)
+        # A row-wise constant has no effect on stacking weights.  Removing it
+        # avoids underflow while retaining every view's relative residual fit.
+        log_density -= np.max(log_density, axis=1, keepdims=True)
+        density = np.exp(np.clip(log_density, -40.0, 0.0))
+
+        consensus = np.zeros((n_pool, len(records)), dtype=np.float64)
+        used_views = 0
+        for kind in kinds:
+            candidate_vectors = [self.gp_fingerprint(smi, kind) for smi in pool]
+            record_vectors = [self.gp_fingerprint(smi, kind)
+                              for smi in record_smiles]
+            if (any(vector is None for vector in candidate_vectors)
+                    or any(vector is None for vector in record_vectors)):
+                continue
+            consensus += self.tanimoto_matrix(
+                np.stack(candidate_vectors, axis=0),
+                np.stack(record_vectors, axis=0),
+            )
+            used_views += 1
+        if used_views == 0:
+            self.gp_last_local_ranges = {
+                kind: (float(prior[index]), float(prior[index]))
+                for index, kind in enumerate(kinds)
+            }
+            self.gp_last_local_prior = (1.0, 1.0, 1.0)
+            return kinds, weights
+
+        consensus /= float(used_views)
+        neighborhood = np.square(np.clip(consensus, 0.0, 1.0))
+        local_mass = neighborhood.sum(axis=1)
+        # One pseudo-observation per view is a dimension-derived hierarchical
+        # prior, rather than an independently tuned acquisition coefficient.
+        prior_mass = float(len(kinds))
+
+        # EM for similarity-weighted predictive-density stacking.  All pool
+        # rows are solved together; convergence, not a task/round schedule,
+        # determines the number of iterations.
+        for _ in range(64):
+            mixture = weights @ density.T
+            mixture = np.maximum(mixture, 1e-300)
+            responsibility_counts = weights * (
+                (neighborhood / mixture) @ density
+            )
+            updated = (prior_mass * prior[None, :] + responsibility_counts) \
+                / np.maximum(prior_mass + local_mass[:, None], 1e-12)
+            updated /= np.maximum(updated.sum(axis=1, keepdims=True), 1e-12)
+            delta = float(np.max(np.abs(updated - weights)))
+            weights = updated
+            if delta <= 1e-8:
+                break
+
+        prior_fraction = prior_mass / np.maximum(prior_mass + local_mass, 1e-12)
+        self.gp_last_local_prior = (
+            float(prior_fraction.min()),
+            float(prior_fraction.mean()),
+            float(prior_fraction.max()),
+        )
+        self.gp_last_local_ranges = {
+            kind: (float(weights[:, index].min()),
+                   float(weights[:, index].max()))
+            for index, kind in enumerate(kinds)
+        }
+        return kinds, weights
+
     def gp_expected_improvement(self, pool: Sequence[str]
                                 ) -> Tuple[Optional[np.ndarray], Optional[np.ndarray]]:
-        """Likelihood-weighted EI and weighted structural similarity for a pool."""
+        """Candidate-locally stacked EI and structural similarity for a pool."""
         models = self.fit_gp_models()
-        weights = self.gp_last_weights
-        if not models or not weights or not pool:
+        global_weights = self.gp_last_weights
+        if not models or not global_weights or not pool:
+            self.gp_last_local_ranges = {}
+            self.gp_last_local_prior = (1.0, 1.0, 1.0)
             return None, None
         best = max(self.scores())
-        acquisition = np.zeros(len(pool), dtype=np.float64)
-        similarity = np.zeros((len(pool), len(pool)), dtype=np.float64)
-        used_weight = 0.0
+        component_ei: Dict[str, np.ndarray] = {}
+        component_similarity: Dict[str, np.ndarray] = {}
         for kind, model in models.items():
-            weight = weights.get(kind, 0.0)
-            if weight <= 0.0:
+            if global_weights.get(kind, 0.0) <= 0.0:
                 continue
             predicted = self.gp_predict_model(model, pool)
             vectors = [self.gp_fingerprint(smi, kind) for smi in pool]
@@ -1391,14 +1544,35 @@ class Optimizer:
             cdf = np.asarray([0.5 * (1.0 + math.erf(float(v) / math.sqrt(2.0)))
                               for v in z], dtype=np.float64)
             pdf = np.exp(-0.5 * z * z) / math.sqrt(2.0 * math.pi)
-            acquisition += weight * (gain * cdf + sigma * pdf)
+            component_ei[kind] = gain * cdf + sigma * pdf
             matrix = np.stack(vectors, axis=0)
-            similarity += weight * self.tanimoto_matrix(matrix, matrix)
-            used_weight += weight
-        if used_weight <= 0.0:
+            component_similarity[kind] = self.tanimoto_matrix(matrix, matrix)
+        active_models = {
+            kind: models[kind] for kind in GP_FINGERPRINTS
+            if kind in component_ei
+        }
+        active_global = {
+            kind: global_weights[kind] for kind in active_models
+        }
+        kinds, local_weights = self.gp_candidate_local_weights(
+            pool, active_models, active_global
+        )
+        if not kinds or local_weights.shape != (len(pool), len(kinds)):
             return None, None
-        acquisition /= used_weight
-        similarity /= used_weight
+
+        acquisition = np.zeros(len(pool), dtype=np.float64)
+        similarity = np.zeros((len(pool), len(pool)), dtype=np.float64)
+        for index, kind in enumerate(kinds):
+            candidate_weight = local_weights[:, index]
+            acquisition += candidate_weight * component_ei[kind]
+            # Pairwise averaging is symmetric and sums to one across views for
+            # every pair.  It preserves the parent's greedy local-penalization
+            # mechanism while making its notion of redundancy consistent with
+            # the two candidates' locally stacked representations.
+            pair_weight = 0.5 * (
+                candidate_weight[:, None] + candidate_weight[None, :]
+            )
+            similarity += pair_weight * component_similarity[kind]
         acquisition = np.maximum(acquisition, 1e-15)
         self.gp_last_ei = (float(acquisition.min()), float(acquisition.max()))
         return acquisition, similarity
@@ -1409,6 +1583,8 @@ class Optimizer:
             # Still fit: its state supplies held-out likelihood evidence when the
             # evaluator returns this batch, even if there is nothing to rank.
             self.fit_gp_models()
+            self.gp_last_local_ranges = {}
+            self.gp_last_local_prior = (1.0, 1.0, 1.0)
             return list(range(len(pool)))
         acquisition, similarity = self.gp_expected_improvement(pool)
         if acquisition is None or similarity is None:
@@ -2141,6 +2317,14 @@ class Optimizer:
             "gp_models": sorted(self.gp_models),
             "gp_weights": {k: round(v, 6)
                            for k, v in sorted(self.gp_last_weights.items())},
+            "gp_prequential_records": int(len(self.gp_prequential)),
+            "gp_local_weight_ranges": {
+                kind: [round(bounds[0], 6), round(bounds[1], 6)]
+                for kind, bounds in sorted(self.gp_last_local_ranges.items())
+            },
+            "gp_local_prior_fraction": [
+                round(value, 6) for value in self.gp_last_local_prior
+            ],
             "gp_ei_range": [round(v, 8) for v in self.gp_last_ei],
             "optimizer_seconds": round(self.optimizer_seconds, 2),
             "elapsed_s": round(self.elapsed(), 1),
