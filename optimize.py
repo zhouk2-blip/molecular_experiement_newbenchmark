@@ -1,0 +1,1024 @@
+#!/usr/bin/env python3
+"""COWBOYS latent BO with locally balanced multiple-try pCN chains."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import os
+import random
+import sys
+from collections import Counter
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Iterable, Sequence
+
+import numpy as np
+import selfies as sf
+import torch
+from rdkit import Chem, RDLogger
+from rdkit.Chem import rdFingerprintGenerator
+from scipy.special import log_ndtr, logsumexp
+from torch import Tensor, nn
+from torch.nn import functional as F
+
+
+RDLogger.DisableLog("rdApp.*")
+
+PAD = "<pad>"
+BOS = "<bos>"
+EOS = "<eos>"
+UNK = "<unk>"
+
+PROPOSAL_BATCH_SIZE = 10
+CHAIN_COUNT = 10
+LATENT_DIM = 64
+FINGERPRINT_SIZE = 2048
+MORGAN_RADIUS = 3
+MULTIPLE_TRIES = 4
+MAIN_TRANSITIONS = 8
+PCN_BETA = 0.20
+FILL_TRANSITIONS = 32
+FILL_BETA = 1.0
+DECODER_TEMPERATURE = 0.82
+INITIALIZATION_ATTEMPTS = 64
+
+MORGAN_GENERATOR = rdFingerprintGenerator.GetMorganGenerator(
+    radius=MORGAN_RADIUS,
+    fpSize=FINGERPRINT_SIZE,
+    includeChirality=False,
+)
+
+
+def diagnostic(message: str) -> None:
+    print(message, file=sys.stderr, flush=True)
+
+
+def seed_all(seed: int) -> None:
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
+    torch.set_num_threads(max(1, min(6, os.cpu_count() or 1)))
+    torch.backends.cudnn.benchmark = False
+    torch.backends.cudnn.deterministic = True
+    torch.backends.cuda.matmul.allow_tf32 = True
+
+
+def cuda_device(public_device: str) -> torch.device:
+    if public_device != "cuda":
+        raise ValueError("this optimizer requires --device cuda")
+    if not torch.cuda.is_available():
+        raise RuntimeError("CUDA was requested but is unavailable")
+    return torch.device("cuda:0")
+
+
+class SelfiesVAE(nn.Module):
+    """Sequence VAE whose 64-dimensional standard normal is the pCN prior."""
+
+    def __init__(
+        self,
+        vocab_size: int,
+        embedding_dim: int,
+        hidden_dim: int,
+        latent_dim: int,
+    ) -> None:
+        super().__init__()
+        self.embedding = nn.Embedding(vocab_size, embedding_dim, padding_idx=0)
+        self.encoder = nn.GRU(embedding_dim, hidden_dim, batch_first=True)
+        self.to_mu = nn.Linear(hidden_dim, latent_dim)
+        self.to_logvar = nn.Linear(hidden_dim, latent_dim)
+        self.latent_to_hidden = nn.Linear(latent_dim, hidden_dim)
+        self.decoder = nn.GRU(
+            embedding_dim + latent_dim,
+            hidden_dim,
+            batch_first=True,
+        )
+        self.output = nn.Linear(hidden_dim, vocab_size)
+        self.latent_dim = int(latent_dim)
+
+    def encode(self, sequences: Tensor, lengths: Tensor) -> tuple[Tensor, Tensor]:
+        embedded = self.embedding(sequences)
+        encoded, _ = self.encoder(embedded)
+        gather_at = (lengths - 1).clamp_min(0).view(-1, 1, 1)
+        gather_at = gather_at.expand(-1, 1, encoded.shape[-1])
+        last = encoded.gather(1, gather_at).squeeze(1)
+        return self.to_mu(last), self.to_logvar(last).clamp(-8.0, 6.0)
+
+    def conditioned_tokens(self, token_ids: Tensor, latent: Tensor) -> Tensor:
+        embedded = self.embedding(token_ids)
+        if embedded.ndim == 2:
+            return torch.cat((embedded, latent), dim=-1)
+        repeated = latent[:, None, :].expand(-1, embedded.shape[1], -1)
+        return torch.cat((embedded, repeated), dim=-1)
+
+    def forward(
+        self,
+        sequences: Tensor,
+        lengths: Tensor,
+    ) -> tuple[Tensor, Tensor, Tensor]:
+        mean, log_variance = self.encode(sequences, lengths)
+        latent = mean + torch.exp(0.5 * log_variance) * torch.randn_like(mean)
+        hidden = torch.tanh(self.latent_to_hidden(latent)).unsqueeze(0)
+        decoder_input = self.conditioned_tokens(sequences[:, :-1], latent)
+        decoded, _ = self.decoder(decoder_input, hidden)
+        return self.output(decoded), mean, log_variance
+
+    @torch.inference_mode()
+    def decode_ids(
+        self,
+        latent: Tensor,
+        max_len: int,
+        bos_id: int,
+        eos_id: int,
+        banned_ids: Iterable[int],
+        temperature: float,
+    ) -> list[list[int]]:
+        batch_size = int(latent.shape[0])
+        hidden = torch.tanh(self.latent_to_hidden(latent)).unsqueeze(0)
+        current = torch.full(
+            (batch_size,),
+            bos_id,
+            dtype=torch.long,
+            device=latent.device,
+        )
+        finished = torch.zeros(batch_size, dtype=torch.bool, device=latent.device)
+        generated: list[Tensor] = []
+        banned = list(banned_ids)
+        for step in range(max_len - 1):
+            decoder_input = self.conditioned_tokens(current, latent)[:, None, :]
+            decoded, hidden = self.decoder(decoder_input, hidden)
+            logits = self.output(decoded[:, 0, :])
+            logits[:, banned] = -torch.inf
+            if step < 2:
+                logits[:, eos_id] = -torch.inf
+            width = min(16, int(logits.shape[-1]))
+            top_values, top_indices = torch.topk(
+                logits / max(float(temperature), 0.2),
+                width,
+                dim=-1,
+            )
+            selected = torch.multinomial(
+                torch.softmax(top_values, dim=-1),
+                1,
+            ).squeeze(1)
+            following = top_indices.gather(1, selected[:, None]).squeeze(1)
+            following = torch.where(
+                finished,
+                torch.full_like(following, eos_id),
+                following,
+            )
+            generated.append(following)
+            finished |= following == eos_id
+            current = following
+            if bool(finished.all()):
+                break
+
+        matrix = torch.stack(generated, dim=1).cpu().numpy()
+        rows: list[list[int]] = []
+        for row in matrix:
+            tokens: list[int] = []
+            for raw_token in row.tolist():
+                token = int(raw_token)
+                if token == eos_id:
+                    break
+                tokens.append(token)
+            rows.append(tokens)
+        return rows
+
+
+def reservoir_smiles(corpus: Path, limit: int, seed: int) -> list[str]:
+    """Select a deterministic training reservoir from the unlabeled corpus."""
+
+    rng = random.Random(seed)
+    reservoir: list[str] = []
+    seen = 0
+    with corpus.open("r", encoding="utf-8") as handle:
+        for raw in handle:
+            smiles = raw.strip()
+            if not smiles:
+                continue
+            seen += 1
+            if len(reservoir) < limit:
+                reservoir.append(smiles)
+                continue
+            replacement = rng.randrange(seen)
+            if replacement < limit:
+                reservoir[replacement] = smiles
+    if not reservoir:
+        raise RuntimeError("the unlabeled corpus is empty")
+    return reservoir
+
+
+def prepare_mode(
+    corpus: Path,
+    artifact_dir: Path,
+    seed: int,
+    device_name: str,
+) -> None:
+    seed_all(seed)
+    device = cuda_device(device_name)
+    artifact_dir.mkdir(parents=True, exist_ok=True)
+
+    sampled = reservoir_smiles(corpus, 50_000, seed)
+    tokenized: list[list[str]] = []
+    frequencies: Counter[str] = Counter()
+    for smiles in sampled:
+        try:
+            encoded = sf.encoder(smiles)
+            tokens = list(sf.split_selfies(encoded))
+        except Exception:
+            continue
+        if not tokens:
+            continue
+        tokenized.append(tokens)
+        frequencies.update(tokens)
+    if len(tokenized) < 1_000:
+        raise RuntimeError("too few corpus molecules could be SELFIES encoded")
+
+    token_lengths = np.asarray(
+        [len(tokens) for tokens in tokenized],
+        dtype=np.int32,
+    )
+    max_len = int(np.quantile(token_lengths, 0.99)) + 2
+    max_len = min(80, max(32, max_len))
+    tokenized = [tokens for tokens in tokenized if len(tokens) <= max_len - 2]
+    vocab = [PAD, BOS, EOS, UNK] + sorted(frequencies)
+    token_to_id = {token: index for index, token in enumerate(vocab)}
+
+    matrix = np.full(
+        (len(tokenized), max_len),
+        token_to_id[PAD],
+        dtype=np.int64,
+    )
+    lengths = np.empty(len(tokenized), dtype=np.int64)
+    for row, tokens in enumerate(tokenized):
+        ids = [token_to_id[BOS]]
+        ids.extend(token_to_id.get(token, token_to_id[UNK]) for token in tokens)
+        ids.append(token_to_id[EOS])
+        matrix[row, : len(ids)] = ids
+        lengths[row] = len(ids)
+
+    config = {
+        "vocab_size": len(vocab),
+        "embedding_dim": 128,
+        "hidden_dim": 256,
+        "latent_dim": LATENT_DIM,
+        "max_len": max_len,
+    }
+    model = SelfiesVAE(
+        config["vocab_size"],
+        config["embedding_dim"],
+        config["hidden_dim"],
+        config["latent_dim"],
+    ).to(device)
+    optimizer = torch.optim.AdamW(
+        model.parameters(),
+        lr=2.0e-3,
+        weight_decay=1.0e-5,
+    )
+    rng = np.random.default_rng(seed)
+    batch_size = 256
+    batches_per_epoch = max(1, math.ceil(len(matrix) / batch_size))
+    train_steps = max(1_000, min(1_500, 8 * batches_per_epoch))
+    model.train()
+    for step in range(train_steps):
+        indices = rng.integers(0, len(matrix), size=batch_size)
+        sequences = torch.as_tensor(
+            matrix[indices],
+            dtype=torch.long,
+            device=device,
+        )
+        batch_lengths = torch.as_tensor(
+            lengths[indices],
+            dtype=torch.long,
+            device=device,
+        )
+        logits, mean, log_variance = model(sequences, batch_lengths)
+        reconstruction = F.cross_entropy(
+            logits.reshape(-1, logits.shape[-1]),
+            sequences[:, 1:].reshape(-1),
+            ignore_index=token_to_id[PAD],
+        )
+        kl = -0.5 * torch.mean(
+            torch.sum(
+                1.0
+                + log_variance
+                - mean.square()
+                - log_variance.exp(),
+                dim=1,
+            )
+        )
+        beta = 0.005 + 0.045 * min(1.0, step / 600.0)
+        loss = reconstruction + beta * kl
+        optimizer.zero_grad(set_to_none=True)
+        loss.backward()
+        torch.nn.utils.clip_grad_norm_(model.parameters(), 5.0)
+        optimizer.step()
+        if (step + 1) % 250 == 0:
+            diagnostic(
+                f"vae step={step + 1}/{train_steps} "
+                f"reconstruction={reconstruction.item():.4f} "
+                f"kl={kl.item():.4f}"
+            )
+
+    state = {
+        name: value.detach().cpu()
+        for name, value in model.state_dict().items()
+    }
+    torch.save(
+        {"config": config, "state_dict": state},
+        artifact_dir / "selfies_vae.pt",
+    )
+    (artifact_dir / "vocab.json").write_text(
+        json.dumps(vocab, separators=(",", ":")) + "\n",
+        encoding="utf-8",
+    )
+    (artifact_dir / "training.json").write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "seed": seed,
+                "corpus_examples": len(tokenized),
+                "training_steps": train_steps,
+                "max_len": max_len,
+                "latent_dim": LATENT_DIM,
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    diagnostic(
+        f"prepared frozen SELFIES-VAE from {len(tokenized)} unlabeled molecules"
+    )
+
+
+def parse_molecule(smiles: str) -> tuple[str, Chem.Mol] | None:
+    try:
+        molecule = Chem.MolFromSmiles(smiles)
+    except Exception:
+        return None
+    if molecule is None:
+        return None
+    canonical = Chem.MolToSmiles(
+        molecule,
+        canonical=True,
+        isomericSmiles=True,
+    )
+    if not canonical:
+        return None
+    return canonical, molecule
+
+
+def morgan_count_fingerprint(molecule: Chem.Mol) -> np.ndarray:
+    values = MORGAN_GENERATOR.GetCountFingerprintAsNumPy(molecule)
+    return np.asarray(values, dtype=np.float64)
+
+
+def tanimoto_kernel(left: Tensor, right: Tensor) -> Tensor:
+    intersections = left @ right.T
+    left_norm = left.square().sum(dim=1, keepdim=True)
+    right_norm = right.square().sum(dim=1, keepdim=True).T
+    unions = (left_norm + right_norm - intersections).clamp_min(1.0e-12)
+    return intersections / unions
+
+
+class ZeroPotential:
+    """The only GP cold-start fallback: exact zero potential."""
+
+    def __init__(self, reason: str) -> None:
+        self.reason = reason
+
+    def values(self, features: np.ndarray) -> np.ndarray:
+        return np.zeros(int(len(features)), dtype=np.float64)
+
+
+class TanimotoGP:
+    """Exact task-local count-Morgan/Tanimoto GP and LogPI potential."""
+
+    def __init__(self) -> None:
+        self.device = torch.device("cpu")
+        self.train_x = torch.empty(0, FINGERPRINT_SIZE, dtype=torch.float64)
+        self.cholesky = torch.empty(0, 0, dtype=torch.float64)
+        self.alpha = torch.empty(0, 1, dtype=torch.float64)
+        self.noise = 0.03
+        self.target_mean = 0.0
+        self.target_scale = 1.0
+        self.best_standardized = 0.0
+
+    @classmethod
+    def fit(
+        cls,
+        features: np.ndarray,
+        targets: np.ndarray,
+        device: torch.device,
+    ) -> "TanimotoGP":
+        if features.shape != (len(targets), FINGERPRINT_SIZE):
+            raise ValueError("GP feature matrix has the wrong shape")
+        if len(targets) < 2:
+            raise ValueError("the task-local GP needs at least two labels")
+        fitted = cls()
+        fitted.device = device
+        fitted.train_x = torch.as_tensor(
+            features,
+            dtype=torch.float64,
+            device=device,
+        )
+        fitted.target_mean = float(targets.mean())
+        fitted.target_scale = max(float(targets.std()), 0.05)
+        standardized = (targets - fitted.target_mean) / fitted.target_scale
+        fitted.best_standardized = float(standardized.max())
+        target_tensor = torch.as_tensor(
+            standardized,
+            dtype=torch.float64,
+            device=device,
+        )[:, None]
+        gram = tanimoto_kernel(fitted.train_x, fitted.train_x)
+        identity = torch.eye(
+            len(targets),
+            dtype=torch.float64,
+            device=device,
+        )
+
+        best: tuple[float, float, Tensor, Tensor] | None = None
+        for base_noise in (0.01, 0.03, 0.08):
+            jitter = float(base_noise)
+            for _ in range(5):
+                covariance = gram + jitter * identity
+                cholesky, info = torch.linalg.cholesky_ex(covariance)
+                if int(info.max().item()) == 0:
+                    alpha = torch.cholesky_solve(target_tensor, cholesky)
+                    negative_log_likelihood = float(
+                        (
+                            0.5 * (target_tensor.T @ alpha).squeeze()
+                            + torch.log(torch.diagonal(cholesky)).sum()
+                            + 0.5 * len(targets) * math.log(2.0 * math.pi)
+                        ).item()
+                    )
+                    candidate = (
+                        negative_log_likelihood,
+                        jitter,
+                        cholesky,
+                        alpha,
+                    )
+                    if best is None or candidate[0] < best[0]:
+                        best = candidate
+                    break
+                jitter *= 10.0
+        if best is None:
+            raise RuntimeError("Tanimoto GP covariance was not positive definite")
+        _, fitted.noise, fitted.cholesky, fitted.alpha = best
+        return fitted
+
+    @torch.inference_mode()
+    def values(self, features: np.ndarray) -> np.ndarray:
+        if len(features) == 0:
+            return np.empty(0, dtype=np.float64)
+        query = torch.as_tensor(
+            features,
+            dtype=torch.float64,
+            device=self.device,
+        )
+        cross = tanimoto_kernel(query, self.train_x)
+        mean = (cross @ self.alpha).squeeze(1)
+        solved = torch.linalg.solve_triangular(
+            self.cholesky,
+            cross.T,
+            upper=False,
+        )
+        variance = (1.0 - solved.square().sum(dim=0)).clamp_min(1.0e-9)
+        improvement = (mean - self.best_standardized) / torch.sqrt(variance)
+        log_pi = np.asarray(
+            log_ndtr(improvement.detach().cpu().numpy()),
+            dtype=np.float64,
+        )
+        return np.nan_to_num(
+            log_pi,
+            nan=-1.0e12,
+            neginf=-1.0e12,
+            posinf=0.0,
+        )
+
+
+@dataclass
+class ChainState:
+    latent: Tensor
+    smiles: str
+    features: np.ndarray
+    phi: float
+
+
+@dataclass
+class TransitionStats:
+    forward_valid: int = 0
+    reverse_valid: int = 0
+    all_invalid: int = 0
+    selected: int = 0
+    accepted: int = 0
+
+    def add(self, other: "TransitionStats") -> None:
+        self.forward_valid += other.forward_valid
+        self.reverse_valid += other.reverse_valid
+        self.all_invalid += other.all_invalid
+        self.selected += other.selected
+        self.accepted += other.accepted
+
+
+class MultipleTryCowboys:
+    """Ten persistent locally balanced MTM chains under one frozen potential."""
+
+    def __init__(
+        self,
+        artifact_dir: Path,
+        device: torch.device,
+        seed: int,
+    ) -> None:
+        payload = torch.load(
+            artifact_dir / "selfies_vae.pt",
+            map_location=device,
+            weights_only=True,
+        )
+        config = payload["config"]
+        if int(config["latent_dim"]) != LATENT_DIM:
+            raise RuntimeError("prepared VAE does not have a 64-dimensional latent")
+        self.vocab: list[str] = json.loads(
+            (artifact_dir / "vocab.json").read_text(encoding="utf-8")
+        )
+        self.token_to_id = {
+            token: index for index, token in enumerate(self.vocab)
+        }
+        self.model = SelfiesVAE(
+            config["vocab_size"],
+            config["embedding_dim"],
+            config["hidden_dim"],
+            config["latent_dim"],
+        ).to(device)
+        self.model.load_state_dict(payload["state_dict"])
+        self.model.eval()
+        for parameter in self.model.parameters():
+            parameter.requires_grad_(False)
+        self.max_len = int(config["max_len"])
+        self.device = device
+        self.rng = np.random.default_rng(seed)
+
+        self.history_smiles: list[str] = []
+        self.history_scores: list[float] = []
+        self.observed: set[str] = set()
+        self.attempted: set[str] = set()
+        self.feature_cache: dict[str, np.ndarray] = {}
+        self.chains: list[ChainState] = []
+        self.potential: TanimotoGP | ZeroPotential | None = None
+        self.potential_mode = "unfitted"
+        self.batch_index = 0
+
+    def feature(self, smiles: str) -> tuple[str, np.ndarray] | None:
+        parsed = parse_molecule(smiles)
+        if parsed is None:
+            return None
+        canonical, molecule = parsed
+        if canonical not in self.feature_cache:
+            self.feature_cache[canonical] = morgan_count_fingerprint(molecule)
+        return canonical, self.feature_cache[canonical]
+
+    def add_observations(self, observations: Iterable[dict[str, Any]]) -> None:
+        for item in observations:
+            raw = item.get("canonical_smiles", item.get("smiles", ""))
+            parsed = self.feature(str(raw))
+            if parsed is None:
+                continue
+            canonical, _ = parsed
+            score = float(item["score"])
+            if canonical in self.observed or not math.isfinite(score):
+                continue
+            self.observed.add(canonical)
+            self.attempted.add(canonical)
+            self.history_smiles.append(canonical)
+            self.history_scores.append(score)
+
+    def refit_potential(self) -> None:
+        if len(self.history_scores) < 2:
+            raise RuntimeError("fewer than two task-local observations were supplied")
+        targets = np.asarray(self.history_scores, dtype=np.float64)
+        if bool(np.all(targets == targets[0])):
+            self.potential = ZeroPotential("tied-targets")
+            self.potential_mode = "zero-tied"
+            diagnostic(
+                f"tanimoto_gp labels={len(targets)} potential=zero reason=tied"
+            )
+            return
+        training_features = np.stack(
+            [self.feature_cache[smiles] for smiles in self.history_smiles]
+        )
+        try:
+            fitted = TanimotoGP.fit(training_features, targets, self.device)
+        except Exception as exc:
+            self.potential = ZeroPotential("failed-gp-cold-start")
+            self.potential_mode = "zero-failed"
+            diagnostic(
+                f"tanimoto_gp labels={len(targets)} potential=zero "
+                f"reason=fit-failed error={type(exc).__name__}"
+            )
+            return
+        self.potential = fitted
+        self.potential_mode = "logpi"
+        diagnostic(
+            f"tanimoto_gp labels={len(targets)} noise={fitted.noise:.4f} "
+            f"incumbent={float(targets.max()):.6f} potential=logpi"
+        )
+
+    def decode_latents(
+        self,
+        latents: Tensor,
+    ) -> tuple[list[str | None], list[np.ndarray | None]]:
+        token_rows = self.model.decode_ids(
+            latents,
+            self.max_len,
+            self.token_to_id[BOS],
+            self.token_to_id[EOS],
+            (
+                self.token_to_id[PAD],
+                self.token_to_id[BOS],
+                self.token_to_id[UNK],
+            ),
+            DECODER_TEMPERATURE,
+        )
+        smiles_output: list[str | None] = []
+        feature_output: list[np.ndarray | None] = []
+        for row in token_rows:
+            selfies_string = "".join(self.vocab[index] for index in row)
+            try:
+                smiles = sf.decoder(selfies_string)
+            except Exception:
+                smiles = ""
+            parsed = self.feature(smiles)
+            if parsed is None:
+                smiles_output.append(None)
+                feature_output.append(None)
+                continue
+            canonical, features = parsed
+            smiles_output.append(canonical)
+            feature_output.append(features)
+        return smiles_output, feature_output
+
+    def decode_with_potential(
+        self,
+        latents: Tensor,
+    ) -> tuple[list[str | None], list[np.ndarray | None], np.ndarray]:
+        if self.potential is None:
+            raise RuntimeError("the task-local potential has not been fitted")
+        smiles, features = self.decode_latents(latents)
+        phi = np.full(len(smiles), -np.inf, dtype=np.float64)
+        valid_indices = [
+            index
+            for index, (candidate, fingerprint) in enumerate(zip(smiles, features))
+            if candidate is not None and fingerprint is not None
+        ]
+        if valid_indices:
+            matrix = np.stack([features[index] for index in valid_indices])
+            values = self.potential.values(matrix)
+            phi[np.asarray(valid_indices, dtype=np.int64)] = values
+        return smiles, features, phi
+
+    def initialize_chains(self) -> None:
+        if self.potential is None:
+            raise RuntimeError("cannot initialize chains before fitting the potential")
+        states: list[ChainState | None] = [None] * CHAIN_COUNT
+        for _ in range(INITIALIZATION_ATTEMPTS):
+            missing = [index for index, state in enumerate(states) if state is None]
+            if not missing:
+                break
+            latents = torch.randn(
+                (len(missing), LATENT_DIM),
+                dtype=torch.float32,
+                device=self.device,
+            )
+            smiles, features, phi = self.decode_with_potential(latents)
+            for local_index, chain_index in enumerate(missing):
+                candidate = smiles[local_index]
+                fingerprint = features[local_index]
+                if candidate is None or fingerprint is None:
+                    continue
+                states[chain_index] = ChainState(
+                    latent=latents[local_index].detach().clone(),
+                    smiles=candidate,
+                    features=fingerprint,
+                    phi=float(phi[local_index]),
+                )
+        if any(state is None for state in states):
+            raise RuntimeError("SELFIES-VAE could not initialize ten valid chains")
+        self.chains = [state for state in states if state is not None]
+        if len(self.chains) != CHAIN_COUNT:
+            raise RuntimeError("persistent-chain initialization has the wrong size")
+        diagnostic(
+            f"chains_initialized count={len(self.chains)} "
+            f"unique={len({state.smiles for state in self.chains})}"
+        )
+
+    def refresh_chain_potentials(self) -> None:
+        if self.potential is None:
+            raise RuntimeError("cannot refresh chains without a potential")
+        if not self.chains:
+            return
+        matrix = np.stack([state.features for state in self.chains])
+        values = self.potential.values(matrix)
+        for state, value in zip(self.chains, values):
+            state.phi = float(value)
+
+    def choose_trial(self, log_weights: np.ndarray) -> tuple[int, float] | None:
+        finite = np.isfinite(log_weights)
+        if not bool(finite.any()):
+            return None
+        normalization = float(logsumexp(log_weights))
+        probabilities = np.exp(log_weights - normalization)
+        probabilities = probabilities / probabilities.sum()
+        choice = int(self.rng.choice(len(log_weights), p=probabilities))
+        return choice, normalization
+
+    def mtm_step(
+        self,
+        chain_indices: Sequence[int],
+        beta: float,
+    ) -> tuple[dict[int, str], TransitionStats]:
+        """One exact K=4 MTM transition for each named chain, vectorized."""
+
+        if len(chain_indices) == 0:
+            return {}, TransitionStats()
+        if not 0.0 < beta <= 1.0:
+            raise ValueError("pCN beta must lie in (0, 1]")
+        indices = [int(index) for index in chain_indices]
+        current_latents = torch.stack(
+            [self.chains[index].latent for index in indices]
+        )
+        current_phi = np.asarray(
+            [self.chains[index].phi for index in indices],
+            dtype=np.float64,
+        )
+        contraction = math.sqrt(max(0.0, 1.0 - beta * beta))
+        forward_latents = (
+            contraction * current_latents[:, None, :]
+            + beta
+            * torch.randn(
+                (len(indices), MULTIPLE_TRIES, LATENT_DIM),
+                dtype=current_latents.dtype,
+                device=self.device,
+            )
+        )
+        flat_forward = forward_latents.reshape(-1, LATENT_DIM)
+        forward_smiles, forward_features, flat_forward_phi = (
+            self.decode_with_potential(flat_forward)
+        )
+        forward_phi = flat_forward_phi.reshape(len(indices), MULTIPLE_TRIES)
+        forward_weights = 0.5 * (forward_phi - current_phi[:, None])
+
+        stats = TransitionStats(
+            forward_valid=int(np.isfinite(forward_phi).sum())
+        )
+        selected_rows: list[int] = []
+        selected_columns: list[int] = []
+        forward_lse: list[float] = []
+        for row in range(len(indices)):
+            selection = self.choose_trial(forward_weights[row])
+            if selection is None:
+                stats.all_invalid += 1
+                continue
+            column, normalization = selection
+            selected_rows.append(row)
+            selected_columns.append(column)
+            forward_lse.append(normalization)
+        stats.selected = len(selected_rows)
+        if not selected_rows:
+            return {}, stats
+
+        selected_latents = torch.stack(
+            [
+                forward_latents[row, column]
+                for row, column in zip(selected_rows, selected_columns)
+            ]
+        )
+        selected_phi = np.asarray(
+            [
+                forward_phi[row, column]
+                for row, column in zip(selected_rows, selected_columns)
+            ],
+            dtype=np.float64,
+        )
+        reverse_latents = (
+            contraction * selected_latents[:, None, :]
+            + beta
+            * torch.randn(
+                (len(selected_rows), MULTIPLE_TRIES - 1, LATENT_DIM),
+                dtype=selected_latents.dtype,
+                device=self.device,
+            )
+        )
+        _, _, flat_reverse_phi = self.decode_with_potential(
+            reverse_latents.reshape(-1, LATENT_DIM)
+        )
+        reverse_phi = flat_reverse_phi.reshape(
+            len(selected_rows), MULTIPLE_TRIES - 1
+        )
+        stats.reverse_valid = int(np.isfinite(reverse_phi).sum())
+
+        accepted_states: dict[int, str] = {}
+        for active_index, (row, column) in enumerate(
+            zip(selected_rows, selected_columns)
+        ):
+            # The three independently decoded reverse references retain every
+            # occurrence.  Appending x as the fourth element likewise retains
+            # multiplicity if a reference decodes to the same canonical state.
+            reverse_weights = np.empty(MULTIPLE_TRIES, dtype=np.float64)
+            reverse_weights[:-1] = 0.5 * (
+                reverse_phi[active_index] - selected_phi[active_index]
+            )
+            reverse_weights[-1] = 0.5 * (
+                current_phi[row] - selected_phi[active_index]
+            )
+            reverse_lse = float(logsumexp(reverse_weights))
+            log_alpha = min(0.0, forward_lse[active_index] - reverse_lse)
+            log_uniform = math.log(
+                max(float(self.rng.random()), np.finfo(np.float64).tiny)
+            )
+            if log_uniform >= log_alpha:
+                continue
+
+            flat_index = row * MULTIPLE_TRIES + column
+            candidate = forward_smiles[flat_index]
+            fingerprint = forward_features[flat_index]
+            if candidate is None or fingerprint is None:
+                raise RuntimeError("an invalid selected MTM state was accepted")
+            chain_index = indices[row]
+            self.chains[chain_index] = ChainState(
+                latent=selected_latents[active_index].detach().clone(),
+                smiles=candidate,
+                features=fingerprint,
+                phi=float(selected_phi[active_index]),
+            )
+            accepted_states[chain_index] = candidate
+            stats.accepted += 1
+        return accepted_states, stats
+
+    def capture_unseen(
+        self,
+        accepted_states: dict[int, str],
+        outputs: list[str | None],
+        batch_seen: set[str],
+    ) -> None:
+        for chain_index in sorted(accepted_states):
+            if outputs[chain_index] is not None:
+                continue
+            candidate = accepted_states[chain_index]
+            if (
+                candidate in self.observed
+                or candidate in self.attempted
+                or candidate in batch_seen
+            ):
+                continue
+            outputs[chain_index] = candidate
+            batch_seen.add(candidate)
+
+    def suggest(self) -> list[str]:
+        if self.potential is None:
+            raise RuntimeError("suggest called before the task-local GP refit")
+        if not self.chains:
+            self.initialize_chains()
+        self.refresh_chain_potentials()
+
+        outputs: list[str | None] = [None] * CHAIN_COUNT
+        batch_seen: set[str] = set()
+        main_stats = TransitionStats()
+        for _ in range(MAIN_TRANSITIONS):
+            accepted, step_stats = self.mtm_step(
+                range(CHAIN_COUNT),
+                PCN_BETA,
+            )
+            main_stats.add(step_stats)
+            self.capture_unseen(accepted, outputs, batch_seen)
+
+        fill_stats = TransitionStats()
+        fill_counts = np.zeros(CHAIN_COUNT, dtype=np.int64)
+        for _ in range(FILL_TRANSITIONS):
+            missing = [
+                index for index, candidate in enumerate(outputs) if candidate is None
+            ]
+            if not missing:
+                break
+            fill_counts[np.asarray(missing, dtype=np.int64)] += 1
+            accepted, step_stats = self.mtm_step(missing, FILL_BETA)
+            fill_stats.add(step_stats)
+            self.capture_unseen(accepted, outputs, batch_seen)
+
+        missing = [
+            index for index, candidate in enumerate(outputs) if candidate is None
+        ]
+        if missing:
+            raise RuntimeError(
+                "chain-local MTM refreshes could not fill ten unique proposals: "
+                + ",".join(str(index) for index in missing)
+            )
+        suggestions = [str(candidate) for candidate in outputs]
+        if len(suggestions) != PROPOSAL_BATCH_SIZE:
+            raise RuntimeError("suggestion batch is not exactly ten molecules")
+        if len(set(suggestions)) != PROPOSAL_BATCH_SIZE:
+            raise RuntimeError("suggestion batch contains a local duplicate")
+        if any(candidate in self.attempted for candidate in suggestions):
+            raise RuntimeError("suggestion batch contains an attempted molecule")
+        self.attempted.update(suggestions)
+
+        diagnostic(
+            f"multiple_try_pcn batch={self.batch_index} "
+            f"labels={len(self.history_scores)} potential={self.potential_mode} "
+            f"main_steps={MAIN_TRANSITIONS} K={MULTIPLE_TRIES} beta={PCN_BETA:.2f} "
+            f"main_accept={main_stats.accepted}/{main_stats.selected} "
+            f"main_forward_valid={main_stats.forward_valid} "
+            f"main_reverse_valid={main_stats.reverse_valid} "
+            f"main_all_invalid={main_stats.all_invalid} "
+            f"fill_max={int(fill_counts.max(initial=0))}/{FILL_TRANSITIONS} "
+            f"fill_accept={fill_stats.accepted}/{fill_stats.selected}"
+        )
+        self.batch_index += 1
+        return suggestions
+
+
+def read_message() -> dict[str, Any] | None:
+    line = sys.stdin.readline()
+    if line == "":
+        return None
+    payload = json.loads(line)
+    if not isinstance(payload, dict):
+        raise RuntimeError("protocol message must be a JSON object")
+    return payload
+
+
+def send_suggestions(smiles: Sequence[str]) -> None:
+    sys.stdout.write(
+        json.dumps(
+            {"type": "suggest", "smiles": list(smiles)},
+            separators=(",", ":"),
+        )
+        + "\n"
+    )
+    sys.stdout.flush()
+
+
+def run_mode(artifact_dir: Path, device_name: str) -> None:
+    initial = read_message()
+    if initial is None or initial.get("type") != "init":
+        raise RuntimeError("run mode expected an init message")
+    if int(initial.get("protocol_version", -1)) != 1:
+        raise RuntimeError("unsupported protocol version")
+    seed = int(initial["seed"])
+    seed_all(seed)
+    device = cuda_device(device_name)
+    optimizer = MultipleTryCowboys(artifact_dir, device, seed)
+    optimizer.add_observations(initial.get("initial_observations", []))
+    optimizer.refit_potential()
+
+    if int(initial.get("budget_remaining", 0)) > 0:
+        send_suggestions(optimizer.suggest())
+
+    while True:
+        message = read_message()
+        if message is None:
+            raise RuntimeError("protocol input ended before stop")
+        message_type = message.get("type")
+        if message_type == "stop":
+            return
+        if message_type != "observe":
+            raise RuntimeError("run mode expected observe or stop")
+        optimizer.add_observations(message.get("accepted", []))
+        optimizer.refit_potential()
+        if int(message.get("budget_remaining", 0)) > 0:
+            send_suggestions(optimizer.suggest())
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description=__doc__)
+    subparsers = parser.add_subparsers(dest="mode", required=True)
+
+    prepare = subparsers.add_parser("prepare")
+    prepare.add_argument("--corpus", type=Path, required=True)
+    prepare.add_argument("--artifact-dir", type=Path, required=True)
+    prepare.add_argument("--seed", type=int, required=True)
+    prepare.add_argument("--device", choices=("cuda",), required=True)
+
+    run = subparsers.add_parser("run")
+    run.add_argument("--artifact-dir", type=Path, required=True)
+    run.add_argument("--device", choices=("cuda",), required=True)
+    return parser
+
+
+def main() -> int:
+    args = build_parser().parse_args()
+    if args.mode == "prepare":
+        prepare_mode(args.corpus, args.artifact_dir, args.seed, args.device)
+    else:
+        run_mode(args.artifact_dir, args.device)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
