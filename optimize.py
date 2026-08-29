@@ -54,11 +54,14 @@ Method (InVirtuoGen family, arXiv:2509.26405 / github.com/invirtuolabs/InVirtuoG
   highest-probability compatible fragment-internal token positions.  Separator
   and paired attachment tokens never change, so the appended one-hop siblings
   are alternative terminal outcomes of the same costly trajectory rather than
-  new anchors or surrogate-steered paths.  The unchanged ensemble computes
-  uncertainty-aware expected improvement over the expanded union and greedily
-  local-penalizes similar choices before selecting the ten molecules that consume
-  oracle calls.  Thus the flow remains the proposal generator while score
-  feedback directly decides which of its generated molecules are evaluated.
+  new anchors or surrogate-steered paths.  The global ensemble evaluates that
+  expanded union with tail-stable LogEI and retains candidates whose posterior
+  chance of improvement makes them credible incumbent improvers (with an
+  explicit top-LogEI fill when fewer than ten qualify).  A quality-conditioned
+  fixed-cardinality DPP over the likelihood-weighted posterior covariance then
+  selects all ten calls jointly.  Thus the flow remains the proposal generator
+  while score feedback directly decides which of its generated molecules are
+  evaluated.
 * Fallback .......... if the flow cannot fill a batch, the bounded fallback is
   prior sampling from the same flow at a raised temperature; the last resort is
   attachment-typed recombination of fragments taken from the scored molecules,
@@ -95,6 +98,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 from scipy.linalg import solve_triangular
+from scipy.special import log_ndtr
 
 os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
 
@@ -134,6 +138,8 @@ SIBLINGS_PER_STATE = 2          # bounded alternative terminal branches per endp
 GP_NOISE = 0.10                 # observation variance in standardized-score space
 GP_JITTER = 1e-6
 GP_FINGERPRINTS = ("ecfp", "fcfp", "rdk", "atom_pair", "torsion", "maccs")
+GP_CREDIBLE_PI = 0.05           # upper 95% credible bound reaches the incumbent
+DPP_EIGEN_TOL = 1e-12
 TOKEN_RE = re.compile(r"(\[[^\]]+\]|Br|Cl|Si|Se|se|As|@@|%\d{2}|.)")
 DUMMY_RE = re.compile(r"\[(\d+)\*\]")
 LAST_RESORT_TAILS = ("O", "N", "OC", "C(=O)O", "C(=O)N", "OCC", "S", "F",
@@ -154,6 +160,189 @@ def log(msg: str) -> None:
 def jlog(payload: Dict[str, Any]) -> None:
     sys.stderr.write(json.dumps(payload, separators=(",", ":"), sort_keys=True) + "\n")
     sys.stderr.flush()
+
+
+def normal_log_expected_improvement(gain: np.ndarray,
+                                    sigma: np.ndarray) -> np.ndarray:
+    """Numerically stable log E[(N(gain, sigma**2))_+].
+
+    Direct EI evaluates ``phi(z) + z Phi(z)``.  Its two terms nearly cancel in
+    the negative tail, exactly where the parent's ordinary-space calculation
+    rounded plausible but very small improvements to zero.  ``log_ndtr`` keeps
+    the moderate tail stable; below -8 the Mills-ratio expansion evaluates the
+    positive remainder without subtraction.
+    """
+    gain = np.asarray(gain, dtype=np.float64)
+    sigma = np.maximum(np.asarray(sigma, dtype=np.float64), 1e-15)
+    z = gain / sigma
+    log_phi = -0.5 * z * z - 0.5 * math.log(2.0 * math.pi)
+    log_cdf = log_ndtr(z)
+    log_standard = np.empty_like(z)
+
+    positive = z > 0.0
+    zero = z == 0.0
+    moderate_negative = (z < 0.0) & (z >= -8.0)
+    far_negative = z < -8.0
+
+    if np.any(positive):
+        zp = z[positive]
+        log_standard[positive] = np.logaddexp(
+            log_phi[positive], np.log(zp) + log_cdf[positive]
+        )
+    if np.any(zero):
+        log_standard[zero] = log_phi[zero]
+    if np.any(moderate_negative):
+        zn = z[moderate_negative]
+        # phi(z) - |z| Phi(z), expressed as log(phi) + log(1-r).
+        log_ratio = np.log(-zn) + log_cdf[moderate_negative] \
+            - log_phi[moderate_negative]
+        log_ratio = np.minimum(log_ratio, -np.finfo(np.float64).eps)
+        log_standard[moderate_negative] = (
+            log_phi[moderate_negative] + np.log(-np.expm1(log_ratio))
+        )
+    if np.any(far_negative):
+        a = -z[far_negative]
+        inv2 = 1.0 / (a * a)
+        # 1 - a * Mills(a) = a^-2 (1 - 3a^-2 + 15a^-4 - ...).
+        # At a >= 8 the first three bracket terms are positive and accurate,
+        # while avoiding subtraction of two nearly identical probabilities.
+        remainder = np.maximum(1.0 - 3.0 * inv2 + 15.0 * inv2 * inv2, 1e-15)
+        log_standard[far_negative] = (
+            log_phi[far_negative] - 2.0 * np.log(a) + np.log(remainder)
+        )
+    return np.log(sigma) + log_standard
+
+
+def sample_fixed_k_dpp(kernel: np.ndarray, k: int,
+                       rng: np.random.Generator) -> Optional[List[int]]:
+    """Draw exactly ``k`` indices from a PSD L-ensemble k-DPP.
+
+    Eigenvectors are first selected with the elementary-symmetric-polynomial
+    recurrence for a fixed-cardinality DPP, then items are sampled from their
+    projection DPP.  The caller owns a dedicated seeded RNG, so this stochastic
+    selector is reproducible without perturbing the generator's random stream.
+    """
+    matrix = np.asarray(kernel, dtype=np.float64)
+    n = int(matrix.shape[0])
+    if matrix.shape != (n, n) or k < 0 or k > n:
+        return None
+    if k == 0:
+        return []
+    matrix = 0.5 * (matrix + matrix.T)
+    try:
+        eigenvalues, eigenvectors = np.linalg.eigh(matrix)
+    except np.linalg.LinAlgError:
+        return None
+    maximum = max(0.0, float(eigenvalues[-1]))
+    if maximum <= 0.0:
+        return None
+    keep = eigenvalues > max(np.finfo(np.float64).eps,
+                             DPP_EIGEN_TOL * maximum)
+    eigenvalues = eigenvalues[keep] / maximum
+    eigenvectors = eigenvectors[:, keep]
+    rank = int(eigenvalues.size)
+    if rank < k:
+        return None
+
+    # E[ell, j] is the elementary symmetric polynomial of degree ell in the
+    # first j eigenvalues.  Scaling every eigenvalue equally leaves a k-DPP
+    # unchanged and keeps this recurrence bounded.
+    elementary = np.zeros((k + 1, rank + 1), dtype=np.float64)
+    elementary[0, :] = 1.0
+    for j in range(1, rank + 1):
+        upper = min(k, j)
+        for ell in range(1, upper + 1):
+            elementary[ell, j] = (
+                elementary[ell, j - 1]
+                + eigenvalues[j - 1] * elementary[ell - 1, j - 1]
+            )
+    if not math.isfinite(float(elementary[k, rank])) \
+            or elementary[k, rank] <= 0.0:
+        return None
+
+    chosen_eigenvectors: List[int] = []
+    ell = k
+    for j in range(rank, 0, -1):
+        if ell == 0:
+            break
+        if j == ell:
+            take = True
+        else:
+            denominator = elementary[ell, j]
+            probability = (eigenvalues[j - 1]
+                           * elementary[ell - 1, j - 1] / denominator) \
+                if denominator > 0.0 else 0.0
+            take = bool(rng.random() < min(1.0, max(0.0, probability)))
+        if take:
+            chosen_eigenvectors.append(j - 1)
+            ell -= 1
+    if ell != 0:
+        return None
+
+    vectors = eigenvectors[:, chosen_eigenvectors].copy()
+    selected: List[int] = []
+    while vectors.shape[1] > 0:
+        probabilities = np.sum(vectors * vectors, axis=1)
+        if selected:
+            probabilities[np.asarray(selected, dtype=np.int64)] = 0.0
+        total = float(probabilities.sum())
+        if not math.isfinite(total) or total <= 1e-15:
+            return None
+        probabilities /= total
+        item = int(rng.choice(n, p=probabilities))
+        selected.append(item)
+
+        row = vectors[item, :]
+        pivot = int(np.argmax(np.abs(row)))
+        if abs(float(row[pivot])) <= 1e-14:
+            return None
+        pivot_vector = vectors[:, pivot].copy()
+        remaining = [column for column in range(vectors.shape[1]) if column != pivot]
+        if not remaining:
+            break
+        next_vectors = vectors[:, remaining] - np.outer(
+            pivot_vector, vectors[item, remaining] / row[pivot]
+        )
+        try:
+            vectors, _ = np.linalg.qr(next_vectors, mode="reduced")
+        except np.linalg.LinAlgError:
+            return None
+    return selected if len(selected) == k and len(set(selected)) == k else None
+
+
+def greedy_dpp_fill(kernel: np.ndarray, k: int,
+                    quality_order: Sequence[int]) -> List[int]:
+    """Deterministic DPP-MAP fallback, then top-quality fill if rank is short."""
+    matrix = np.asarray(kernel, dtype=np.float64)
+    n = int(matrix.shape[0])
+    residual = np.maximum(np.diag(matrix).copy(), 0.0)
+    factors = np.zeros((k, n), dtype=np.float64)
+    selected: List[int] = []
+    for step in range(min(k, n)):
+        available = residual.copy()
+        if selected:
+            available[np.asarray(selected, dtype=np.int64)] = -np.inf
+        chosen = int(np.argmax(available))
+        pivot = float(available[chosen])
+        if not math.isfinite(pivot) or pivot <= 1e-14:
+            break
+        selected.append(chosen)
+        if step + 1 >= k:
+            break
+        if step == 0:
+            update = matrix[chosen, :] / math.sqrt(pivot)
+        else:
+            projection = factors[:step, chosen] @ factors[:step, :]
+            update = (matrix[chosen, :] - projection) / math.sqrt(pivot)
+        factors[step, :] = update
+        residual = np.maximum(residual - update * update, 0.0)
+    for index in quality_order:
+        value = int(index)
+        if value not in selected:
+            selected.append(value)
+        if len(selected) >= k:
+            break
+    return selected[:k]
 
 
 def sibling_token_class(token: str) -> Optional[str]:
@@ -988,6 +1177,10 @@ class Optimizer:
         self.seed = seed
         self.rng = random.Random(seed)
         self.np_rng = np.random.default_rng(seed)
+        # Selection randomness is isolated from uniform-flow construction: the
+        # new k-DPP may change future generation through its labels, but merely
+        # drawing a DPP subset does not shift the generator's existing RNG stream.
+        self.dpp_rng = np.random.default_rng(seed ^ 0xD33F5EED)
 
         self.vocab: Optional[Vocab] = None
         self.sibling_ids_by_class: Dict[str, List[int]] = {}
@@ -1074,6 +1267,7 @@ class Optimizer:
         self.gp_models: Dict[str, Dict[str, Any]] = {}
         self.gp_last_weights: Dict[str, float] = {}
         self.gp_last_ei: Tuple[float, float] = (0.0, 0.0)
+        self.gp_selector_stats: Dict[str, Any] = {}
         self.mol_cache: Dict[str, Any] = {}
         self.bond_cache: Dict[str, List[Any]] = {}
         self.block_cache: Dict[str, Any] = {}
@@ -1363,71 +1557,221 @@ class Optimizer:
             for kind in self.gp_log_weights:
                 self.gp_log_weights[kind] -= offset
 
-    def gp_expected_improvement(self, pool: Sequence[str]
-                                ) -> Tuple[Optional[np.ndarray], Optional[np.ndarray]]:
-        """Likelihood-weighted EI and weighted structural similarity for a pool."""
+    def gp_predict_posterior(self, model: Dict[str, Any], smiles: Sequence[str]
+                             ) -> Optional[Tuple[np.ndarray, np.ndarray]]:
+        """Joint latent posterior mean/covariance for one fingerprint GP."""
+        vectors = [self.gp_fingerprint(smi, model["kind"]) for smi in smiles]
+        if any(vector is None for vector in vectors):
+            return None
+        test = np.stack(vectors, axis=0)
+        cross = self.tanimoto_matrix(model["train"], test)
+        try:
+            solved = solve_triangular(model["chol"], cross, lower=True,
+                                      check_finite=False)
+        except (ValueError, np.linalg.LinAlgError):
+            return None
+        mean_z = cross.T @ model["alpha"]
+        prior = self.tanimoto_matrix(test, test)
+        covariance_z = prior - solved.T @ solved
+        covariance_z = 0.5 * (covariance_z + covariance_z.T)
+        mean = model["centre"] + model["scale"] * mean_z
+        covariance = (model["scale"] ** 2) * covariance_z
+        return mean, covariance
+
+    def gp_global_logei(self, pool: Sequence[str]
+                        ) -> Tuple[Optional[np.ndarray], Optional[np.ndarray],
+                                   Optional[np.ndarray]]:
+        """Global likelihood-weighted LogEI, LogPI, and posterior covariance.
+
+        Every candidate uses the same task-global six-view likelihood weights.
+        Expected improvements are mixed in log space, while the covariance is
+        the corresponding weighted average of the six latent GP posteriors.
+        """
         models = self.fit_gp_models()
         weights = self.gp_last_weights
         if not models or not weights or not pool:
-            return None, None
+            return None, None, None
         best = max(self.scores())
-        acquisition = np.zeros(len(pool), dtype=np.float64)
-        similarity = np.zeros((len(pool), len(pool)), dtype=np.float64)
-        used_weight = 0.0
+        component_logei: List[np.ndarray] = []
+        component_logpi: List[np.ndarray] = []
+        component_covariance: List[np.ndarray] = []
+        component_weight: List[float] = []
         for kind, model in models.items():
             weight = weights.get(kind, 0.0)
             if weight <= 0.0:
                 continue
-            predicted = self.gp_predict_model(model, pool)
-            vectors = [self.gp_fingerprint(smi, kind) for smi in pool]
-            if predicted is None or any(vec is None for vec in vectors):
+            posterior = self.gp_predict_posterior(model, pool)
+            if posterior is None:
                 continue
-            mean, variance = predicted
-            sigma = np.sqrt(np.maximum(variance, 1e-12))
+            mean, covariance = posterior
+            variance = np.maximum(np.diag(covariance), 1e-15)
+            sigma = np.sqrt(variance)
             gain = mean - best
             z = gain / sigma
-            # Standard-normal CDF/PDF; pool sizes are small enough that the
-            # scalar erf is deterministic and avoids another runtime dependency.
-            cdf = np.asarray([0.5 * (1.0 + math.erf(float(v) / math.sqrt(2.0)))
-                              for v in z], dtype=np.float64)
-            pdf = np.exp(-0.5 * z * z) / math.sqrt(2.0 * math.pi)
-            acquisition += weight * (gain * cdf + sigma * pdf)
-            matrix = np.stack(vectors, axis=0)
-            similarity += weight * self.tanimoto_matrix(matrix, matrix)
-            used_weight += weight
-        if used_weight <= 0.0:
-            return None, None
-        acquisition /= used_weight
-        similarity /= used_weight
-        acquisition = np.maximum(acquisition, 1e-15)
-        self.gp_last_ei = (float(acquisition.min()), float(acquisition.max()))
-        return acquisition, similarity
+            component_logei.append(normal_log_expected_improvement(gain, sigma))
+            component_logpi.append(log_ndtr(z))
+            component_covariance.append(covariance)
+            component_weight.append(float(weight))
+        if not component_weight:
+            return None, None, None
+
+        normalized = np.asarray(component_weight, dtype=np.float64)
+        normalized /= max(float(normalized.sum()), 1e-15)
+        log_weights = np.log(np.maximum(normalized, 1e-300))[:, None]
+        logei = np.logaddexp.reduce(
+            np.stack(component_logei, axis=0) + log_weights, axis=0
+        )
+        logpi = np.logaddexp.reduce(
+            np.stack(component_logpi, axis=0) + log_weights, axis=0
+        )
+        covariance = np.zeros_like(component_covariance[0])
+        for weight, matrix in zip(normalized, component_covariance):
+            covariance += float(weight) * matrix
+        covariance = 0.5 * (covariance + covariance.T)
+        # Tanimoto kernels are PSD; only remove roundoff-scale negative modes.
+        try:
+            values, vectors = np.linalg.eigh(covariance)
+            values = np.maximum(values, 0.0)
+            covariance = (vectors * values[None, :]) @ vectors.T
+            covariance = 0.5 * (covariance + covariance.T)
+        except np.linalg.LinAlgError:
+            diagonal = np.maximum(np.diag(covariance), 1e-15)
+            covariance = np.diag(diagonal)
+        ordinary = np.exp(np.clip(logei, -745.0, 700.0))
+        self.gp_last_ei = (float(ordinary.min()), float(ordinary.max()))
+        return logei, logpi, covariance
 
     def prescreen(self, pool: Sequence[str]) -> List[int]:
-        """Select a quality-seeking, locally penalized ten from de novo proposals."""
+        """Select ten jointly with a credible-set, quality-weighted k-DPP."""
+        self.gp_selector_stats = {
+            "gp_logei_range": [0.0, 0.0],
+            "gp_logei_quantiles": [0.0, 0.0, 0.0, 0.0, 0.0],
+            "gp_logpi_range": [0.0, 0.0],
+            "credible_set_initial": 0,
+            "credible_set_size": 0,
+            "credible_fallback_added": 0,
+            "dpp_method": "pool_all",
+            "dpp_covariance_rank": 0,
+            "dpp_covariance_diag_range": [0.0, 0.0],
+            "dpp_quality_range": [0.0, 0.0],
+            "dpp_selected_logdet": None,
+            "dpp_selected_mean_abs_correlation": 0.0,
+            "dpp_selected_max_abs_correlation": 0.0,
+            "dpp_selected_logei_ranks": list(range(1, len(pool) + 1)),
+        }
         if len(pool) <= BATCH_SIZE:
             # Still fit: its state supplies held-out likelihood evidence when the
             # evaluator returns this batch, even if there is nothing to rank.
             self.fit_gp_models()
             return list(range(len(pool)))
-        acquisition, similarity = self.gp_expected_improvement(pool)
-        if acquisition is None or similarity is None:
+
+        logei, logpi, covariance = self.gp_global_logei(pool)
+        if logei is None or logpi is None or covariance is None:
+            self.gp_selector_stats["dpp_method"] = "model_unavailable_top_pool"
             return list(range(BATCH_SIZE))
-        selected: List[int] = []
-        available = np.ones(len(pool), dtype=bool)
-        while len(selected) < BATCH_SIZE and bool(available.any()):
-            if selected:
-                nearest = np.max(similarity[:, selected], axis=1)
-                # Greedy local penalization is batch-aware: a second candidate
-                # must offer EI not already covered by the selected structures.
-                novelty = np.maximum(0.05, 1.0 - nearest)
-                utility = acquisition * novelty
-            else:
-                utility = acquisition.copy()
-            utility[~available] = -np.inf
-            chosen = int(np.argmax(utility))
-            selected.append(chosen)
-            available[chosen] = False
+
+        # Keep every score finite so telemetry and ordering remain JSON-safe even
+        # if a damaged model reaches this bounded selector fallback.
+        logei = np.where(np.isfinite(logei), logei, -1e300)
+        logpi = np.where(np.isfinite(logpi), logpi, -1e300)
+        indices = np.arange(len(pool), dtype=np.int64)
+        quality_order = np.lexsort((indices, -logei))
+        rank = np.empty(len(pool), dtype=np.int64)
+        rank[quality_order] = np.arange(1, len(pool) + 1, dtype=np.int64)
+
+        credible = [int(value) for value in indices
+                    if logpi[int(value)] >= math.log(GP_CREDIBLE_PI)]
+        credible_initial = len(credible)
+        credible_set = set(credible)
+        for value in quality_order:
+            if len(credible) >= BATCH_SIZE:
+                break
+            index = int(value)
+            if index not in credible_set:
+                credible.append(index)
+                credible_set.add(index)
+        # Stable global LogEI order gives deterministic matrix indexing and is
+        # the explicit fallback whenever the 95% credible set is undersized.
+        credible.sort(key=lambda value: (int(rank[value]), value))
+        feasible = np.asarray(credible, dtype=np.int64)
+        fallback_added = len(credible) - credible_initial
+
+        feasible_logei = logei[feasible]
+        relative_logei = feasible_logei - float(feasible_logei.max())
+        # In an L-ensemble, diag(q) S diag(q) contributes q_i^2 to a set's
+        # determinant.  sqrt(relative EI) therefore makes its quality product
+        # equal the product of relative expected improvements.
+        quality = np.exp(0.5 * np.clip(relative_logei, -20.0, 0.0))
+        feasible_covariance = covariance[np.ix_(feasible, feasible)]
+        feasible_covariance = 0.5 * (feasible_covariance
+                                     + feasible_covariance.T)
+        diagonal = np.maximum(np.diag(feasible_covariance), 0.0)
+        covariance_scale = max(float(diagonal.max()), 1e-15)
+        normalized_covariance = feasible_covariance / covariance_scale
+        kernel = quality[:, None] * normalized_covariance * quality[None, :]
+        kernel = 0.5 * (kernel + kernel.T)
+
+        try:
+            kernel_values = np.linalg.eigvalsh(kernel)
+            kernel_maximum = max(0.0, float(kernel_values[-1]))
+            kernel_rank = int(np.sum(
+                kernel_values > max(np.finfo(np.float64).eps,
+                                    DPP_EIGEN_TOL * kernel_maximum)
+            )) if kernel_maximum > 0.0 else 0
+        except np.linalg.LinAlgError:
+            kernel_rank = 0
+
+        local_selected = sample_fixed_k_dpp(
+            kernel, BATCH_SIZE, self.dpp_rng
+        )
+        method = "seeded_exact_k_dpp"
+        if local_selected is None:
+            local_quality_order = np.lexsort((
+                np.arange(len(feasible), dtype=np.int64), -feasible_logei
+            ))
+            local_selected = greedy_dpp_fill(
+                kernel, BATCH_SIZE, local_quality_order
+            )
+            method = "deterministic_dpp_top_logei_fallback"
+        if len(local_selected) != BATCH_SIZE \
+                or len(set(local_selected)) != BATCH_SIZE:
+            local_selected = list(range(min(BATCH_SIZE, len(feasible))))
+            method = "top_logei_cardinality_fallback"
+        selected = [int(feasible[value]) for value in local_selected]
+
+        selected_covariance = feasible_covariance[np.ix_(local_selected,
+                                                          local_selected)]
+        selected_diagonal = np.maximum(np.diag(selected_covariance), 1e-15)
+        correlation = selected_covariance / np.sqrt(
+            selected_diagonal[:, None] * selected_diagonal[None, :]
+        )
+        off_diagonal = np.abs(correlation[np.triu_indices(BATCH_SIZE, k=1)])
+        selected_kernel = kernel[np.ix_(local_selected, local_selected)]
+        sign, logdet = np.linalg.slogdet(
+            0.5 * (selected_kernel + selected_kernel.T)
+        )
+
+        quantiles = np.quantile(logei, [0.0, 0.1, 0.5, 0.9, 1.0])
+        self.gp_selector_stats = {
+            "gp_logei_range": [float(logei.min()), float(logei.max())],
+            "gp_logei_quantiles": [float(value) for value in quantiles],
+            "gp_logpi_range": [float(logpi.min()), float(logpi.max())],
+            "credible_set_initial": int(credible_initial),
+            "credible_set_size": int(len(feasible)),
+            "credible_fallback_added": int(fallback_added),
+            "dpp_method": method,
+            "dpp_covariance_rank": int(kernel_rank),
+            "dpp_covariance_diag_range": [float(diagonal.min()),
+                                           float(diagonal.max())],
+            "dpp_quality_range": [float(quality.min()), float(quality.max())],
+            "dpp_selected_logdet": float(logdet)
+            if sign > 0.0 and math.isfinite(float(logdet)) else None,
+            "dpp_selected_mean_abs_correlation": float(off_diagonal.mean())
+            if off_diagonal.size else 0.0,
+            "dpp_selected_max_abs_correlation": float(off_diagonal.max())
+            if off_diagonal.size else 0.0,
+            "dpp_selected_logei_ranks": [int(rank[value]) for value in selected],
+        }
         return selected
 
     def mol_for(self, smiles: str):
@@ -2142,6 +2486,7 @@ class Optimizer:
             "gp_weights": {k: round(v, 6)
                            for k, v in sorted(self.gp_last_weights.items())},
             "gp_ei_range": [round(v, 8) for v in self.gp_last_ei],
+            **self.gp_selector_stats,
             "optimizer_seconds": round(self.optimizer_seconds, 2),
             "elapsed_s": round(self.elapsed(), 1),
             **record,
