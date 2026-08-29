@@ -59,6 +59,16 @@ Method (InVirtuoGen family, arXiv:2509.26405 / github.com/invirtuolabs/InVirtuoG
   local-penalizes similar choices before selecting the ten molecules that consume
   oracle calls.  Thus the flow remains the proposal generator while score
   feedback directly decides which of its generated molecules are evaluated.
+* Edit grammar ...... every elite/core/re-noise proposal retains its scored donor.
+  A donor-to-child edge may enter a task-local edit grammar only after the child
+  has received a strictly better oracle score and deterministic BRICS comparison
+  shows one attachment-context-preserving fragment replacement.  Once two such
+  verified replacements apply to distinct fragments of an elite, the normal
+  anchor constructor composes them into one molecular draft.  The draft is never
+  submitted directly: it is partially re-noised and repaired by the same
+  uniform-source flow, receives the same terminal sibling expansion, and competes
+  under the same GP-EI selector.  This turns scored one-step molecular edits into
+  multi-edit jumps without treating unscored crossover pieces as evidence.
 * Fallback .......... if the flow cannot fill a batch, the bounded fallback is
   prior sampling from the same flow at a raised temperature; the last resort is
   attachment-typed recombination of fragments taken from the scored molecules,
@@ -131,6 +141,9 @@ MAX_FALLBACK_PASSES = 4
 MAX_RECOMBINATIONS = 400
 PRESCREEN_POOL = 64             # broad flow pool ranked before ten oracle calls
 SIBLINGS_PER_STATE = 2          # bounded alternative terminal branches per endpoint
+MAX_COMPOSED_EDITS = 3          # distinct fragment nodes in one verified edit program
+GRAMMAR_PARENT_TRIES = 12       # bounded elite search for a composable program
+GRAMMAR_MAX_FRAGS = 16          # richer scored-pair view; drafts re-encode to MAX_FRAGS
 GP_NOISE = 0.10                 # observation variance in standardized-score space
 GP_JITTER = 1e-6
 GP_FINGERPRINTS = ("ecfp", "fcfp", "rdk", "atom_pair", "torsion", "maccs")
@@ -563,6 +576,111 @@ def label_dummies(generic: str, labels: Sequence[int]) -> Optional[str]:
     for label, part in zip(labels, parts[1:]):
         out += "[%d*]" % label + part
     return out
+
+
+def deterministic_fragment_graph(smiles: str) -> Optional[Dict[str, Any]]:
+    """A stable, attachment-contextual BRICS view used by the edit grammar.
+
+    Unlike the randomized training augmentations, this view always cuts the
+    same ordered BRICS bonds.  Each fragment records its canonical generic
+    identity, its paired labels in SMILES order, and the atom/bond signature on
+    the *other* side of each attachment.  Rules therefore transfer only when
+    the old fragment and all of its external attachment contexts agree.
+    """
+    try:
+        mol = Chem.MolFromSmiles(smiles)
+        if mol is None:
+            return None
+        bonds = brics_bonds(mol)
+        bonds.sort(key=lambda spec: (
+            min(int(spec[0][0]), int(spec[0][1])),
+            max(int(spec[0][0]), int(spec[0][1])),
+            str(spec[1]),
+        ))
+        # The scored-pair view may expose more local motifs than one flow state.
+        # A composed molecule is re-encoded through the fixed MAX_FRAGS codec
+        # before sampling, so this richer bookkeeping view never changes the
+        # generator representation or its attachment-label vocabulary.
+        fragmented = _break_bonds(mol, bonds[: GRAMMAR_MAX_FRAGS - 1]) if bonds else mol
+        pieces = Chem.GetMolFrags(fragmented, asMols=True, sanitizeFrags=True)
+        if not pieces or len(pieces) > GRAMMAR_MAX_FRAGS:
+            return None
+        raw: List[Tuple[str, int, int]] = []
+        for piece in pieces:
+            frag = Chem.MolToSmiles(piece, canonical=True, isomericSmiles=True)
+            n_dummy = sum(1 for atom in piece.GetAtoms() if atom.GetAtomicNum() == 0)
+            raw.append((frag, piece.GetNumAtoms() - n_dummy, n_dummy))
+        # Grammar-only relabelling is intentionally not capped at MAX_LABELS;
+        # these labels are consumed by ``bridge_fragments`` before the resulting
+        # molecule is encoded back into the fixed flow representation.
+        mapping: Dict[int, int] = {}
+        ordered = []
+        for smi, n_atoms, n_dummy in sorted(
+                raw, key=lambda item: (-item[1], -item[2], item[0])):
+            for match in DUMMY_RE.finditer(smi):
+                old_label = int(match.group(1))
+                if old_label not in mapping:
+                    mapping[old_label] = len(mapping) + 1
+            relabelled = DUMMY_RE.sub(
+                lambda match: "[%d*]" % mapping[int(match.group(1))], smi
+            )
+            ordered.append((relabelled, n_atoms, n_dummy))
+        fragments = [item[0] for item in ordered]
+        generic = [strip_labels(frag) for frag in fragments]
+        if any(value is None for value in generic):
+            return None
+
+        labels: List[Tuple[int, ...]] = []
+        owners: Dict[int, List[Tuple[int, str]]] = {}
+        for frag_index, frag in enumerate(fragments):
+            label_order = tuple(int(match.group(1)) for match in DUMMY_RE.finditer(frag))
+            labels.append(label_order)
+            piece = Chem.MolFromSmiles(frag)
+            if piece is None:
+                return None
+            signatures: Dict[int, str] = {}
+            for atom in piece.GetAtoms():
+                if atom.GetAtomicNum() != 0:
+                    continue
+                label = int(atom.GetIsotope())
+                neighbors = [neighbor for neighbor in atom.GetNeighbors()
+                             if neighbor.GetAtomicNum() != 0]
+                if label <= 0 or len(neighbors) != 1:
+                    return None
+                neighbor = neighbors[0]
+                bond = piece.GetBondBetweenAtoms(atom.GetIdx(), neighbor.GetIdx())
+                signature = "%s:%d:%d:%d:%s" % (
+                    neighbor.GetSymbol(), int(neighbor.GetIsAromatic()),
+                    int(neighbor.GetFormalCharge()), int(neighbor.GetDegree()),
+                    str(bond.GetBondType()) if bond is not None else "NONE",
+                )
+                signatures[label] = signature
+                owners.setdefault(label, []).append((frag_index, signature))
+            if len(signatures) != len(label_order) or set(signatures) != set(label_order):
+                # Canonical SMILES appearance order is the port order used when
+                # stamping a replacement template.  A disagreement indicates an
+                # exotic repeated/self attachment that this grammar must not use.
+                return None
+
+        contexts: List[Tuple[Tuple[str, int], ...]] = []
+        for frag_index, label_order in enumerate(labels):
+            row: List[Tuple[str, int]] = []
+            for label in label_order:
+                linked = owners.get(label, [])
+                external = [entry for entry in linked if entry[0] != frag_index]
+                if len(linked) != 2 or len(external) != 1:
+                    return None
+                other_index, other_signature = external[0]
+                row.append((other_signature, len(labels[other_index])))
+            contexts.append(tuple(row))
+        return {
+            "fragments": fragments,
+            "generic": [str(value) for value in generic],
+            "labels": labels,
+            "contexts": contexts,
+        }
+    except Exception:
+        return None
 
 
 def recombine_fragments(pool1: Sequence[str], pool2: Sequence[str],
@@ -1077,6 +1195,14 @@ class Optimizer:
         self.mol_cache: Dict[str, Any] = {}
         self.bond_cache: Dict[str, List[Any]] = {}
         self.block_cache: Dict[str, Any] = {}
+        # Task-local, oracle-grounded edit-program state.  Rules are populated
+        # only in ``observe`` from a scored donor and its strictly improving
+        # accepted child; no state survives an Objective Session.
+        self.edit_graph_cache: Dict[str, Optional[Dict[str, Any]]] = {}
+        self.edit_rules: Dict[Tuple[Any, ...], Dict[str, Any]] = {}
+        self.pending_provenance: Dict[str, Dict[str, Any]] = {}
+        self.grammar_batch: collections.Counter = collections.Counter()
+        self.grammar_edges = 0
         self._mcs_key: Tuple[str, ...] = ()
         self._mcs_query = None
         self.cum: collections.Counter = collections.Counter()
@@ -1171,6 +1297,212 @@ class Optimizer:
         if frag not in self.generic_cache:
             self.generic_cache[frag] = strip_labels(frag)
         return self.generic_cache[frag]
+
+    # -- oracle-verified attachment-contextual edit grammar --------------
+
+    def edit_graph(self, smiles: str) -> Optional[Dict[str, Any]]:
+        if smiles not in self.edit_graph_cache:
+            self.edit_graph_cache[smiles] = deterministic_fragment_graph(smiles)
+        return self.edit_graph_cache[smiles]
+
+    @staticmethod
+    def _context_bijection(source: Sequence[Any], target: Sequence[Any]
+                           ) -> Optional[List[int]]:
+        """Map each source port to an equal target port, including duplicates."""
+        if len(source) != len(target):
+            return None
+        available: Dict[Any, List[int]] = {}
+        for index, context in enumerate(target):
+            available.setdefault(context, []).append(index)
+        mapping: List[int] = []
+        for context in source:
+            slots = available.get(context)
+            if not slots:
+                return None
+            mapping.append(slots.pop(0))
+        if any(slots for slots in available.values()):
+            return None
+        return mapping
+
+    def learn_edit_rule(self, donor: Observation, child: Observation) -> None:
+        """Admit one strict improving matched-pair replacement into the grammar.
+
+        The edge is already known to connect two scored molecules.  Cancelling
+        generic fragment identities makes this a matched pair: exactly one
+        fragment disappears and one appears.  Their external attachment contexts
+        must then form a bijection, and that context is checked again wherever
+        the rule is applied.  Broader donor/child differences supply no rule,
+        even when the child scores well.
+        """
+        self.grammar_batch["improving_edges"] += 1
+        if not child.score > donor.score:
+            return
+        left = self.edit_graph(donor.smiles)
+        right = self.edit_graph(child.smiles)
+        if left is None or right is None:
+            self.grammar_batch["unmatched_edges"] += 1
+            return
+
+        # Cancel by molecular fragment identity.  The unchanged neighbour of a
+        # replacement sees a different *external* port atom, so including that
+        # external signature in cancellation would falsely count the neighbour
+        # itself as a second edited fragment.  Context is enforced below on the
+        # actual disappearing/appearing fragments and again at application time.
+        left_keys = list(left["generic"])
+        right_keys = list(right["generic"])
+        shared = collections.Counter(left_keys) & collections.Counter(right_keys)
+
+        def residual(keys: Sequence[Any]) -> List[int]:
+            consumed: collections.Counter = collections.Counter()
+            output: List[int] = []
+            for index, key in enumerate(keys):
+                if consumed[key] < shared[key]:
+                    consumed[key] += 1
+                else:
+                    output.append(index)
+            return output
+
+        old_indices = residual(left_keys)
+        new_indices = residual(right_keys)
+        if len(old_indices) != 1 or len(new_indices) != 1:
+            self.grammar_batch["unmatched_edges"] += 1
+            return
+        old_index, new_index = old_indices[0], new_indices[0]
+        old_labels = left["labels"][old_index]
+        new_labels = right["labels"][new_index]
+        if not (1 <= len(old_labels) <= GRAMMAR_MAX_FRAGS - 1) or \
+                len(old_labels) != len(new_labels):
+            self.grammar_batch["unmatched_edges"] += 1
+            return
+        old_generic = left["generic"][old_index]
+        new_generic = right["generic"][new_index]
+        if old_generic == new_generic:
+            self.grammar_batch["unmatched_edges"] += 1
+            return
+        old_contexts = tuple(left["contexts"][old_index])
+        new_contexts = tuple(right["contexts"][new_index])
+        new_to_old = self._context_bijection(new_contexts, old_contexts)
+        if new_to_old is None:
+            self.grammar_batch["unmatched_edges"] += 1
+            return
+        # Preserve the new fragment's explicit SMILES port order; canonicalizing
+        # after deleting isotopes can permute otherwise equivalent dummy atoms.
+        new_template = DUMMY_RE.sub("[*]", right["fragments"][new_index])
+        key = (
+            old_generic,
+            new_generic,
+            tuple(sorted(old_contexts)),
+            tuple(new_to_old),
+            new_template,
+        )
+        rule = self.edit_rules.get(key)
+        if rule is None:
+            rule = {
+                "old_generic": old_generic,
+                "new_generic": new_generic,
+                "old_contexts": old_contexts,
+                "new_to_old": tuple(new_to_old),
+                "new_template": new_template,
+                "evidence": 0,
+                "uses": 0,
+                "last_round": self.round,
+            }
+            self.edit_rules[key] = rule
+            self.grammar_batch["new_rules"] += 1
+        rule["evidence"] += 1
+        rule["last_round"] = self.round
+        self.grammar_edges += 1
+        self.grammar_batch["matched_edges"] += 1
+
+    def compose_edit_draft(self, elites: List[Observation]
+                           ) -> Optional[Dict[str, Any]]:
+        """Compose >=2 verified rules on distinct fragment nodes of one elite."""
+        self.grammar_batch["program_attempts"] += 1
+        if self.vocab is None or len(self.edit_rules) < 2 or not elites:
+            return None
+        rules = list(self.edit_rules.values())
+        for _ in range(GRAMMAR_PARENT_TRIES):
+            parent = self.pick_parent(elites)
+            graph = self.edit_graph(parent.smiles)
+            if graph is None:
+                continue
+            by_fragment: Dict[int, List[Tuple[Dict[str, Any], str]]] = {}
+            for fragment_index, old_generic in enumerate(graph["generic"]):
+                target_contexts = tuple(graph["contexts"][fragment_index])
+                target_labels = tuple(graph["labels"][fragment_index])
+                for rule in rules:
+                    if rule["old_generic"] != old_generic:
+                        continue
+                    old_to_target = self._context_bijection(
+                        rule["old_contexts"], target_contexts
+                    )
+                    if old_to_target is None:
+                        continue
+                    try:
+                        replacement_labels = [
+                            target_labels[old_to_target[old_port]]
+                            for old_port in rule["new_to_old"]
+                        ]
+                    except (IndexError, TypeError):
+                        continue
+                    replacement = label_dummies(
+                        rule["new_template"], replacement_labels
+                    )
+                    if replacement is None or replacement == graph["fragments"][fragment_index]:
+                        continue
+                    if Chem.MolFromSmiles(replacement) is None:
+                        continue
+                    by_fragment.setdefault(fragment_index, []).append((rule, replacement))
+            if len(by_fragment) < 2:
+                continue
+
+            # Rules compete only within their compatible fragment node.  The
+            # program then takes distinct nodes, so no two verified edits overlap.
+            fragment_indices = list(by_fragment)
+            self.rng.shuffle(fragment_indices)
+            fragment_indices.sort(
+                key=lambda index: max(rule["evidence"]
+                                      for rule, _ in by_fragment[index]),
+                reverse=True,
+            )
+            fragment_indices = fragment_indices[:MAX_COMPOSED_EDITS]
+            rewritten = list(graph["fragments"])
+            chosen_rules: List[Dict[str, Any]] = []
+            for fragment_index in fragment_indices:
+                choices = by_fragment[fragment_index]
+                weights = [max(1, int(rule["evidence"])) for rule, _ in choices]
+                rule, replacement = self.rng.choices(choices, weights=weights, k=1)[0]
+                rewritten[fragment_index] = replacement
+                chosen_rules.append(rule)
+            if len(chosen_rules) < 2:
+                continue
+            draft = bridge_fragments(rewritten)
+            ids = None
+            if draft is not None and draft != parent.smiles:
+                for _encoding_try in range(N_AUG):
+                    ids = encode_molecule(draft, self.vocab, self.rng)
+                    if ids is not None:
+                        break
+            if draft is None or draft == parent.smiles or ids is None:
+                self.grammar_batch["invalid_programs"] += 1
+                continue
+            # The exact composed SAFE state itself must decode before it may be
+            # used as x_1 for partial re-noising; the oracle never sees this draft.
+            decoded = decode_sequence(ids, self.vocab)
+            if decoded is None or decoded != draft:
+                self.grammar_batch["invalid_programs"] += 1
+                continue
+            for rule in chosen_rules:
+                rule["uses"] += 1
+            self.grammar_batch["programs_built"] += 1
+            self.grammar_batch["edits_composed"] += len(chosen_rules)
+            return {
+                "draft": draft,
+                "ids": ids,
+                "donor_smiles": parent.smiles,
+                "edit_count": len(chosen_rules),
+            }
+        return None
 
     def fingerprint(self, smiles: str):
         if smiles in self.fp_cache:
@@ -1531,7 +1863,8 @@ class Optimizer:
         tail_tokens = fragments_to_tokens(others) if others else []
         tail = self.vocab.encode(tail_tokens) if tail_tokens else None
         return {"prompt": prompt, "tail": tail, "kind": kind,
-                "query": core_query(mol, core), "core_atoms": len(core)}
+                "query": core_query(mol, core), "core_atoms": len(core),
+                "donor_smiles": parent.smiles}
 
     def core_ok(self, smiles: str, query) -> bool:
         """Does a candidate still carry the clamped core?"""
@@ -1800,6 +2133,52 @@ class Optimizer:
             if source == "prior":
                 specs.append({"length": int(lengths[i]), "source": "prior"})
                 continue
+            # Once scored matched-pair evidence supports a composable program,
+            # it replaces the memoryless elite anchor for both re-noise and core
+            # contexts.  The result remains x_1 data for the inherited uniform
+            # source path; it is never an oracle-ready crossover product.
+            program = self.compose_edit_draft(elites)
+            if program is not None:
+                if source == "constrained":
+                    draft_obs = Observation(program["draft"], 0.0)
+                    con = self._core_from_donor(elites, draft_obs)
+                    if con is not None:
+                        prompt = con["prompt"]
+                        tail = con["tail"] or []
+                        room = len(prompt) + len(tail) + self.rng.randint(-2, 10)
+                        length = min(self.block, max(room, len(prompt) + 8))
+                        grammar_spec: Dict[str, Any] = {
+                            "length": length,
+                            "prompt": prompt,
+                            "source": "edit_grammar_constrained",
+                            "core_query": con["query"],
+                            "core_kind": con["kind"],
+                            "donor_smiles": program["donor_smiles"],
+                            "grammar_draft": program["draft"],
+                            "grammar_edits": program["edit_count"],
+                        }
+                        if tail:
+                            grammar_spec["tail_data"] = tail
+                            grammar_spec["tail_keep"] = lo + (hi - lo) * self.rng.random()
+                        specs.append(grammar_spec)
+                        self.grammar_batch["grammar_specs"] += 1
+                        self.grammar_batch["grammar_core_specs"] += 1
+                        continue
+                ids = program["ids"]
+                t_keep = lo + (hi - lo) * self.rng.random()
+                jitter = self.rng.randint(-6, 6)
+                length = max(12, min(self.block, len(ids) + jitter))
+                specs.append({
+                    "length": length,
+                    "data": ids,
+                    "keep_t": t_keep,
+                    "source": "edit_grammar",
+                    "donor_smiles": program["donor_smiles"],
+                    "grammar_draft": program["draft"],
+                    "grammar_edits": program["edit_count"],
+                })
+                self.grammar_batch["grammar_specs"] += 1
+                continue
             if source == "constrained":
                 con = self.core_constraint(elites)
                 if con is not None:
@@ -1810,7 +2189,8 @@ class Optimizer:
                     spec: Dict[str, Any] = {"length": length, "prompt": prompt,
                                             "source": "constrained",
                                             "core_query": con["query"],
-                                            "core_kind": con["kind"]}
+                                            "core_kind": con["kind"],
+                                            "donor_smiles": con["donor_smiles"]}
                     if tail:
                         spec["tail_data"] = tail
                         spec["tail_keep"] = lo + (hi - lo) * self.rng.random()
@@ -1822,7 +2202,7 @@ class Optimizer:
             jitter = self.rng.randint(-6, 6)
             length = max(12, min(self.block, len(ids) + jitter))
             specs.append({"length": length, "data": ids, "keep_t": t_keep,
-                          "source": "renoise"})
+                          "source": "renoise", "donor_smiles": parent.smiles})
         return specs
 
     def prior_specs(self, n: int) -> List[Dict[str, Any]]:
@@ -1840,6 +2220,7 @@ class Optimizer:
         st: collections.Counter = collections.Counter()
         pool: List[str] = []
         pool_sources: List[str] = []
+        pool_provenance: List[Optional[Dict[str, Any]]] = []
         pool_set: set = set()
         pool_fps: List[Any] = []
         sibling_queue: List[Tuple[np.ndarray, Dict[str, Any], str]] = []
@@ -1851,7 +2232,8 @@ class Optimizer:
         deferred_used = 0
 
         def offer(smi: Optional[str], source: str, fallback: bool, cap: float,
-                  allow_seen: bool = False, sibling: bool = False) -> bool:
+                  allow_seen: bool = False, sibling: bool = False,
+                  provenance: Optional[Dict[str, Any]] = None) -> bool:
             """Push one raw candidate through the local validation funnel."""
             st["raw"] += 1
             if fallback:
@@ -1889,6 +2271,7 @@ class Optimizer:
                     pool_fps.append(fp)
             pool.append(smi)
             pool_sources.append(source)
+            pool_provenance.append(dict(provenance) if provenance else None)
             pool_set.add(smi)
             if sibling:
                 st["sibling_pool"] += 1
@@ -1926,8 +2309,15 @@ class Optimizer:
                     st["core_kept"] += 1
                     kinds[spec.get("core_kind", "core")] += 1
                 source = "fallback" if fallback else spec["source"]
+                donor = spec.get("donor_smiles")
+                provenance = ({
+                    "donor_smiles": donor,
+                    "proposal_source": source,
+                    "grammar_edits": int(spec.get("grammar_edits", 0)),
+                } if donor else None)
                 accepted = offer(smi, source, fallback,
-                                 CORE_SIM_CAP if query is not None else cap)
+                                 CORE_SIM_CAP if query is not None else cap,
+                                 provenance=provenance)
                 if accepted:
                     queue_branches(branches, spec, source)
                 else:
@@ -1964,7 +2354,14 @@ class Optimizer:
         while len(pool) < PRESCREEN_POOL and deferred_used < len(deferred):
             smi, branches, origin_spec = deferred[deferred_used]
             deferred_used += 1
-            accepted = offer(smi, "constrained_offcore", False, SIM_CAP)
+            donor = origin_spec.get("donor_smiles")
+            provenance = ({
+                "donor_smiles": donor,
+                "proposal_source": "constrained_offcore",
+                "grammar_edits": int(origin_spec.get("grammar_edits", 0)),
+            } if donor else None)
+            accepted = offer(smi, "constrained_offcore", False, SIM_CAP,
+                             provenance=provenance)
             if accepted:
                 offcore_spec = dict(origin_spec)
                 offcore_spec.pop("core_query", None)
@@ -2044,11 +2441,19 @@ class Optimizer:
                 continue
             sibling_source = "sibling_" + base_source
             fallback_sibling = base_source in FALLBACK_SOURCES
-            offer(smi, sibling_source, fallback_sibling, 1.0, sibling=True)
+            donor = origin_spec.get("donor_smiles")
+            provenance = ({
+                "donor_smiles": donor,
+                "proposal_source": sibling_source,
+                "grammar_edits": int(origin_spec.get("grammar_edits", 0)),
+            } if donor else None)
+            offer(smi, sibling_source, fallback_sibling, 1.0, sibling=True,
+                  provenance=provenance)
 
         selected = self.prescreen(pool)
         emitted = [pool[index] for index in selected]
         selected_sources = [pool_sources[index] for index in selected]
+        selected_provenance = [pool_provenance[index] for index in selected]
         sources = collections.Counter(selected_sources)
         all_sources = collections.Counter(pool_sources)
         st["prescreened_out"] = max(0, len(pool) - len(emitted))
@@ -2082,6 +2487,19 @@ class Optimizer:
         for key in sibling_fields:
             self.cum[key] += int(st[key])
         self.cum["sibling_selected"] += int(sibling_selected)
+        grammar_fields = (
+            "improving_edges", "matched_edges", "unmatched_edges", "new_rules",
+            "program_attempts", "programs_built", "invalid_programs",
+            "edits_composed", "grammar_specs", "grammar_core_specs",
+        )
+        grammar_now = {key: int(self.grammar_batch[key]) for key in grammar_fields}
+        for key, value in grammar_now.items():
+            self.cum["grammar_" + key] += value
+        grammar_selected = sum(
+            count for src, count in sources.items()
+            if "edit_grammar" in src
+        )
+        self.cum["grammar_selected"] += int(grammar_selected)
         self.batch_index += 1
         # Keep the parent's adaptive flow-noise signal protected as well.  Local
         # collisions among appended siblings should not silently retune the next
@@ -2138,6 +2556,19 @@ class Optimizer:
             "prescreen_pool": int(len(pool)),
             "pool_sources": {k: int(v) for k, v in sorted(all_sources.items())},
             "sources": {k: int(v) for k, v in sorted(sources.items())},
+            "edit_grammar": {
+                "active_rules": int(len(self.edit_rules)),
+                "verified_edges": int(self.grammar_edges),
+                **grammar_now,
+                "selected": int(grammar_selected),
+                "selected_sources": {
+                    key: int(value) for key, value in sorted(sources.items())
+                    if "edit_grammar" in key
+                },
+            },
+            "cumulative_edit_grammar": {
+                key: int(self.cum["grammar_" + key]) for key in grammar_fields
+            } | {"selected": int(self.cum["grammar_selected"])},
             "gp_models": sorted(self.gp_models),
             "gp_weights": {k: round(v, 6)
                            for k, v in sorted(self.gp_last_weights.items())},
@@ -2147,6 +2578,12 @@ class Optimizer:
             **record,
             "cumulative": {k: int(self.cum[k]) for k in record},
         })
+        self.pending_provenance = {
+            smi: dict(provenance)
+            for smi, provenance in zip(emitted, selected_provenance)
+            if provenance is not None
+        }
+        self.grammar_batch = collections.Counter()
         for smi in emitted:
             self.seen.add(smi)
         return emitted
@@ -2168,7 +2605,17 @@ class Optimizer:
         # evidence for choosing among complementary molecular representations.
         self.update_gp_likelihood(labeled)
         for smi, score in labeled:
-            self.add_observation(smi, score)
+            child = self.add_observation(smi, score)
+            provenance = self.pending_provenance.get(smi)
+            if provenance is None:
+                continue
+            donor = self.by_smiles.get(str(provenance.get("donor_smiles", "")))
+            # This strict scored comparison is the sole admission gate.  GP
+            # predictions, unevaluated drafts, terminal logits, and corpus rows
+            # can never create or reinforce an edit rule.
+            if donor is not None and child.score > donor.score:
+                self.learn_edit_rule(donor, child)
+        self.pending_provenance = {}
         self.gp_models = {}
 
         degenerate = False
