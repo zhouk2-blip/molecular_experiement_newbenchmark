@@ -15,6 +15,18 @@ Method (InVirtuoGen family, arXiv:2509.26405 / github.com/invirtuolabs/InVirtuoG
   the ``x_1`` prediction at *every* position with the reference weighting
   ``1 / (1 - t^2)``.  Consequently every already-placed token stays revisable at
   sampling time -- the model refines rather than completes.
+* In-context task ... ``prepare`` also creates many task-agnostic proxy episodes
+  from corpus-only physicochemical descriptors and hashed molecular
+  substructures.  A permutation-invariant ranked-set encoder learns to infer
+  which molecular features distinguish the high-ranked support examples, and
+  every denoising block cross-attends to its context tokens.  At optimization
+  time the context is recomputed from the current task-local scored set before
+  every proposal batch, so prior, elite, and core trajectories respond to ten
+  initial labels immediately rather than waiting for a new policy to be learned
+  from scratch.  Proxy descriptors never become oracle observations or
+  proposals; the ordinary unlabeled uniform-flow loss remains active throughout
+  preparation, and online rank fine-tuning remains the only task-specific weight
+  update.
 * Sampler ........... the discrete-flow update of the reference implementation,
   ``p(x_{t+h}^i) = d_{x_t^i} + h / (1 - t) * (p_{1|t}(. | x_t) - d_{x_t^i})``,
   applied to *all* positions simultaneously with Gumbel noise damped by
@@ -99,7 +111,7 @@ from scipy.linalg import solve_triangular
 os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
 
 from rdkit import Chem, DataStructs, RDLogger
-from rdkit.Chem import AllChem, BRICS, MACCSkeys, rdFMCS, rdMolDescriptors
+from rdkit.Chem import AllChem, BRICS, Crippen, MACCSkeys, rdFMCS, rdMolDescriptors
 
 RDLogger.DisableLog("rdApp.*")
 
@@ -131,6 +143,15 @@ MAX_FALLBACK_PASSES = 4
 MAX_RECOMBINATIONS = 400
 PRESCREEN_POOL = 64             # broad flow pool ranked before ten oracle calls
 SIBLINGS_PER_STATE = 2          # bounded alternative terminal branches per endpoint
+CONTEXT_SLOTS = 4               # permutation-invariant task summary tokens
+META_SUPPORT = 12               # ranked molecules shown in each proxy episode
+META_CANDIDATES = 12            # independent query pool per proxy episode
+META_EPISODE_BATCH = 32         # conditional rows inside each prepare minibatch
+META_CORPUS_ROWS = 24000        # bounded corpus support for proxy episodes
+META_SUBSTRUCT_BITS = 32        # hashed Morgan substructure proxy coordinates
+META_DESCRIPTOR_DIM = 12
+META_PROXY_DIM = META_DESCRIPTOR_DIM + META_SUBSTRUCT_BITS
+META_SEQUENCE_WEIGHT = 1.5      # make the episodic objective visible beside base FM
 GP_NOISE = 0.10                 # observation variance in standardized-score space
 GP_JITTER = 1e-6
 GP_FINGERPRINTS = ("ecfp", "fcfp", "rdk", "atom_pair", "torsion", "maccs")
@@ -611,6 +632,67 @@ def _worker_chunk(job: Tuple[int, List[str]]) -> bytes:
     return rows[:kept].tobytes()
 
 
+def molecular_proxy_features(smiles: str) -> Optional[np.ndarray]:
+    """Corpus-only descriptor/substructure coordinates for episodic meta-tasks.
+
+    These values are deterministic functions of an unlabeled molecule.  They
+    are never saved as task labels, exposed to an Objective Session, or used to
+    retrieve corpus rows.  Random sparse combinations of them merely provide
+    many synthetic *relations* from which the ranked-set encoder can learn how
+    a support set should control the uniform-flow denoiser.
+    """
+    try:
+        mol = Chem.MolFromSmiles(smiles)
+        if mol is None or mol.GetNumHeavyAtoms() < 3:
+            return None
+        descriptors = np.asarray([
+            rdMolDescriptors.CalcExactMolWt(mol),
+            Crippen.MolLogP(mol),
+            rdMolDescriptors.CalcTPSA(mol),
+            rdMolDescriptors.CalcNumHBD(mol),
+            rdMolDescriptors.CalcNumHBA(mol),
+            rdMolDescriptors.CalcNumRotatableBonds(mol),
+            rdMolDescriptors.CalcNumRings(mol),
+            rdMolDescriptors.CalcNumAromaticRings(mol),
+            rdMolDescriptors.CalcFractionCSP3(mol),
+            mol.GetNumHeavyAtoms(),
+            rdMolDescriptors.CalcNumHeteroatoms(mol),
+            sum(atom.GetFormalCharge() for atom in mol.GetAtoms()),
+        ], dtype=np.float32)
+        bits = np.zeros(META_SUBSTRUCT_BITS, dtype=np.float32)
+        fp = AllChem.GetMorganFingerprintAsBitVect(
+            mol, 2, nBits=META_SUBSTRUCT_BITS
+        )
+        DataStructs.ConvertToNumpyArray(fp, bits)
+        out = np.concatenate([descriptors, bits]).astype(np.float32, copy=False)
+        if out.shape[0] != META_PROXY_DIM or not np.isfinite(out).all():
+            return None
+        return out
+    except Exception:
+        return None
+
+
+def _worker_proxy_chunk(job: Tuple[int, List[str]]) -> Tuple[bytes, bytes]:
+    """Encode a bounded unlabeled corpus slice and its deterministic proxies."""
+    index, lines = job
+    vocab: Vocab = _G["vocab"]
+    rng = random.Random(_G["seed"] * 2000003 + 65537 + index)
+    rows = np.zeros((len(lines), BLOCK), dtype=np.uint8)
+    features = np.zeros((len(lines), META_PROXY_DIM), dtype=np.float32)
+    kept = 0
+    for smi in lines:
+        if "." in smi:
+            continue
+        values = molecular_proxy_features(smi)
+        ids = encode_molecule(smi, vocab, rng)
+        if values is None or ids is None:
+            continue
+        rows[kept, : len(ids)] = np.asarray(ids, dtype=np.uint8)
+        features[kept] = values
+        kept += 1
+    return rows[:kept].tobytes(), features[:kept].tobytes()
+
+
 # ---------------------------------------------------------------------------
 # model
 # ---------------------------------------------------------------------------
@@ -680,6 +762,70 @@ def make_model_classes(torch):
             emb = torch.cat([torch.cos(args), torch.sin(args)], dim=-1)
             return self.mlp(emb)
 
+    class RankedSetEncoder(nn.Module):
+        """Permutation-invariant encoder of (molecule, empirical-rank) sets."""
+        def __init__(self, dim: int, heads: int, slots: int = CONTEXT_SLOTS):
+            super().__init__()
+            self.slots = slots
+            self.rank = nn.Sequential(
+                nn.Linear(8, dim), nn.SiLU(), nn.Linear(dim, dim)
+            )
+            self.item = nn.Linear(3 * dim, dim)
+            self.seed = nn.Linear(dim, dim, bias=False)
+            self.slot = nn.Parameter(torch.randn(1, slots, dim) / math.sqrt(dim))
+            self.attn = nn.MultiheadAttention(
+                dim, heads, dropout=0.0, batch_first=True
+            )
+            self.norm1 = WeightNorm(dim)
+            self.norm2 = WeightNorm(dim)
+            self.mlp = nn.Sequential(
+                nn.Linear(dim, 2 * dim), nn.SiLU(), nn.Linear(2 * dim, dim)
+            )
+
+        @staticmethod
+        def rank_features(ranks):
+            centered = 2.0 * ranks - 1.0
+            return torch.stack([
+                ranks,
+                1.0 - ranks,
+                centered,
+                centered.square(),
+                torch.sin(math.pi * ranks),
+                torch.cos(math.pi * ranks),
+                torch.sin(2.0 * math.pi * ranks),
+                torch.cos(2.0 * math.pi * ranks),
+            ], dim=-1)
+
+        def forward(self, embed, support, ranks, token_mask):
+            valid = token_mask.any(dim=-1)
+            token_values = embed(support)
+            denom = token_mask.float().sum(dim=-1, keepdim=True).clamp_min(1.0)
+            molecule = (token_values * token_mask[..., None]).sum(dim=-2) / denom
+            centered = (2.0 * ranks - 1.0)[..., None]
+            rank_emb = self.rank(self.rank_features(ranks).to(molecule.dtype))
+            items = self.item(torch.cat([
+                molecule, molecule * centered.to(molecule.dtype), rank_emb
+            ], dim=-1))
+            items = items * valid[..., None]
+
+            # Explicit upper/lower/contrast/global summaries make the inductive
+            # bias match rank-conditioned optimization, while every reduction is
+            # invariant to the order in which observations arrived.
+            neg_inf = torch.finfo(ranks.dtype).min
+            high_logits = (4.0 * (ranks - 0.5)).masked_fill(~valid, neg_inf)
+            low_logits = (-4.0 * (ranks - 0.5)).masked_fill(~valid, neg_inf)
+            high = torch.sum(torch.softmax(high_logits, dim=1)[..., None] * items, dim=1)
+            low = torch.sum(torch.softmax(low_logits, dim=1)[..., None] * items, dim=1)
+            count = valid.float().sum(dim=1, keepdim=True).clamp_min(1.0)
+            mean = items.sum(dim=1) / count
+            summaries = torch.stack([high, low, high - low, mean], dim=1)
+            seed = self.slot.expand(support.shape[0], -1, -1) + self.seed(summaries)
+            attended, _ = self.attn(
+                seed, items, items, key_padding_mask=~valid, need_weights=False
+            )
+            out = self.norm1(seed + attended)
+            return self.norm2(out + self.mlp(out))
+
     class Block(nn.Module):
         def __init__(self, dim: int, heads: int, cond: int, dropout: float):
             super().__init__()
@@ -695,9 +841,16 @@ def make_model_classes(torch):
             self.ada = nn.Linear(cond, 6 * dim)
             self.ada.weight.data.zero_()
             self.ada.bias.data.zero_()
+            self.context_norm = WeightNorm(dim)
+            self.context_q = nn.Linear(dim, dim, bias=False)
+            self.context_kv = nn.Linear(dim, 2 * dim, bias=False)
+            self.context_proj = nn.Linear(dim, dim, bias=False)
+            self.context_gate = nn.Linear(cond, dim)
+            self.context_gate.weight.data.zero_()
+            self.context_gate.bias.data.zero_()
             self.dropout = dropout
 
-        def forward(self, x, rot, c, mask):
+        def forward(self, x, rot, c, mask, context=None, context_active=None):
             b, s, d = x.shape
             shift1, scale1, gate1, shift2, scale2, gate2 = self.ada(c)[:, None].chunk(6, dim=2)
             h = self.norm1(x) * (1 + scale1) + shift1
@@ -710,6 +863,25 @@ def make_model_classes(torch):
             att = F.scaled_dot_product_attention(q, k, v, attn_mask=mask)
             att = att.transpose(1, 2).reshape(b, s, d)
             x = x + gate1 * F.dropout(self.proj(att), self.dropout, self.training)
+            if context is not None:
+                # Cross-attention occurs in every block.  Base/unconditional
+                # rows carry an explicit zero activity bit, so the original
+                # uniform-flow path remains an exactly represented submodel.
+                q = self.context_q(self.context_norm(x)).view(
+                    b, s, self.heads, self.head_dim
+                ).transpose(1, 2)
+                kv = self.context_kv(context).view(
+                    b, context.shape[1], 2, self.heads, self.head_dim
+                )
+                k = kv[:, :, 0].transpose(1, 2)
+                v = kv[:, :, 1].transpose(1, 2)
+                cross = F.scaled_dot_product_attention(q, k, v)
+                cross = cross.transpose(1, 2).reshape(b, s, d)
+                cross = self.context_proj(cross)
+                cross = cross * torch.sigmoid(self.context_gate(c))[:, None, :]
+                if context_active is not None:
+                    cross = cross * context_active[:, None, None].to(cross.dtype)
+                x = x + F.dropout(cross, self.dropout, self.training)
             h = self.norm2(x) * (1 + scale2) + shift2
             x = x + gate2 * F.dropout(self.mlp(h), self.dropout, self.training)
             return x
@@ -720,6 +892,7 @@ def make_model_classes(torch):
             super().__init__()
             self.embed = nn.Embedding(vocab_size, dim)
             self.time = TimeEmbed(cond)
+            self.ranked_set = RankedSetEncoder(dim, heads)
             self.rotary = Rotary(dim // heads)
             self.blocks = nn.ModuleList(
                 [Block(dim, heads, cond, dropout) for _ in range(layers)]
@@ -732,13 +905,16 @@ def make_model_classes(torch):
             self.head.weight.data.zero_()
             self.head.bias.data.zero_()
 
-        def forward(self, x, t, mask):
+        def encode_ranked_set(self, support, ranks, mask):
+            return self.ranked_set(self.embed, support, ranks, mask)
+
+        def forward(self, x, t, mask, context=None, context_active=None):
             h = self.embed(x)
             c = F.silu(self.time(t))
             rot = self.rotary(x.shape[1], x.device, h.dtype)
             attn = mask[:, None, None, :]
             for block in self.blocks:
-                h = block(h, rot, c, attn)
+                h = block(h, rot, c, attn, context, context_active)
             shift, scale = self.ada_out(c)[:, None].chunk(2, dim=2)
             h = self.norm_out(h) * (1 + scale) + shift
             return self.head(h)
@@ -756,6 +932,55 @@ def time_weight(torch, t):
     """Reference loss weighting 1 / (1 - t^2), normalized to mean one."""
     w = 1.0 / (1.0 - t * t + 0.02)
     return w / w.mean()
+
+
+def sample_proxy_episodes(torch, proxy_rows, proxy_features, episode_batch: int,
+                          generator):
+    """Draw independent ranked supports and upper-tail targets for meta-training."""
+    n_rows = int(proxy_rows.shape[0])
+    total = META_SUPPORT + META_CANDIDATES
+    if n_rows < total or episode_batch <= 0:
+        return None
+    indices = torch.randint(
+        0, n_rows, (episode_batch, total), generator=generator
+    )
+    values = proxy_features[indices]
+    feature_dim = int(values.shape[-1])
+
+    # Each episode is a new task: sparse signed descriptor/substructure mixtures
+    # plus a pairwise interaction.  At least two coordinates are always active,
+    # and the model receives only the resulting support ranks, never these
+    # weights or proxy values.
+    weights = torch.randn((episode_batch, feature_dim), generator=generator)
+    sparse = torch.rand((episode_batch, feature_dim), generator=generator) < 0.16
+    weights = weights * sparse.float()
+    primary = torch.randint(0, feature_dim, (episode_batch,), generator=generator)
+    secondary = torch.randint(0, feature_dim, (episode_batch,), generator=generator)
+    rows = torch.arange(episode_batch)
+    signs = torch.where(
+        torch.rand(episode_batch, generator=generator) < 0.5,
+        torch.full((episode_batch,), -1.0),
+        torch.ones(episode_batch),
+    )
+    weights[rows, primary] += signs
+    weights[rows, secondary] -= 0.5 * signs
+    scores = torch.einsum("enf,ef->en", values, weights)
+    first = values.gather(
+        2, primary[:, None, None].expand(-1, total, 1)
+    ).squeeze(-1)
+    second = values.gather(
+        2, secondary[:, None, None].expand(-1, total, 1)
+    ).squeeze(-1)
+    scores = scores + 0.40 * signs[:, None] * first * second
+    scores = scores + 1e-4 * torch.randn(scores.shape, generator=generator)
+
+    support_scores = scores[:, :META_SUPPORT]
+    support_ranks = torch.argsort(
+        torch.argsort(support_scores, dim=1), dim=1
+    ).float() / max(1, META_SUPPORT - 1)
+    best = scores[:, META_SUPPORT:].argmax(dim=1) + META_SUPPORT
+    target_indices = indices[rows, best]
+    return proxy_rows[target_indices], proxy_rows[indices[:, :META_SUPPORT]], support_ranks
 
 
 # ---------------------------------------------------------------------------
@@ -816,6 +1041,13 @@ def run_prepare(args) -> int:
         rng = random.Random(seed + 1)
         lines = rng.sample(lines, max_rows)
 
+    # A bounded corpus-only slice supplies molecular support sets for synthetic
+    # descriptor/substructure tasks.  It is sampled before the main worker pass
+    # and is never exposed to an Objective Session or used as a proposal bank.
+    proxy_limit = META_CORPUS_ROWS if device == "cuda" else min(8000, META_CORPUS_ROWS)
+    proxy_rng = random.Random(seed + 23)
+    proxy_lines = proxy_rng.sample(lines, min(proxy_limit, len(lines)))
+
     cores = int(os.environ.get("HACO_CPU_CORES", "0") or 0)
     if cores <= 0:
         cores = min(8, os.cpu_count() or 1)
@@ -857,6 +1089,50 @@ def run_prepare(args) -> int:
     if data.shape[0] < 1000:
         raise RuntimeError("fragmentation produced too few sequences")
 
+    proxy_chunk = 750
+    proxy_jobs = [(i, proxy_lines[i * proxy_chunk:(i + 1) * proxy_chunk])
+                  for i in range((len(proxy_lines) + proxy_chunk - 1) // proxy_chunk)]
+    proxy_rows_parts: List[np.ndarray] = []
+    proxy_feature_parts: List[np.ndarray] = []
+
+    def accept_proxy_payload(payload: Tuple[bytes, bytes]) -> None:
+        row_bytes, feature_bytes = payload
+        rows = np.frombuffer(row_bytes, dtype=np.uint8).reshape(-1, BLOCK)
+        values = np.frombuffer(feature_bytes, dtype=np.float32).reshape(-1, META_PROXY_DIM)
+        if rows.shape[0] and rows.shape[0] == values.shape[0]:
+            proxy_rows_parts.append(rows.copy())
+            proxy_feature_parts.append(values.copy())
+
+    if workers > 1:
+        import multiprocessing as mp
+
+        ctx = mp.get_context("fork")
+        with ctx.Pool(workers, initializer=_worker_init,
+                      initargs=(vocab_tokens, seed)) as pool:
+            for payload in pool.imap(_worker_proxy_chunk, proxy_jobs, chunksize=1):
+                accept_proxy_payload(payload)
+    else:
+        _worker_init(vocab_tokens, seed)
+        for job in proxy_jobs:
+            accept_proxy_payload(_worker_proxy_chunk(job))
+    del proxy_lines, proxy_jobs
+    proxy_rows = np.concatenate(proxy_rows_parts, axis=0) \
+        if proxy_rows_parts else np.zeros((0, BLOCK), dtype=np.uint8)
+    proxy_features = np.concatenate(proxy_feature_parts, axis=0) \
+        if proxy_feature_parts else np.zeros((0, META_PROXY_DIM), dtype=np.float32)
+    del proxy_rows_parts, proxy_feature_parts
+    if proxy_features.shape[0]:
+        # Winsorized standardization prevents a random proxy from being dominated
+        # by molecular-weight outliers while retaining binary substructure axes.
+        lower = np.quantile(proxy_features, 0.01, axis=0)
+        upper = np.quantile(proxy_features, 0.99, axis=0)
+        proxy_features = np.clip(proxy_features, lower, upper)
+        mean = proxy_features.mean(axis=0)
+        scale = np.maximum(proxy_features.std(axis=0), 0.10)
+        proxy_features = ((proxy_features - mean) / scale).astype(np.float32)
+    log("prepare: proxy corpus %d molecules, %d coordinates (%.1fs)"
+        % (proxy_rows.shape[0], META_PROXY_DIM, time.time() - started))
+
     lengths = (data != PAD_ID).sum(axis=1)
     hist = np.bincount(lengths, minlength=BLOCK + 1).astype(np.int64)
 
@@ -892,6 +1168,10 @@ def run_prepare(args) -> int:
 
     data_t = torch.from_numpy(data)
     n_rows = data_t.shape[0]
+    proxy_rows_t = torch.from_numpy(proxy_rows)
+    proxy_features_t = torch.from_numpy(proxy_features)
+    meta_batch = min(META_EPISODE_BATCH, batch // 3) \
+        if proxy_rows_t.shape[0] >= META_SUPPORT + META_CANDIDATES else 0
     gen = torch.Generator().manual_seed(seed + 11)
     train_start = time.time()
     span = max(60.0, train_deadline - train_start)
@@ -899,12 +1179,42 @@ def run_prepare(args) -> int:
     model.train()
     step = 0
     running = 0.0
+    meta_episodes = 0
     while step < max_steps:
         now = time.time()
         if step % 25 == 0 and now > train_deadline:
             break
-        idx = torch.randint(0, n_rows, (batch,), generator=gen)
-        x1 = data_t[idx].long().to(dev)
+        episodes = sample_proxy_episodes(
+            torch, proxy_rows_t, proxy_features_t, meta_batch, gen
+        )
+        base_batch = batch - (meta_batch if episodes is not None else 0)
+        idx = torch.randint(0, n_rows, (base_batch,), generator=gen)
+        base_x1 = data_t[idx]
+        if episodes is not None:
+            target_x1, support_x, support_ranks = episodes
+            x1 = torch.cat([target_x1, base_x1], dim=0).long().to(dev)
+            support_x = support_x.long().to(dev)
+            support_ranks = support_ranks.to(dev)
+            support_mask = support_x != PAD_ID
+            support_width = max(
+                int(support_mask.sum(dim=2).max().item()), 8
+            )
+            support_x = support_x[:, :, :support_width].contiguous()
+            support_mask = support_mask[:, :, :support_width].contiguous()
+            context_active = torch.cat([
+                torch.ones(meta_batch, device=dev),
+                torch.zeros(base_batch, device=dev),
+            ])
+            sequence_weight = torch.cat([
+                torch.full((meta_batch,), META_SEQUENCE_WEIGHT, device=dev),
+                torch.ones(base_batch, device=dev),
+            ])
+            meta_episodes += meta_batch
+        else:
+            x1 = base_x1.long().to(dev)
+            support_x = support_ranks = support_mask = None
+            context_active = None
+            sequence_weight = torch.ones(base_batch, device=dev)
         token_mask = x1 != PAD_ID
         width = max(int(token_mask.sum(dim=1).max().item()), 8)
         x1 = x1[:, :width].contiguous()
@@ -923,12 +1233,26 @@ def run_prepare(args) -> int:
         for group in opt.param_groups:
             group["lr"] = lr
         with torch.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
-            logits = model(xt, t, token_mask)
+            context = None
+            if support_x is not None:
+                active_context = model.encode_ranked_set(
+                    support_x, support_ranks, support_mask
+                )
+                context = torch.cat([
+                    active_context,
+                    torch.zeros(
+                        (base_batch, CONTEXT_SLOTS, dim),
+                        device=dev, dtype=active_context.dtype,
+                    ),
+                ], dim=0)
+            logits = model(xt, t, token_mask, context, context_active)
         loss_tok = torch.nn.functional.cross_entropy(
             logits.float().transpose(1, 2), x1, reduction="none"
         )
         weight = time_weight(torch, t)
-        loss = (loss_tok * token_mask.float() * weight[:, None]).sum() / token_mask.sum()
+        weighted_mask = token_mask.float() * sequence_weight[:, None]
+        loss = (loss_tok * weighted_mask * weight[:, None]).sum() / \
+            weighted_mask.sum().clamp_min(1.0)
         opt.zero_grad(set_to_none=True)
         loss.backward()
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
@@ -940,7 +1264,8 @@ def run_prepare(args) -> int:
                 % (step, running / 500.0, lr, time.time() - started))
             running = 0.0
 
-    log("prepare: trained %d steps (%.1fs)" % (step, time.time() - started))
+    log("prepare: trained %d steps with %d proxy episodes (%.1fs)"
+        % (step, meta_episodes, time.time() - started))
 
     torch.save({k: v.cpu() for k, v in model.state_dict().items()},
                os.path.join(artifact, "model.pt"))
@@ -958,6 +1283,10 @@ def run_prepare(args) -> int:
                 "device": device,
                 "train_steps": step,
                 "train_rows": int(n_rows),
+                "meta_proxy_rows": int(proxy_rows.shape[0]),
+                "meta_proxy_dim": META_PROXY_DIM,
+                "meta_episodes": int(meta_episodes),
+                "context_slots": CONTEXT_SLOTS,
                 "seed": seed,
             },
             handle,
@@ -997,6 +1326,13 @@ class Optimizer:
         self.dev = None
         self.opt = None
         self.anchor = None
+        self.task_context = None
+        self.context_refreshes = 0
+        self.context_observations = 0
+        self.context_distinct_ranks = 0
+        self.context_norm = 0.0
+        self.context_specs_batch = 0
+        self.context_states_batch = 0
 
         cfg: Optional[Dict[str, Any]] = None
         try:
@@ -1136,6 +1472,69 @@ class Optimizer:
         counts = collections.Counter(scores)
         value, count = counts.most_common(1)[0]
         return value, count / len(scores)
+
+    def task_support_tensors(self):
+        """Current task-local scored set as one permutation-invariant support."""
+        if self.model is None or self.vocab is None or self.torch is None:
+            return None
+        usable = [obs for obs in self.observations if obs.encodings]
+        distinct = len({obs.score for obs in usable})
+        if len(usable) < 2 or distinct < 2:
+            return None
+        counts = collections.Counter(obs.score for obs in usable)
+        below: Dict[float, int] = {}
+        accumulated = 0
+        for value in sorted(counts):
+            below[value] = accumulated
+            accumulated += counts[value]
+        rows = [
+            obs.encodings[(self.round + index) % len(obs.encodings)]
+            for index, obs in enumerate(usable)
+        ]
+        width = max(8, min(self.block, max(len(row) for row in rows)))
+        torch = self.torch
+        support = torch.zeros((1, len(rows), width), dtype=torch.long)
+        ranks = torch.zeros((1, len(rows)), dtype=torch.float32)
+        total = float(len(rows))
+        for index, (obs, row) in enumerate(zip(usable, rows)):
+            segment = row[:width]
+            support[0, index, :len(segment)] = torch.tensor(
+                segment, dtype=torch.long
+            )
+            ranks[0, index] = (
+                below[obs.score] + 0.5 * counts[obs.score]
+            ) / total
+        support = support.to(self.dev)
+        ranks = ranks.to(self.dev)
+        return support, ranks, support != PAD_ID, len(rows), distinct
+
+    def refresh_task_context(self) -> None:
+        """Re-encode all scores after feedback and before every proposal batch."""
+        self.task_context = None
+        self.context_observations = 0
+        self.context_distinct_ranks = 0
+        self.context_norm = 0.0
+        payload = self.task_support_tensors()
+        if payload is None:
+            return
+        support, ranks, mask, n_support, distinct = payload
+        torch = self.torch
+        use_amp = self.dev.type == "cuda"
+        amp_dtype = torch.bfloat16 if use_amp else torch.float32
+        self.model.eval()
+        try:
+            with torch.no_grad(), torch.autocast(
+                    "cuda", dtype=amp_dtype, enabled=use_amp):
+                context = self.model.encode_ranked_set(support, ranks, mask)
+            if not bool(torch.isfinite(context).all()):
+                return
+            self.task_context = context.detach()
+            self.context_refreshes += 1
+            self.context_observations = n_support
+            self.context_distinct_ranks = distinct
+            self.context_norm = float(context.float().norm(dim=-1).mean().cpu())
+        except Exception as exc:             # pragma: no cover - degraded path
+            log("run: ranked-set context failed (%r); using unconditional flow" % (exc,))
 
     # -- elite / regime logic ---------------------------------------------
 
@@ -1646,6 +2045,12 @@ class Optimizer:
         t = t_start.clone()
         use_amp = dev.type == "cuda"
         amp_dtype = torch.bfloat16 if use_amp else torch.float32
+        context = None
+        context_active = None
+        if self.task_context is not None:
+            context = self.task_context.expand(b, -1, -1)
+            context_active = torch.ones(b, device=dev)
+            self.context_specs_batch += b
 
         # no_grad (not inference_mode): the rotary cache is populated here and is
         # reused by the fine-tuning forward, which needs ordinary autograd tensors.
@@ -1653,7 +2058,11 @@ class Optimizer:
         with torch.no_grad():
             for step in range(steps):
                 with torch.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
-                    logits = self.model(x, t, token_mask)
+                    logits = self.model(
+                        x, t, token_mask, context, context_active
+                    )
+                if context is not None:
+                    self.context_states_batch += b
                 logits = logits.float()
                 if step == steps - 1:
                     # These are the generator's probabilities for counterfactual
@@ -1833,6 +2242,12 @@ class Optimizer:
 
     def propose(self) -> List[str]:
         t_begin = time.monotonic()
+        # The complete scored set is re-encoded after every feedback update.
+        # This single context is then shared by every prior/elite/core trajectory
+        # in the batch; objective sessions never share it.
+        self.context_specs_batch = 0
+        self.context_states_batch = 0
+        self.refresh_task_context()
         regime, elites = self.regime()
         has_core = bool(elites) and regime in ("gated", "dense") and self.vocab is not None
         force_prior = (regime == "blind")
@@ -2082,6 +2497,8 @@ class Optimizer:
         for key in sibling_fields:
             self.cum[key] += int(st[key])
         self.cum["sibling_selected"] += int(sibling_selected)
+        self.cum["context_specs"] += int(self.context_specs_batch)
+        self.cum["context_states"] += int(self.context_states_batch)
         self.batch_index += 1
         # Keep the parent's adaptive flow-noise signal protected as well.  Local
         # collisions among appended siblings should not silently retune the next
@@ -2110,6 +2527,18 @@ class Optimizer:
             "mcs_available": bool(self._mcs_query is not None),
             "n_elites": len(elites),
             "degenerate_previous": bool(self.degenerate_last),
+            "ranked_set_context": {
+                "active": bool(self.task_context is not None),
+                "observations": int(self.context_observations),
+                "distinct_ranks": int(self.context_distinct_ranks),
+                "slots": CONTEXT_SLOTS,
+                "mean_norm": round(self.context_norm, 6),
+                "refreshes": int(self.context_refreshes),
+                "flow_specs": int(self.context_specs_batch),
+                "denoising_states": int(self.context_states_batch),
+                "cumulative_flow_specs": int(self.cum["context_specs"]),
+                "cumulative_denoising_states": int(self.cum["context_states"]),
+            },
             "near_duplicate": int(st["near_duplicate"]),
             "emitted_fallback": int(fb_emitted),
             "protected_pool": int(protected_pool),
@@ -2244,6 +2673,7 @@ class Optimizer:
         dev = self.dev
         use_amp = dev.type == "cuda"
         amp_dtype = torch.bfloat16 if use_amp else torch.float32
+        support_payload = self.task_support_tensors()
         self.model.train()
         losses = 0.0
         done = 0
@@ -2269,13 +2699,18 @@ class Optimizer:
                 if anchor_n:
                     x1[len(rows):] = anchor_rows[:, :width]
                 weights = torch.tensor(w + [lam] * anchor_n, dtype=torch.float32)
+                context_active = torch.tensor(
+                    [1.0] * len(rows) + [0.0] * anchor_n, dtype=torch.float32
+                )
                 x1 = x1.to(dev)
                 weights = weights.to(dev)
+                context_active = context_active.to(dev)
                 token_mask = x1 != PAD_ID
                 keep_any = token_mask.any(dim=1)
                 if not bool(keep_any.all()):
                     x1 = x1[keep_any]
                     weights = weights[keep_any]
+                    context_active = context_active[keep_any]
                     token_mask = token_mask[keep_any]
                 bb = int(x1.shape[0])
                 if bb == 0:
@@ -2288,7 +2723,16 @@ class Optimizer:
                 xt, _ = sample_path(torch, t, x0, x1)
                 xt = torch.where(token_mask, xt, torch.full_like(xt, PAD_ID))
                 with torch.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
-                    logits = self.model(xt, t, token_mask)
+                    context = None
+                    if support_payload is not None:
+                        support, ranks, support_mask, _n, _distinct = support_payload
+                        encoded = self.model.encode_ranked_set(
+                            support, ranks, support_mask
+                        )
+                        context = encoded.expand(bb, -1, -1)
+                    logits = self.model(
+                        xt, t, token_mask, context, context_active
+                    )
                 loss_tok = torch.nn.functional.cross_entropy(
                     logits.float().transpose(1, 2), x1, reduction="none")
                 tw = time_weight(torch, t)
@@ -2304,8 +2748,13 @@ class Optimizer:
         except Exception as exc:             # pragma: no cover - degraded path
             log("run: fine-tuning failed (%r); continuing with the frozen flow" % (exc,))
         self.model.eval()
+        self.task_context = None
         jlog({"event": "finetune", "batch": self.batch_index, "steps": done,
               "elites": len(weighted), "loss": round(losses / max(1, done), 4),
+              "ranked_set_conditioned": bool(support_payload is not None),
+              "context_observations": int(
+                  support_payload[3] if support_payload is not None else 0
+              ),
               "stagnation": self.stagnation})
 
 
