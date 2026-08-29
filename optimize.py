@@ -135,6 +135,9 @@ MAX_FALLBACK_PASSES = 4
 MAX_RECOMBINATIONS = 400
 PRESCREEN_POOL = 64             # broad flow pool ranked before ten oracle calls
 SIBLINGS_PER_STATE = 2          # bounded alternative terminal branches per endpoint
+SOURCE_MCMC_STEPS = 2           # acquisition-tempered source refreshes per chain
+SOURCE_MCMC_PROTECTED = 0.25    # exact prior chains retained in every guided pass
+SOURCE_MCMC_REFRESH = 0.25      # coordinates refreshed from their source prior
 GP_NOISE = 0.10                 # observation variance in standardized-score space
 GP_JITTER = 1e-6
 GP_FINGERPRINTS = ("ecfp", "fcfp", "rdk", "atom_pair", "torsion", "maccs")
@@ -1943,6 +1946,7 @@ class Optimizer:
 
         xn = self.np_rng.integers(self.vocab.first_content, V, size=(b, width),
                                   dtype=np.int64)
+        retainedn = np.zeros((b, width), dtype=bool)
         initn = np.zeros((b, width), dtype=np.int64)
         clampn = np.zeros((b, width), dtype=bool)
         maskn = np.zeros((b, width), dtype=bool)
@@ -1951,6 +1955,22 @@ class Optimizer:
         for i, spec in enumerate(specs):
             length = max(12, min(width, int(spec["length"])))
             maskn[i, :length] = True
+            saved_source = spec.get("_source_ids")
+            if saved_source is not None:
+                saved = np.asarray(saved_source[:length], dtype=np.int64)
+                xn[i, :len(saved)] = saved
+                saved_retained = np.asarray(
+                    spec.get("_source_retained", np.zeros(len(saved), dtype=bool)),
+                    dtype=bool,
+                )[:length]
+                retainedn[i, :len(saved_retained)] = saved_retained
+                prompt = spec.get("prompt")
+                if prompt:
+                    p = min(length, len(prompt))
+                    initn[i, :p] = np.asarray(prompt[:p], dtype=np.int64)
+                    clampn[i, :p] = True
+                tstartn[i] = min(0.92, float(retainedn[i, :length].sum()) / length)
+                continue
             n_data = 0
             data_ids = spec.get("data")
             if data_ids:
@@ -1958,6 +1978,7 @@ class Optimizer:
                 m = int(arr.shape[0])
                 keep = self.np_rng.random(m) < float(spec.get("keep_t", 0.0))
                 xn[i, :m] = np.where(keep, arr, xn[i, :m])
+                retainedn[i, :m] = keep
                 n_data += int(keep.sum())
             prompt = spec.get("prompt")
             if prompt:
@@ -1966,6 +1987,7 @@ class Optimizer:
                 xn[i, :p] = arr
                 initn[i, :p] = arr
                 clampn[i, :p] = True
+                retainedn[i, :p] = True
                 n_data += p
                 tail = spec.get("tail_data")
                 if tail:
@@ -1974,8 +1996,14 @@ class Optimizer:
                     if m > 0:
                         keep = self.np_rng.random(m) < float(spec.get("tail_keep", 0.5))
                         xn[i, p:p + m] = np.where(keep, seg, xn[i, p:p + m])
+                        retainedn[i, p:p + m] = keep
                         n_data += int(keep.sum())
             tstartn[i] = min(0.92, n_data / float(length))
+            # The categorical source is explicit state.  Subsequent acquisition
+            # MCMC refreshes coordinates from this same conditional source prior
+            # instead of changing or pseudo-training the flow model.
+            spec["_source_ids"] = xn[i, :length].copy()
+            spec["_source_retained"] = retainedn[i, :length].copy()
 
         xn = np.where(maskn, xn, PAD_ID)
         has_clamp = bool(clampn.any())
@@ -2033,6 +2061,110 @@ class Optimizer:
             log("run: terminal sibling enumeration failed (%r); using baseline pool" % (exc,))
             siblings = [[] for _ in range(len(rows))]
         return rows, siblings
+
+    def _refresh_source_specs(self, specs: Sequence[Dict[str, Any]]
+                              ) -> List[Dict[str, Any]]:
+        """Prior-reversible random-scan refresh of uniform-flow source state."""
+        proposals: List[Dict[str, Any]] = []
+        first = int(self.vocab.first_content)
+        for original in specs:
+            spec = dict(original)
+            current = np.asarray(original["_source_ids"], dtype=np.int64).copy()
+            retained = np.asarray(original["_source_retained"], dtype=bool).copy()
+            length = len(current)
+            refresh = self.np_rng.random(length) < SOURCE_MCMC_REFRESH
+            prompt = original.get("prompt") or []
+            refresh[:min(length, len(prompt))] = False
+            fresh = self.np_rng.integers(first, self.vocab.size, size=length,
+                                         dtype=np.int64)
+            fresh_retained = np.zeros(length, dtype=bool)
+            data = original.get("data")
+            if data:
+                m = min(length, len(data))
+                keep = self.np_rng.random(m) < float(original.get("keep_t", 0.0))
+                fresh[:m] = np.where(keep, np.asarray(data[:m], dtype=np.int64),
+                                     fresh[:m])
+                fresh_retained[:m] = keep
+            tail = original.get("tail_data")
+            if tail:
+                p = min(length, len(prompt))
+                m = min(length - p, len(tail))
+                keep = self.np_rng.random(m) < float(original.get("tail_keep", 0.5))
+                fresh[p:p + m] = np.where(
+                    keep, np.asarray(tail[:m], dtype=np.int64), fresh[p:p + m]
+                )
+                fresh_retained[p:p + m] = keep
+            current[refresh] = fresh[refresh]
+            retained[refresh] = fresh_retained[refresh]
+            spec["_source_ids"] = current
+            spec["_source_retained"] = retained
+            proposals.append(spec)
+        return proposals
+
+    def source_posterior_mcmc(self, specs: List[Dict[str, Any]], rows: np.ndarray,
+                              siblings: List[List[np.ndarray]], noise: float,
+                              temperature: float):
+        """Annealed EI Metropolis search over source randomness, not model weights.
+
+        A protected quarter of chains is returned bit-for-bit from the unguided
+        flow.  The remaining chains use a reversible coordinate refresh under
+        the same elite/core/prior source law; their endpoints are accepted with
+        the ensemble LogEI ratio and later enter the inherited k-DPP unchanged.
+        """
+        if len(rows) != len(specs) or len(specs) < 2 or len(self.observations) < 3:
+            return rows, siblings, specs, {"attempted": 0, "accepted": 0,
+                                           "protected": len(specs)}
+        protected = max(1, int(math.ceil(SOURCE_MCMC_PROTECTED * len(specs))))
+        guided_idx = list(range(protected, len(specs)))
+        current_rows = [row.copy() for row in rows]
+        current_siblings = [list(value) for value in siblings]
+        current_specs = [dict(value) for value in specs]
+        attempted = accepted = 0
+        for step in range(SOURCE_MCMC_STEPS):
+            proposed_specs = self._refresh_source_specs(
+                [current_specs[index] for index in guided_idx]
+            )
+            proposed_rows, proposed_siblings = self.generate(
+                proposed_specs, noise=noise, temperature=temperature
+            )
+            if len(proposed_rows) != len(guided_idx):
+                break
+            current_smiles = []
+            proposed_smiles = []
+            for local, index in enumerate(guided_idx):
+                current_smiles.append(decode_sequence(
+                    [int(v) for v in current_rows[index] if int(v) != PAD_ID],
+                    self.vocab,
+                ))
+                proposed_smiles.append(decode_sequence(
+                    [int(v) for v in proposed_rows[local] if int(v) != PAD_ID],
+                    self.vocab,
+                ))
+            valid = [smi for smi in current_smiles + proposed_smiles
+                     if smi is not None]
+            if not valid:
+                continue
+            logei, _logpi, _cov = self.gp_global_logei(valid)
+            if logei is None:
+                break
+            scores: Dict[str, float] = {}
+            for smi, value in zip(valid, logei):
+                scores[smi] = float(value)
+            beta = float(step + 1) / SOURCE_MCMC_STEPS
+            for local, index in enumerate(guided_idx):
+                attempted += 1
+                old = scores.get(current_smiles[local], -math.inf)
+                new = scores.get(proposed_smiles[local], -math.inf)
+                if math.isfinite(new) and (not math.isfinite(old)
+                        or math.log(max(self.np_rng.random(), 1e-300))
+                        < min(0.0, beta * (new - old))):
+                    current_rows[index] = proposed_rows[local].copy()
+                    current_siblings[index] = list(proposed_siblings[local])
+                    current_specs[index] = proposed_specs[local]
+                    accepted += 1
+        return (np.asarray(current_rows, dtype=np.int64), current_siblings,
+                current_specs, {"attempted": attempted, "accepted": accepted,
+                                "protected": protected})
 
     def _terminal_sibling_rows(self, rows: np.ndarray, logits: np.ndarray,
                                immutable: Optional[np.ndarray] = None
@@ -2285,6 +2417,7 @@ class Optimizer:
 
         noise = 0.3 + 0.5 * min(1.0, self.dup_rate)
         passes = 0
+        source_mcmc = collections.Counter()
         for _ in range(MAX_PRIMARY_PASSES):
             if len(pool) >= PRESCREEN_POOL:
                 break
@@ -2294,6 +2427,13 @@ class Optimizer:
             rows, terminal_siblings = self.generate(
                 specs, noise=1.0 if force_prior else noise, temperature=1.0
             )
+            if not force_prior and len(rows):
+                rows, terminal_siblings, specs, mcmc_stats = \
+                    self.source_posterior_mcmc(
+                        specs, rows, terminal_siblings, noise=noise,
+                        temperature=1.0,
+                    )
+                source_mcmc.update(mcmc_stats)
             st["sibling_enumerated"] += sum(len(value) for value in terminal_siblings)
             passes += 1
             if len(rows) == 0:
@@ -2444,6 +2584,9 @@ class Optimizer:
             "t_window": [round(v, 3) for v in self.t_window()],
             "flow_steps": self.flow_steps(),
             "primary_passes": passes,
+            "source_mcmc_attempted": int(source_mcmc["attempted"]),
+            "source_mcmc_accepted": int(source_mcmc["accepted"]),
+            "source_mcmc_protected": int(source_mcmc["protected"]),
             "fallback_passes": fb_passes,
             "recombinations": int(recombinations),
             "core_specs": int(st["core_specs"]),
