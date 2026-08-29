@@ -59,9 +59,12 @@ Method (InVirtuoGen family, arXiv:2509.26405 / github.com/invirtuolabs/InVirtuoG
   chance of improvement makes them credible incumbent improvers (with an
   explicit top-LogEI fill when fewer than ten qualify).  A quality-conditioned
   fixed-cardinality DPP over the likelihood-weighted posterior covariance then
-  selects all ten calls jointly.  Thus the flow remains the proposal generator
-  while score feedback directly decides which of its generated molecules are
-  evaluated.
+  selects all ten calls jointly.  Its globally highest-LogEI credible member is
+  always included, and the remaining nine are drawn from the exact
+  Schur-complement conditional DPP, preserving posterior diversity around one
+  guaranteed strongest model-backed challenge.  Thus the flow remains the
+  proposal generator while score feedback directly decides which of its
+  generated molecules are evaluated.
 * Fallback .......... if the flow cannot fill a batch, the bounded fallback is
   prior sampling from the same flow at a raised temperature; the last resort is
   attachment-typed recombination of fragments taken from the scored molecules,
@@ -308,6 +311,38 @@ def sample_fixed_k_dpp(kernel: np.ndarray, k: int,
         except np.linalg.LinAlgError:
             return None
     return selected if len(selected) == k and len(set(selected)) == k else None
+
+
+def condition_l_ensemble_on_item(kernel: np.ndarray, anchor: int
+                                 ) -> Optional[Tuple[np.ndarray, np.ndarray]]:
+    """Return the exact L-ensemble kernel conditional on ``anchor`` inclusion.
+
+    For every remaining set S, the block determinant identity gives
+    ``det(L[{a} union S]) = L[a,a] * det(L_S - L_Sa L_aS / L[a,a])``.
+    Consequently a fixed-size DPP conditioned on including ``a`` is sampled by
+    drawing one fewer item from this Schur-complement L-ensemble.  Returning the
+    remaining original indices alongside the kernel keeps the mapping explicit.
+    """
+    matrix = np.asarray(kernel, dtype=np.float64)
+    n = int(matrix.shape[0])
+    if matrix.shape != (n, n) or anchor < 0 or anchor >= n:
+        return None
+    matrix = 0.5 * (matrix + matrix.T)
+    pivot = float(matrix[anchor, anchor])
+    if not math.isfinite(pivot) or pivot <= 1e-15:
+        return None
+    remaining = np.asarray(
+        [index for index in range(n) if index != anchor], dtype=np.int64
+    )
+    cross = matrix[remaining, anchor]
+    conditional = (
+        matrix[np.ix_(remaining, remaining)]
+        - np.outer(cross, cross) / pivot
+    )
+    conditional = 0.5 * (conditional + conditional.T)
+    if not np.all(np.isfinite(conditional)):
+        return None
+    return remaining, conditional
 
 
 def greedy_dpp_fill(kernel: np.ndarray, k: int,
@@ -1642,7 +1677,7 @@ class Optimizer:
         return logei, logpi, covariance
 
     def prescreen(self, pool: Sequence[str]) -> List[int]:
-        """Select ten jointly with a credible-set, quality-weighted k-DPP."""
+        """Anchor top LogEI, then select nine from its conditional k-DPP."""
         self.gp_selector_stats = {
             "gp_logei_range": [0.0, 0.0],
             "gp_logei_quantiles": [0.0, 0.0, 0.0, 0.0, 0.0],
@@ -1652,8 +1687,11 @@ class Optimizer:
             "credible_fallback_added": 0,
             "dpp_method": "pool_all",
             "dpp_covariance_rank": 0,
+            "dpp_conditional_rank": 0,
             "dpp_covariance_diag_range": [0.0, 0.0],
             "dpp_quality_range": [0.0, 0.0],
+            "dpp_anchor_logei_rank": None,
+            "dpp_anchor_included": False,
             "dpp_selected_logdet": None,
             "dpp_selected_mean_abs_correlation": 0.0,
             "dpp_selected_max_abs_correlation": 0.0,
@@ -1721,22 +1759,61 @@ class Optimizer:
         except np.linalg.LinAlgError:
             kernel_rank = 0
 
-        local_selected = sample_fixed_k_dpp(
-            kernel, BATCH_SIZE, self.dpp_rng
-        )
-        method = "seeded_exact_k_dpp"
-        if local_selected is None:
-            local_quality_order = np.lexsort((
-                np.arange(len(feasible), dtype=np.int64), -feasible_logei
-            ))
-            local_selected = greedy_dpp_fill(
-                kernel, BATCH_SIZE, local_quality_order
+        # Stable feasible ordering already follows global LogEI rank.  Anchor
+        # its strongest member, then use the exact L-ensemble Schur complement
+        # so the other nine retain the parent's conditional covariance-volume
+        # distribution rather than being selected by an unrelated diversity
+        # heuristic.
+        anchor_local = int(np.argmax(feasible_logei))
+        conditioned = condition_l_ensemble_on_item(kernel, anchor_local)
+        conditional_rank = 0
+        local_selected: Optional[List[int]] = None
+        method = "seeded_exact_top_logei_conditional_k_dpp"
+        if conditioned is not None:
+            remaining, conditional_kernel = conditioned
+            try:
+                conditional_values = np.linalg.eigvalsh(conditional_kernel)
+                conditional_maximum = max(0.0, float(conditional_values[-1]))
+                conditional_rank = int(np.sum(
+                    conditional_values
+                    > max(np.finfo(np.float64).eps,
+                          DPP_EIGEN_TOL * conditional_maximum)
+                )) if conditional_maximum > 0.0 else 0
+            except np.linalg.LinAlgError:
+                conditional_rank = 0
+            conditional_selected = sample_fixed_k_dpp(
+                conditional_kernel, BATCH_SIZE - 1, self.dpp_rng
             )
-            method = "deterministic_dpp_top_logei_fallback"
+            if conditional_selected is not None:
+                local_selected = [anchor_local] + [
+                    int(remaining[value]) for value in conditional_selected
+                ]
+            else:
+                remaining_logei = feasible_logei[remaining]
+                remaining_quality_order = np.lexsort((
+                    np.arange(len(remaining), dtype=np.int64),
+                    -remaining_logei,
+                ))
+                conditional_selected = greedy_dpp_fill(
+                    conditional_kernel, BATCH_SIZE - 1,
+                    remaining_quality_order,
+                )
+                local_selected = [anchor_local] + [
+                    int(remaining[value]) for value in conditional_selected
+                ]
+                method = "anchored_conditional_dpp_top_logei_fallback"
+        if local_selected is None:
+            remaining = [index for index in range(len(feasible))
+                         if index != anchor_local]
+            local_selected = [anchor_local] + remaining[:BATCH_SIZE - 1]
+            method = "anchored_degenerate_pivot_top_logei_fallback"
         if len(local_selected) != BATCH_SIZE \
-                or len(set(local_selected)) != BATCH_SIZE:
-            local_selected = list(range(min(BATCH_SIZE, len(feasible))))
-            method = "top_logei_cardinality_fallback"
+                or len(set(local_selected)) != BATCH_SIZE \
+                or anchor_local not in local_selected:
+            remaining = [index for index in range(len(feasible))
+                         if index != anchor_local]
+            local_selected = [anchor_local] + remaining[:BATCH_SIZE - 1]
+            method = "anchored_top_logei_cardinality_fallback"
         selected = [int(feasible[value]) for value in local_selected]
 
         selected_covariance = feasible_covariance[np.ix_(local_selected,
@@ -1761,9 +1838,12 @@ class Optimizer:
             "credible_fallback_added": int(fallback_added),
             "dpp_method": method,
             "dpp_covariance_rank": int(kernel_rank),
+            "dpp_conditional_rank": int(conditional_rank),
             "dpp_covariance_diag_range": [float(diagonal.min()),
                                            float(diagonal.max())],
             "dpp_quality_range": [float(quality.min()), float(quality.max())],
+            "dpp_anchor_logei_rank": int(rank[int(feasible[anchor_local])]),
+            "dpp_anchor_included": bool(anchor_local in local_selected),
             "dpp_selected_logdet": float(logdet)
             if sign > 0.0 and math.isfinite(float(logdet)) else None,
             "dpp_selected_mean_abs_correlation": float(off_diagonal.mean())
