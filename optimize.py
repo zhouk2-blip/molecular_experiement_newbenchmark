@@ -22,9 +22,11 @@ Method (InVirtuoGen family, arXiv:2509.26405 / github.com/invirtuolabs/InVirtuoG
   (the fraction of positions still holding source noise stays ``1 - t``), so a
   partially re-noised elite is a genuine ``x_t`` of that elite, and the final
   step re-refines every position at once.
-* Proposal .......... each candidate is produced by partially RE-NOISING an
-  already-scored elite back to flow time ``t`` and then re-refining ALL token
-  positions simultaneously.  ``t`` is the continuous, scale-free
+* Proposal .......... evaluated molecules form a persistent rooted search tree.
+  A progressive-widening Bayes-UCB policy chooses the scored node expanded by
+  each non-prior oracle slot, and each candidate is produced by partially
+  RE-NOISING that exact node back to flow time ``t`` and then re-refining ALL
+  token positions simultaneously.  ``t`` is the continuous, scale-free
   exploration-radius dial (small ``t`` -> de novo, large ``t`` -> tight analog);
   it replaces every absolute score threshold.  A second proposal channel is
   TOPOLOGY-AWARE core-constrained conditioning: the clamp is a *connected*
@@ -39,8 +41,13 @@ Method (InVirtuoGen family, arXiv:2509.26405 / github.com/invirtuolabs/InVirtuoG
   labeled observations before it enters the batch, and candidates that lost the
   core are deferred rather than discarded.  A third channel draws
   unconditionally from the prior with corpus length diversity.
-* Feedback .......... after every accepted batch the flow denoiser is fine-tuned
-  with scale-free quantile-rank advantages (no raw score magnitude, no absolute
+* Feedback .......... every evaluated flow child remains attached to the scored
+  node that generated it.  Parent-to-child ordinal-rank wins/credit and new-
+  incumbent events are back-propagated through all ancestors; these scale-free
+  statistics drive later progressive-widening allocation without raw-score
+  rewards, source counters, local experts, or local models.  After every
+  accepted batch the shared flow denoiser is still fine-tuned with scale-free
+  quantile-rank advantages (no raw score magnitude, no absolute
   epsilon) plus an unlabeled-corpus anchor term that keeps the generator on the
   drug-like manifold.  A tie-fraction guard zeroes the advantage of every label
   that is bit-identical to the modal label of a tie-saturated batch and, when
@@ -55,10 +62,12 @@ Method (InVirtuoGen family, arXiv:2509.26405 / github.com/invirtuolabs/InVirtuoG
   and paired attachment tokens never change, so the appended one-hop siblings
   are alternative terminal outcomes of the same costly trajectory rather than
   new anchors or surrogate-steered paths.  The unchanged ensemble computes
-  uncertainty-aware expected improvement over the expanded union and greedily
-  local-penalizes similar choices before selecting the ten molecules that consume
-  oracle calls.  Thus the flow remains the proposal generator while score
-  feedback directly decides which of its generated molecules are evaluated.
+  uncertainty-aware expected improvement within each allocated leaf pool.  The
+  tree policy fixes how many oracle slots each lineage receives; the unchanged
+  six-GP critic chooses only among flow outcomes for that leaf and therefore
+  cannot flatten the batch back into a global elite mixture.  Thus the flow
+  remains the proposal generator while ancestry-aware score feedback directly
+  decides which multi-step paths receive later oracle calls.
 * Fallback .......... if the flow cannot fill a batch, the bounded fallback is
   prior sampling from the same flow at a raised temperature; the last resort is
   attachment-typed recombination of fragments taken from the scored molecules,
@@ -69,11 +78,11 @@ Generation accounting: ``raw_generated`` counts every candidate that entered the
 local validation funnel and equals ``local_invalid + within_batch_duplicate +
 previously_seen + prescreened_out + emitted`` exactly.  Valid candidates not
 selected by the GP acquisition are ``prescreened_out``.  Sequences produced by
-a sampling pass after the pool was full, and core-losing constrained candidates
-that the pool never needed, never enter the funnel and are ``screened_out``, with
-``total_generated = raw_generated + screened_out``; the per-batch ``core_specs``
-/ ``core_kept`` / ``core_rejected`` / ``core_deferred_used`` fields keep the
-constrained channel's conversion rate directly readable.
+core-losing constrained allocations that already have a core-preserving outcome
+never enter the funnel and are ``screened_out``, with ``total_generated =
+raw_generated + screened_out``; the per-batch ``core_specs`` / ``core_kept`` /
+``core_rejected`` / ``core_deferred_used`` fields keep the constrained channel's
+conversion rate directly readable.
 Terminal branches obey the same ledger: every enumerated sibling is either
 ``sibling_raw`` (entered canonical validation) or ``sibling_screened`` (its
 protected baseline was unusable/unneeded or its inherited core was lost), and
@@ -131,6 +140,9 @@ MAX_FALLBACK_PASSES = 4
 MAX_RECOMBINATIONS = 400
 PRESCREEN_POOL = 64             # broad flow pool ranked before ten oracle calls
 SIBLINGS_PER_STATE = 2          # bounded alternative terminal branches per endpoint
+TREE_POOL_PER_SLOT = 6          # flow endpoints exposed to within-leaf GP scoring
+TREE_PW_SCALE = 1.5             # children <= scale * (backprops + 1)^alpha
+TREE_PW_ALPHA = 0.55
 GP_NOISE = 0.10                 # observation variance in standardized-score space
 GP_JITTER = 1e-6
 GP_FINGERPRINTS = ("ecfp", "fcfp", "rdk", "atom_pair", "torsion", "maccs")
@@ -972,13 +984,31 @@ def run_prepare(args) -> int:
 
 
 class Observation:
-    __slots__ = ("smiles", "score", "encodings", "frag_keys")
+    __slots__ = (
+        "smiles", "score", "encodings", "frag_keys", "parent", "children",
+        "depth", "tree_order", "tree_trials", "tree_rank_wins",
+        "tree_rank_credit", "tree_incumbents", "origin",
+    )
 
-    def __init__(self, smiles: str, score: float):
+    def __init__(self, smiles: str, score: float, tree_order: int,
+                 origin: str = "initial"):
         self.smiles = smiles
         self.score = score
         self.encodings: List[List[int]] = []
         self.frag_keys: List[Tuple[str, int, int]] = []
+        self.parent: Optional[Observation] = None
+        self.children: List[Observation] = []
+        self.depth = 0
+        self.tree_order = tree_order
+        # These are shared-branch outcomes, not local raw-score rewards.  A
+        # child's scale-free edge outcome is accumulated on the child and every
+        # ancestor, so one productive multi-step path informs all branch points
+        # that made the path reachable.
+        self.tree_trials = 0
+        self.tree_rank_wins = 0.0
+        self.tree_rank_credit = 0.0
+        self.tree_incumbents = 0
+        self.origin = origin
 
 
 class Optimizer:
@@ -1056,6 +1086,11 @@ class Optimizer:
 
         self.observations: List[Observation] = []
         self.by_smiles: Dict[str, Observation] = {}
+        self.tree_roots: List[Observation] = []
+        self.pending_ancestry: Dict[str, Dict[str, Any]] = {}
+        self.tree_backprops = 0
+        self.tree_rank_backprops = 0.0
+        self.tree_incumbent_backprops = 0
         self.seen: set = set()
         self.round = 0
         self.total_rounds = 29
@@ -1105,11 +1140,13 @@ class Optimizer:
 
     # -- observation bookkeeping ------------------------------------------
 
-    def add_observation(self, smiles: str, score: float) -> Observation:
+    def add_observation(self, smiles: str, score: float,
+                        parent_smiles: Optional[str] = None,
+                        origin: str = "initial") -> Observation:
         obs = self.by_smiles.get(smiles)
         if obs is not None:
             return obs
-        obs = Observation(smiles, float(score))
+        obs = Observation(smiles, float(score), len(self.observations), origin)
         stable = int(hashlib.md5(smiles.encode("utf-8")).hexdigest()[:8], 16)
         det = random.Random(stable)
         frags = fragment_smiles(smiles, det)
@@ -1123,6 +1160,13 @@ class Optimizer:
                     obs.encodings.append(ids)
         self.observations.append(obs)
         self.by_smiles[smiles] = obs
+        parent = self.by_smiles.get(parent_smiles) if parent_smiles else None
+        if parent is not None and parent is not obs:
+            obs.parent = parent
+            obs.depth = parent.depth + 1
+            parent.children.append(obs)
+        else:
+            self.tree_roots.append(obs)
         self.seen.add(smiles)
         return obs
 
@@ -1166,6 +1210,129 @@ class Optimizer:
             if draw <= acc:
                 return obs
         return elites[-1]
+
+    # -- persistent evaluated-root tree ---------------------------------
+
+    @staticmethod
+    def rank_fraction(score: float, values: Sequence[float]) -> float:
+        """Mid-rank in ``values``; invariant to every monotone score transform."""
+        if not values:
+            return 0.5
+        below = sum(value < score for value in values)
+        equal = sum(value == score for value in values)
+        return (below + 0.5 * equal) / len(values)
+
+    def backpropagate_tree(self, child: Observation,
+                           new_incumbent: bool) -> Tuple[float, float, int]:
+        """Back-propagate one evaluated edge through its complete ancestry.
+
+        The tree never sees a raw score difference.  A non-root edge receives a
+        Bernoulli parent-rank win and an ordinal mid-rank displacement.  A prior
+        root is compared with the task-local history median in rank space so it
+        can compete for later expansion without inventing a parent.  The same
+        outcome is accumulated on the child and every ancestor, which is the
+        shared-branch credit required for genuinely multi-step search.
+        """
+        values = self.scores()
+        child_rank = self.rank_fraction(child.score, values)
+        if child.parent is not None:
+            parent_rank = self.rank_fraction(child.parent.score, values)
+            if child.score > child.parent.score:
+                rank_win = 1.0
+            elif child.score < child.parent.score:
+                rank_win = 0.0
+            else:
+                rank_win = 0.5
+        else:
+            parent_rank = 0.5
+            if child_rank > parent_rank:
+                rank_win = 1.0
+            elif child_rank < parent_rank:
+                rank_win = 0.0
+            else:
+                rank_win = 0.5
+        rank_credit = max(-1.0, min(1.0, child_rank - parent_rank))
+
+        depth = 0
+        node: Optional[Observation] = child
+        while node is not None:
+            node.tree_trials += 1
+            node.tree_rank_wins += rank_win
+            node.tree_rank_credit += rank_credit
+            node.tree_incumbents += int(new_incumbent)
+            node = node.parent
+            depth += 1
+        self.tree_backprops += depth
+        self.tree_rank_backprops += rank_credit * depth
+        self.tree_incumbent_backprops += int(new_incumbent) * depth
+        return rank_win, rank_credit, depth
+
+    @staticmethod
+    def beta_upper(successes: float, trials: int, alpha: float, beta: float,
+                   z: float) -> float:
+        """Normal approximation to a beta-posterior upper credible value."""
+        successes = max(0.0, min(float(trials), float(successes)))
+        a = alpha + successes
+        b = beta + max(0.0, trials - successes)
+        total = a + b
+        mean = a / total
+        variance = (a * b) / (total * total * (total + 1.0))
+        return min(1.0, mean + z * math.sqrt(max(0.0, variance)))
+
+    def tree_value(self, node: Observation) -> float:
+        """Bayes-UCB value from rank and extreme-success posteriors only."""
+        trials = node.tree_trials
+        rank_upper = self.beta_upper(node.tree_rank_wins, trials, 1.0, 1.0, 1.35)
+        # Extreme improvements are rare.  The sparse beta prior prevents one
+        # early miss from killing a lineage while letting repeated incumbent
+        # successes dominate as evidence accumulates.
+        extreme_upper = self.beta_upper(
+            float(node.tree_incumbents), trials, 0.35, 4.65, 2.0
+        )
+        mean_credit = node.tree_rank_credit / max(1, trials)
+        ordinal_credit = 0.5 + 0.5 * max(-1.0, min(1.0, mean_credit))
+        return 0.50 * rank_upper + 0.40 * extreme_upper + 0.10 * ordinal_credit
+
+    @staticmethod
+    def progressive_width(node: Observation) -> int:
+        return max(1, int(TREE_PW_SCALE *
+                          ((node.tree_trials + 1) ** TREE_PW_ALPHA)))
+
+    def _expandable_descendant(self, node: Observation,
+                               reserved: Dict[str, int]) -> Optional[Observation]:
+        """Follow Bayes-UCB branches until progressive widening permits a child."""
+        pending = int(reserved.get(node.smiles, 0))
+        if (node.encodings and
+                len(node.children) + pending < self.progressive_width(node)):
+            return node
+        children = sorted(
+            node.children,
+            key=lambda child: (self.tree_value(child), -child.tree_order),
+            reverse=True,
+        )
+        for child in children:
+            candidate = self._expandable_descendant(child, reserved)
+            if candidate is not None:
+                return candidate
+        return None
+
+    def select_tree_leaf(self, reserved: Dict[str, int]) -> Optional[Observation]:
+        """Select one evaluated node for a batch slot under tree widening."""
+        roots = sorted(
+            self.tree_roots,
+            key=lambda root: (self.tree_value(root), -root.tree_order),
+            reverse=True,
+        )
+        for root in roots:
+            selected = self._expandable_descendant(root, reserved)
+            if selected is not None:
+                return selected
+        # This is a bounded degraded case (for example, all encodings failed).
+        # It preserves construction progress without changing any tree credit.
+        usable = [obs for obs in self.observations if obs.encodings]
+        if not usable:
+            return None
+        return max(usable, key=lambda obs: (self.tree_value(obs), -obs.tree_order))
 
     def generic_key(self, frag: str) -> Optional[str]:
         if frag not in self.generic_cache:
@@ -1783,51 +1950,119 @@ class Optimizer:
         total = sum(base.values())
         return {k: v / total for k, v in base.items()}
 
-    def make_specs(self, n: int, regime: str, elites: List[Observation],
-                   has_core: bool, force_prior: bool) -> List[Dict[str, Any]]:
-        specs: List[Dict[str, Any]] = []
-        lo, hi = self.t_window()
-        lengths = self.sample_length(n)
-        if force_prior or regime == "blind" or not elites:
-            for i in range(n):
-                specs.append({"length": int(lengths[i]), "source": "prior"})
-            return specs
+    def batch_channels(self, regime: str, has_core: bool) -> List[str]:
+        """Retain the inherited source mixture without learning source rewards.
+
+        Converting the mixture to an exact ten-slot quota prevents correlated
+        candidates from masquerading as independent source successes.  Only the
+        evaluated-node tree is adaptive; source coverage itself remains the
+        parent's task-agnostic prior/core/renoise policy.
+        """
         weights = self.mixture(regime, has_core)
-        keys = list(weights.keys())
-        probs = [weights[k] for k in keys]
-        for i in range(n):
-            source = self.rng.choices(keys, weights=probs, k=1)[0]
-            if source == "prior":
-                specs.append({"length": int(lengths[i]), "source": "prior"})
-                continue
-            if source == "constrained":
-                con = self.core_constraint(elites)
-                if con is not None:
-                    prompt = con["prompt"]
-                    tail = con["tail"] or []
-                    room = len(prompt) + len(tail) + self.rng.randint(-2, 10)
-                    length = min(self.block, max(room, len(prompt) + 8))
-                    spec: Dict[str, Any] = {"length": length, "prompt": prompt,
-                                            "source": "constrained",
-                                            "core_query": con["query"],
-                                            "core_kind": con["kind"]}
-                    if tail:
-                        spec["tail_data"] = tail
-                        spec["tail_keep"] = lo + (hi - lo) * self.rng.random()
-                    specs.append(spec)
-                    continue
-            parent = self.pick_parent(elites)
+        order = [key for key in ("renoise", "constrained", "prior")
+                 if key in weights]
+        exact = {key: BATCH_SIZE * weights[key] for key in order}
+        counts = {key: int(math.floor(exact[key])) for key in order}
+        remaining = BATCH_SIZE - sum(counts.values())
+        remainder_order = sorted(
+            order,
+            key=lambda key: (exact[key] - counts[key], -order.index(key)),
+            reverse=True,
+        )
+        for key in remainder_order[:remaining]:
+            counts[key] += 1
+        channels: List[str] = []
+        for key in order:
+            channels.extend([key] * counts[key])
+        self.rng.shuffle(channels)
+        return channels
+
+    def tree_allocations(self, regime: str, elites: List[Observation],
+                         has_core: bool) -> List[Dict[str, Any]]:
+        """Use progressive widening to assign the ten fixed oracle slots."""
+        channels = self.batch_channels(regime, has_core)
+        reserved: Dict[str, int] = {}
+        allocations: List[Dict[str, Any]] = []
+        for index, requested in enumerate(channels):
+            parent = None if requested == "prior" else self.select_tree_leaf(reserved)
+            source = requested
+            if parent is None:
+                source = "prior"
+            else:
+                reserved[parent.smiles] = reserved.get(parent.smiles, 0) + 1
+            allocations.append({
+                "allocation": index,
+                "requested_source": requested,
+                "source": source,
+                "parent": parent,
+            })
+        return allocations
+
+    def allocation_specs(self, allocation: Dict[str, Any],
+                         elites: List[Observation], n: int,
+                         fallback: bool = False) -> List[Dict[str, Any]]:
+        """Build one leaf-local pool from the shared uniform-flow model."""
+        index = int(allocation["allocation"])
+        parent: Optional[Observation] = allocation.get("parent")
+        source = "fallback" if fallback else allocation.get("source", "prior")
+        lengths = self.sample_length(n)
+        lo, hi = self.t_window()
+        base: Dict[str, Any] = {
+            "allocation": index,
+            # An unconditional prior fallback is a new root, never a fictitious
+            # child of the leaf whose local decode happened to fail.
+            "tree_parent": (parent.smiles
+                            if parent is not None and not fallback else None),
+        }
+        if source in ("prior", "fallback") or parent is None:
+            return [dict(base, length=int(lengths[i]), source=source)
+                    for i in range(n)]
+
+        constraint = None
+        if source == "constrained":
+            for _ in range(3):
+                constraint = self._core_from_donor(elites, parent)
+                if constraint is not None:
+                    break
+        if constraint is not None:
+            prompt = constraint["prompt"]
+            tail = constraint["tail"] or []
+            specs: List[Dict[str, Any]] = []
+            for _ in range(n):
+                room = len(prompt) + len(tail) + self.rng.randint(-2, 10)
+                length = min(self.block, max(room, len(prompt) + 8))
+                spec = dict(
+                    base,
+                    length=length,
+                    prompt=prompt,
+                    source="constrained",
+                    core_query=constraint["query"],
+                    core_kind=constraint["kind"],
+                )
+                if tail:
+                    spec["tail_data"] = tail
+                    spec["tail_keep"] = lo + (hi - lo) * self.rng.random()
+                specs.append(spec)
+            return specs
+
+        # A donor without an isolatable core still expands the selected scored
+        # node; it never silently switches to another elite or a source expert.
+        specs = []
+        for _ in range(n):
             ids = self.rng.choice(parent.encodings)
-            t_keep = lo + (hi - lo) * self.rng.random()
             jitter = self.rng.randint(-6, 6)
-            length = max(12, min(self.block, len(ids) + jitter))
-            specs.append({"length": length, "data": ids, "keep_t": t_keep,
-                          "source": "renoise"})
+            specs.append(dict(
+                base,
+                length=max(12, min(self.block, len(ids) + jitter)),
+                data=ids,
+                keep_t=lo + (hi - lo) * self.rng.random(),
+                source="renoise",
+            ))
         return specs
 
-    def prior_specs(self, n: int) -> List[Dict[str, Any]]:
-        lengths = self.sample_length(n)
-        return [{"length": int(lengths[i]), "source": "fallback"} for i in range(n)]
+    def prior_specs(self, n: int, allocation: int = 0) -> List[Dict[str, Any]]:
+        holder = {"allocation": allocation, "parent": None, "source": "prior"}
+        return self.allocation_specs(holder, [], n, fallback=True)
 
     # -- batch assembly ----------------------------------------------------
 
@@ -1835,35 +2070,50 @@ class Optimizer:
         t_begin = time.monotonic()
         regime, elites = self.regime()
         has_core = bool(elites) and regime in ("gated", "dense") and self.vocab is not None
-        force_prior = (regime == "blind")
+        allocations = self.tree_allocations(regime, elites, has_core)
+        self.pending_ancestry = {}
 
         st: collections.Counter = collections.Counter()
         pool: List[str] = []
         pool_sources: List[str] = []
+        pool_allocations: List[int] = []
+        pool_parents: List[Optional[str]] = []
         pool_set: set = set()
         pool_fps: List[Any] = []
+        allocation_indices: Dict[int, List[int]] = {
+            int(allocation["allocation"]): [] for allocation in allocations
+        }
         sibling_queue: List[Tuple[np.ndarray, Dict[str, Any], str]] = []
         kinds: collections.Counter = collections.Counter()
-        # candidates from the constrained channel that lost the clamped core are
-        # deferred, not thrown away: they enter the funnel only if the broad pool
-        # cannot be filled with core-preserving proposals.
         deferred: List[Tuple[str, List[np.ndarray], Dict[str, Any]]] = []
         deferred_used = 0
 
-        def offer(smi: Optional[str], source: str, fallback: bool, cap: float,
-                  allow_seen: bool = False, sibling: bool = False) -> bool:
-            """Push one raw candidate through the local validation funnel."""
+        def offer(smi: Optional[str], source: str, allocation: int,
+                  parent_smiles: Optional[str], fallback: bool, cap: float,
+                  sibling: bool = False) -> bool:
+            """Validate, canonicalize, and attach one de novo pool candidate."""
             st["raw"] += 1
             if fallback:
                 st["fb_raw"] += 1
             if sibling:
                 st["sibling_raw"] += 1
-            if smi is None:
+            canonical = None
+            if smi is not None:
+                try:
+                    mol = Chem.MolFromSmiles(smi)
+                    if mol is not None:
+                        canonical = Chem.MolToSmiles(
+                            mol, canonical=True, isomericSmiles=True
+                        )
+                except Exception:
+                    canonical = None
+            if canonical is None:
                 st["invalid"] += 1
                 if sibling:
                     st["sibling_invalid"] += 1
                 return False
-            if smi in self.seen and not allow_seen:
+            smi = canonical
+            if smi in self.seen:
                 st["previously_seen"] += 1
                 if sibling:
                     st["sibling_seen"] += 1
@@ -1873,23 +2123,24 @@ class Optimizer:
                 if sibling:
                     st["sibling_duplicate"] += 1
                 return False
-            if cap < 1.0 and pool_fps:
+            if cap < 1.0:
                 fp = self.fingerprint(smi)
-                if fp is not None:
+                if fp is not None and pool_fps:
                     if max(DataStructs.BulkTanimotoSimilarity(fp, pool_fps)) > cap:
                         st["within_batch"] += 1
                         st["near_duplicate"] += 1
                         if sibling:
                             st["sibling_duplicate"] += 1
                         return False
-                    pool_fps.append(fp)
-            elif cap < 1.0:
-                fp = self.fingerprint(smi)
                 if fp is not None:
                     pool_fps.append(fp)
+            index = len(pool)
             pool.append(smi)
             pool_sources.append(source)
+            pool_allocations.append(int(allocation))
+            pool_parents.append(parent_smiles)
             pool_set.add(smi)
+            allocation_indices.setdefault(int(allocation), []).append(index)
             if sibling:
                 st["sibling_pool"] += 1
             return True
@@ -1903,15 +2154,12 @@ class Optimizer:
             st["screened_out"] += int(count)
             st["sibling_screened"] += int(count)
 
-        def consume(rows, terminal_siblings, specs, fallback: bool, cap: float) -> int:
-            examined = 0
+        def consume(rows, terminal_siblings, specs, fallback: bool,
+                    cap: float) -> None:
             for row_index, (row, spec) in enumerate(zip(rows, specs)):
-                if len(pool) >= PRESCREEN_POOL:
-                    break
-                examined += 1
                 branches = terminal_siblings[row_index] \
                     if row_index < len(terminal_siblings) else []
-                ids = [int(v) for v in row if int(v) != PAD_ID]
+                ids = [int(value) for value in row if int(value) != PAD_ID]
                 smi = decode_sequence(ids, self.vocab) if self.vocab is not None else None
                 query = None if fallback else spec.get("core_query")
                 if query is not None and smi is not None and not self.core_ok(smi, query):
@@ -1926,129 +2174,169 @@ class Optimizer:
                     st["core_kept"] += 1
                     kinds[spec.get("core_kind", "core")] += 1
                 source = "fallback" if fallback else spec["source"]
-                accepted = offer(smi, source, fallback,
-                                 CORE_SIM_CAP if query is not None else cap)
+                accepted = offer(
+                    smi, source, int(spec["allocation"]),
+                    spec.get("tree_parent"), fallback,
+                    CORE_SIM_CAP if query is not None else cap,
+                )
                 if accepted:
                     queue_branches(branches, spec, source)
                 else:
                     screen_branches(len(branches))
-            # Terminal alternatives belonging to an unexamined base row never
-            # displace a protected endpoint when the original pool becomes full.
-            screen_branches(sum(
-                len(branches) for branches in terminal_siblings[examined:len(rows)]
+
+        def consume_siblings() -> None:
+            queued = list(sibling_queue)
+            sibling_queue.clear()
+            for branch, origin_spec, base_source in queued:
+                ids = [int(value) for value in branch if int(value) != PAD_ID]
+                smi = decode_sequence(ids, self.vocab) if self.vocab is not None else None
+                query = origin_spec.get("core_query")
+                if query is not None and smi is not None and not self.core_ok(smi, query):
+                    st["sibling_core_rejected"] += 1
+                    screen_branches(1)
+                    continue
+                sibling_source = "sibling_" + base_source
+                fallback_sibling = base_source in FALLBACK_SOURCES
+                offer(
+                    smi, sibling_source, int(origin_spec["allocation"]),
+                    origin_spec.get("tree_parent"), fallback_sibling, 1.0,
+                    sibling=True,
+                )
+
+        # Each tree allocation receives a leaf-local flow pool.  All pools are
+        # generated by the same model in one tensor batch; there are no experts.
+        specs: List[Dict[str, Any]] = []
+        for allocation in allocations:
+            specs.extend(self.allocation_specs(
+                allocation, elites, TREE_POOL_PER_SLOT, fallback=False
             ))
-            return examined
-
+        st["core_specs"] += sum(1 for spec in specs
+                                if spec.get("core_query") is not None)
         noise = 0.3 + 0.5 * min(1.0, self.dup_rate)
-        passes = 0
-        for _ in range(MAX_PRIMARY_PASSES):
-            if len(pool) >= PRESCREEN_POOL:
-                break
-            specs = self.make_specs(self.pool_size(), regime, elites, has_core,
-                                    force_prior)
-            st["core_specs"] += sum(1 for s in specs if s.get("core_query") is not None)
-            rows, terminal_siblings = self.generate(
-                specs, noise=1.0 if force_prior else noise, temperature=1.0
-            )
-            st["sibling_enumerated"] += sum(len(value) for value in terminal_siblings)
-            passes += 1
-            if len(rows) == 0:
-                break
-            examined = consume(rows, terminal_siblings, specs, False, SIM_CAP)
-            st["screened_out"] += max(0, len(rows) - examined)
-            if self.elapsed() > 3200:
-                break
+        force_prior = regime == "blind"
+        rows, terminal_siblings = self.generate(
+            specs, noise=1.0 if force_prior else noise, temperature=1.0
+        )
+        st["sibling_enumerated"] += sum(len(value) for value in terminal_siblings)
+        passes = int(len(rows) > 0)
+        consume(rows, terminal_siblings, specs, False, SIM_CAP)
 
-        # core-losing constrained candidates are still valid flow proposals: use
-        # them before falling back to the unconditional prior.
-        while len(pool) < PRESCREEN_POOL and deferred_used < len(deferred):
-            smi, branches, origin_spec = deferred[deferred_used]
+        # A core-losing outcome remains tied to the same evaluated donor and is
+        # used only when that allocation otherwise has no core-preserving base.
+        for smi, branches, origin_spec in deferred:
+            allocation = int(origin_spec["allocation"])
+            if allocation_indices.get(allocation):
+                st["screened_out"] += 1
+                screen_branches(len(branches))
+                continue
             deferred_used += 1
-            accepted = offer(smi, "constrained_offcore", False, SIM_CAP)
+            offcore_spec = dict(origin_spec)
+            offcore_spec.pop("core_query", None)
+            accepted = offer(
+                smi, "constrained_offcore", allocation,
+                origin_spec.get("tree_parent"), False, SIM_CAP,
+            )
             if accepted:
-                offcore_spec = dict(origin_spec)
-                offcore_spec.pop("core_query", None)
                 queue_branches(branches, offcore_spec, "constrained_offcore")
             else:
                 screen_branches(len(branches))
 
+        protected_pool = len(pool)
+        consume_siblings()
+
+        # Empty leaf allocations receive bounded prior-flow fallback locally;
+        # successful allocations never gain extra oracle slots from this path.
+        empty = [allocation for allocation in allocations
+                 if not allocation_indices[int(allocation["allocation"])]]
         fb_passes = 0
-        while len(pool) < PRESCREEN_POOL and fb_passes < MAX_FALLBACK_PASSES:
-            fb_passes += 1
-            specs = self.prior_specs(self.pool_size())
+        if empty and self.model is not None:
+            fallback_specs: List[Dict[str, Any]] = []
+            for allocation in empty:
+                fallback_specs.extend(self.allocation_specs(
+                    allocation, elites, TREE_POOL_PER_SLOT, fallback=True
+                ))
             rows, terminal_siblings = self.generate(
-                specs, noise=1.0, temperature=1.0 + 0.1 * fb_passes
+                fallback_specs, noise=1.0, temperature=1.1
             )
             st["sibling_enumerated"] += sum(len(value) for value in terminal_siblings)
-            if len(rows) == 0:
-                break
-            examined = consume(rows, terminal_siblings, specs, True, 1.0)
-            st["screened_out"] += max(0, len(rows) - examined)
-            if self.elapsed() > 3400:
-                break
+            fb_passes = int(len(rows) > 0)
+            consume(rows, terminal_siblings, fallback_specs, True, 1.0)
+            consume_siblings()
 
-        # method-compatible last resort: attachment-typed recombination of the
-        # fragments carried by the scored molecules (same fragment representation,
-        # constructed, never a corpus row).
+        # Method-compatible bounded fallback, assigned only to still-empty slots.
         recombinations = 0
-        if len(pool) < BATCH_SIZE:
-            pool1, pool2 = self.recombination_pools()
-            while len(pool) < BATCH_SIZE and recombinations < MAX_RECOMBINATIONS:
+        pool1, pool2 = self.recombination_pools()
+        for allocation in allocations:
+            allocation_id = int(allocation["allocation"])
+            while (not allocation_indices[allocation_id]
+                   and recombinations < MAX_RECOMBINATIONS and pool1):
                 recombinations += 1
-                smi = recombine_fragments(pool1, pool2, self.rng) if pool1 else None
-                offer(smi, "recombination", True, 1.0)
-                if not pool1:
-                    break
+                smi = recombine_fragments(pool1, pool2, self.rng)
+                offer(smi, "recombination", allocation_id, None, True, 1.0)
 
-        if len(pool) < BATCH_SIZE:
-            index = 0
-            limit = len(LAST_RESORT_TAILS) * 28
-            while len(pool) < BATCH_SIZE and index < limit:
-                chain = 1 + (index // len(LAST_RESORT_TAILS)) % 14
-                tail = LAST_RESORT_TAILS[index % len(LAST_RESORT_TAILS)]
-                index += 1
-                text = ("C" * chain + tail) if index % 2 else ("N" + "C" * chain + tail)
-                mol = Chem.MolFromSmiles(text)
-                smi = Chem.MolToSmiles(mol, canonical=True, isomericSmiles=True) \
-                    if mol is not None else None
-                offer(smi, "last_resort", True, 1.0)
+        # A finite construction-only tail bank completes any pathological empty
+        # slot without resubmitting an evaluated molecule.
+        tail_index = 0
+        tail_limit = len(LAST_RESORT_TAILS) * 80
+        for allocation in allocations:
+            allocation_id = int(allocation["allocation"])
+            while not allocation_indices[allocation_id] and tail_index < tail_limit:
+                chain = 1 + (tail_index // len(LAST_RESORT_TAILS)) % 40
+                tail = LAST_RESORT_TAILS[tail_index % len(LAST_RESORT_TAILS)]
+                tail_index += 1
+                text = (("C" * chain + tail) if tail_index % 2
+                        else ("N" + "C" * chain + tail))
+                offer(text, "last_resort", allocation_id, None, True, 1.0)
 
-        # absolute guarantee of a full 10-wide batch: resubmit already scored
-        # molecules, which the evaluator rejects as duplicates without spending
-        # budget.  Unreachable unless every generator above failed.
-        if len(pool) < BATCH_SIZE:
-            for obs in sorted(self.observations, key=lambda o: o.score, reverse=True):
-                if len(pool) >= BATCH_SIZE:
-                    break
-                offer(obs.smiles, "repeat", True, 1.0, allow_seen=True)
+        # Absolute bounded guarantee: longer novel hydrocarbon chains remain
+        # de novo constructions and preserve candidate-side de-duplication.
+        emergency = 0
+        for allocation in allocations:
+            allocation_id = int(allocation["allocation"])
+            while not allocation_indices[allocation_id] and emergency < 1024:
+                emergency += 1
+                offer("C" * (40 + emergency), "last_resort", allocation_id,
+                      None, True, 1.0)
 
-        # Deferred baselines and their already-enumerated branches that were never
-        # needed never entered the validation funnel.
-        for _smi, branches, _spec in deferred[deferred_used:]:
-            st["screened_out"] += 1
-            screen_branches(len(branches))
-
-        # The complete parent pool is now protected.  Only after it has been
-        # assembled do counterfactual terminal branches enter the same canonical
-        # validation funnel.  They are a single bounded hop: siblings are never
-        # queued again or surrogate-steered during this proposal; any sibling that
-        # is actually evaluated joins later feedback through the inherited path.
-        protected_pool = len(pool)
-        for branch, origin_spec, base_source in sibling_queue:
-            ids = [int(value) for value in branch if int(value) != PAD_ID]
-            smi = decode_sequence(ids, self.vocab) if self.vocab is not None else None
-            query = origin_spec.get("core_query")
-            if query is not None and smi is not None and not self.core_ok(smi, query):
-                st["sibling_core_rejected"] += 1
-                screen_branches(1)
+        # The six global fingerprint GPs are fitted once, then used only to rank
+        # candidates inside each tree allocation.  They cannot transfer a slot
+        # from one lineage to another.
+        acquisition, similarity = self.gp_expected_improvement(pool)
+        if acquisition is None or similarity is None:
+            acquisition = np.ones(len(pool), dtype=np.float64)
+            similarity = np.eye(len(pool), dtype=np.float64)
+        selected: List[int] = []
+        selected_by_parent: Dict[Optional[str], List[int]] = {}
+        for allocation in allocations:
+            allocation_id = int(allocation["allocation"])
+            candidates = [index for index in allocation_indices[allocation_id]
+                          if index not in selected]
+            if not candidates:
                 continue
-            sibling_source = "sibling_" + base_source
-            fallback_sibling = base_source in FALLBACK_SOURCES
-            offer(smi, sibling_source, fallback_sibling, 1.0, sibling=True)
+            parent_smiles = pool_parents[candidates[0]]
+            prior_selected = selected_by_parent.get(parent_smiles, [])
+            best_index = candidates[0]
+            best_utility = -math.inf
+            for index in candidates:
+                utility = float(acquisition[index])
+                if prior_selected:
+                    nearest = max(float(similarity[index, other])
+                                  for other in prior_selected)
+                    utility *= max(0.05, 1.0 - nearest)
+                if utility > best_utility:
+                    best_utility = utility
+                    best_index = index
+            selected.append(best_index)
+            selected_by_parent.setdefault(parent_smiles, []).append(best_index)
 
-        selected = self.prescreen(pool)
         emitted = [pool[index] for index in selected]
         selected_sources = [pool_sources[index] for index in selected]
+        for index in selected:
+            self.pending_ancestry[pool[index]] = {
+                "parent_smiles": pool_parents[index],
+                "source": pool_sources[index],
+                "allocation": pool_allocations[index],
+            }
         sources = collections.Counter(selected_sources)
         all_sources = collections.Counter(pool_sources)
         st["prescreened_out"] = max(0, len(pool) - len(emitted))
@@ -2083,9 +2371,8 @@ class Optimizer:
             self.cum[key] += int(st[key])
         self.cum["sibling_selected"] += int(sibling_selected)
         self.batch_index += 1
-        # Keep the parent's adaptive flow-noise signal protected as well.  Local
-        # collisions among appended siblings should not silently retune the next
-        # uniform-source pass; only their oracle labels may influence later flow.
+        # Local sibling collisions do not retune the uniform-source noise; only
+        # evaluated rank/incumbent feedback may change later tree allocation.
         baseline_raw = st["raw"] - st["sibling_raw"]
         baseline_duplicates = (
             st["previously_seen"] - st["sibling_seen"]
@@ -2109,6 +2396,26 @@ class Optimizer:
             "core_kinds": {k: int(v) for k, v in sorted(kinds.items())},
             "mcs_available": bool(self._mcs_query is not None),
             "n_elites": len(elites),
+            "tree_nodes": len(self.observations),
+            "tree_roots": len(self.tree_roots),
+            "tree_max_depth": max((obs.depth for obs in self.observations), default=0),
+            "tree_unique_allocated_leaves": len({
+                allocation["parent"].smiles for allocation in allocations
+                if allocation.get("parent") is not None
+            }),
+            "tree_allocation_depths": [
+                int(allocation["parent"].depth)
+                if allocation.get("parent") is not None else -1
+                for allocation in allocations
+            ],
+            "tree_allocation_channels": {
+                key: int(value) for key, value in sorted(collections.Counter(
+                    allocation["source"] for allocation in allocations
+                ).items())
+            },
+            "tree_backprops": int(self.tree_backprops),
+            "tree_incumbent_backprops": int(self.tree_incumbent_backprops),
+            "tree_pending_ancestry": len(self.pending_ancestry),
             "degenerate_previous": bool(self.degenerate_last),
             "near_duplicate": int(st["near_duplicate"]),
             "emitted_fallback": int(fb_emitted),
@@ -2167,9 +2474,48 @@ class Optimizer:
         # The fitted models predate this batch, so this is honest predictive
         # evidence for choosing among complementary molecular representations.
         self.update_gp_likelihood(labeled)
+        running_best = max(self.scores()) if self.observations else -math.inf
+        attached = 0
+        new_roots = 0
+        rank_wins = 0.0
+        rank_credit = 0.0
+        incumbent_edges = 0
+        backprop_depth = 0
         for smi, score in labeled:
-            self.add_observation(smi, score)
+            ancestry = self.pending_ancestry.pop(smi, {})
+            parent_smiles = ancestry.get("parent_smiles")
+            child = self.add_observation(
+                smi, score, parent_smiles=parent_smiles,
+                origin=str(ancestry.get("source", "untracked")),
+            )
+            new_incumbent = score > running_best
+            edge_win, edge_credit, depth = self.backpropagate_tree(
+                child, new_incumbent
+            )
+            attached += int(child.parent is not None)
+            new_roots += int(child.parent is None)
+            rank_wins += edge_win
+            rank_credit += edge_credit
+            incumbent_edges += int(new_incumbent)
+            backprop_depth += depth
+            running_best = max(running_best, score)
+        self.pending_ancestry.clear()
         self.gp_models = {}
+
+        jlog({
+            "event": "tree_feedback",
+            "batch": self.batch_index,
+            "evaluated": len(labeled),
+            "attached_children": attached,
+            "new_roots": new_roots,
+            "parent_rank_wins": round(rank_wins, 4),
+            "parent_rank_credit": round(rank_credit, 6),
+            "new_incumbents": incumbent_edges,
+            "backpropagated_nodes": backprop_depth,
+            "tree_nodes": len(self.observations),
+            "tree_roots": len(self.tree_roots),
+            "tree_max_depth": max((obs.depth for obs in self.observations), default=0),
+        })
 
         degenerate = False
         batch_modal: Optional[float] = None
