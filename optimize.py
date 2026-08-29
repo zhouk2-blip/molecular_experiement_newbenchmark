@@ -54,11 +54,19 @@ Method (InVirtuoGen family, arXiv:2509.26405 / github.com/invirtuolabs/InVirtuoG
   highest-probability compatible fragment-internal token positions.  Separator
   and paired attachment tokens never change, so the appended one-hop siblings
   are alternative terminal outcomes of the same costly trajectory rather than
-  new anchors or surrogate-steered paths.  The unchanged ensemble computes
-  uncertainty-aware expected improvement over the expanded union and greedily
-  local-penalizes similar choices before selecting the ten molecules that consume
-  oracle calls.  Thus the flow remains the proposal generator while score
-  feedback directly decides which of its generated molecules are evaluated.
+  new anchors or surrogate-steered paths.  Re-noised and core-constrained
+  endpoints, and every terminal sibling descended from them, retain the real
+  already-scored donor that supplied their flow context.  A single shared
+  Bayesian-bootstrap linear posterior learns child-minus-donor quantile gain
+  from signed, fragment-local molecular edit features.  The unchanged six-GP
+  ensemble still computes absolute expected improvement over the complete
+  expanded union; its rank is fused continuously with the relative posterior's
+  evidence that a linked edit improves its lineage, while prior/unlinked rows
+  receive neutral relative evidence.  The fused utility is greedily
+  local-penalized before selecting the ten molecules that consume oracle calls.
+  Thus the flow remains the proposal generator while both absolute incumbent
+  potential and observed edit productivity decide which generated molecules are
+  evaluated.
 * Fallback .......... if the flow cannot fill a batch, the bounded fallback is
   prior sampling from the same flow at a raised temperature; the last resort is
   attachment-typed recombination of fragments taken from the scored molecules,
@@ -134,6 +142,10 @@ SIBLINGS_PER_STATE = 2          # bounded alternative terminal branches per endp
 GP_NOISE = 0.10                 # observation variance in standardized-score space
 GP_JITTER = 1e-6
 GP_FINGERPRINTS = ("ecfp", "fcfp", "rdk", "atom_pair", "torsion", "maccs")
+EDIT_HASH_BINS = 16             # signed feature-hash width, per view/direction
+GAIN_BOOTSTRAPS = 24            # Bayesian-bootstrap posterior draws
+GAIN_RIDGE = 2.0                # zero-gain Gaussian prior precision
+GAIN_CREDIBLE_PENALTY = 0.25    # prefer supported gain over bootstrap volatility
 TOKEN_RE = re.compile(r"(\[[^\]]+\]|Br|Cl|Si|Se|se|As|@@|%\d{2}|.)")
 DUMMY_RE = re.compile(r"\[(\d+)\*\]")
 LAST_RESORT_TAILS = ("O", "N", "OC", "C(=O)O", "C(=O)N", "OCC", "S", "F",
@@ -1074,6 +1086,18 @@ class Optimizer:
         self.gp_models: Dict[str, Dict[str, Any]] = {}
         self.gp_last_weights: Dict[str, float] = {}
         self.gp_last_ei: Tuple[float, float] = (0.0, 0.0)
+        # A proposal's scored flow context is task-local causal information, not
+        # an oracle label.  It is carried until that proposal is evaluated, then
+        # becomes one child/donor edge for the single shared gain posterior.
+        self.pending_donors: Dict[str, Optional[str]] = {}
+        self.gain_edges: List[Tuple[str, str]] = []       # (child, donor)
+        self.gain_rng = np.random.default_rng(seed ^ 0x6A09E667)
+        self.edit_feature_cache: Dict[Tuple[str, str], Optional[np.ndarray]] = {}
+        self.edit_descriptor_cache: Dict[str, Optional[np.ndarray]] = {}
+        self.gain_posterior: Optional[Dict[str, Any]] = None
+        self.gain_last_range: Tuple[float, float] = (0.0, 0.0)
+        self.gain_last_linked_pool = 0
+        self.gain_last_training_edges = 0
         self.mol_cache: Dict[str, Any] = {}
         self.bond_cache: Dict[str, List[Any]] = {}
         self.block_cache: Dict[str, Any] = {}
@@ -1403,16 +1427,266 @@ class Optimizer:
         self.gp_last_ei = (float(acquisition.min()), float(acquisition.max()))
         return acquisition, similarity
 
-    def prescreen(self, pool: Sequence[str]) -> List[int]:
-        """Select a quality-seeking, locally penalized ten from de novo proposals."""
+    @staticmethod
+    def fractional_ranks(values: np.ndarray) -> np.ndarray:
+        """Increasing mid-ranks in (0, 1), with exact ties kept exchangeable."""
+        data = np.asarray(values, dtype=np.float64)
+        n = int(data.size)
+        if n == 0:
+            return np.zeros(0, dtype=np.float64)
+        safe = np.where(np.isfinite(data), data, 0.0)
+        order = np.argsort(safe, kind="mergesort")
+        ranks = np.empty(n, dtype=np.float64)
+        start = 0
+        while start < n:
+            stop = start + 1
+            value = safe[order[start]]
+            while stop < n and safe[order[stop]] == value:
+                stop += 1
+            ranks[order[start:stop]] = 0.5 * (start + stop - 1)
+            start = stop
+        return (ranks + 1.0) / (n + 1.0)
+
+    @staticmethod
+    def _hashed_edit_bits(indices: np.ndarray, salt: int) -> np.ndarray:
+        """Deterministic signed feature hash for one edit direction."""
+        output = np.zeros(EDIT_HASH_BINS, dtype=np.float64)
+        values = np.asarray(indices, dtype=np.int64)
+        if values.size == 0:
+            return output
+        buckets = (values * 2654435761 + salt * 40503) % EDIT_HASH_BINS
+        signs = np.where(
+            ((values * 2246822519 + salt * 3266489917) & 1) == 0,
+            -1.0,
+            1.0,
+        )
+        np.add.at(output, buckets.astype(np.int64), signs)
+        output /= math.sqrt(float(values.size))
+        return output
+
+    def edit_descriptors(self, smiles: str) -> Optional[np.ndarray]:
+        """Small scale-stable molecular descriptor vector used only as deltas."""
+        if smiles in self.edit_descriptor_cache:
+            return self.edit_descriptor_cache[smiles]
+        mol = self.mol_for(smiles)
+        if mol is None:
+            self.edit_descriptor_cache[smiles] = None
+            return None
+        try:
+            heavy = float(mol.GetNumHeavyAtoms())
+            hetero = float(sum(
+                1 for atom in mol.GetAtoms()
+                if atom.GetAtomicNum() not in (1, 6)
+            ))
+            rings = float(rdMolDescriptors.CalcNumRings(mol))
+            rotatable = float(rdMolDescriptors.CalcNumRotatableBonds(mol))
+            tpsa = float(rdMolDescriptors.CalcTPSA(mol))
+            weight = float(rdMolDescriptors.CalcExactMolWt(mol))
+            charge = float(sum(atom.GetFormalCharge() for atom in mol.GetAtoms()))
+            fraction_sp3 = float(rdMolDescriptors.CalcFractionCSP3(mol))
+            result = np.asarray(
+                [heavy, hetero, rings, rotatable, tpsa, weight, charge, fraction_sp3],
+                dtype=np.float64,
+            )
+        except Exception:
+            result = None
+        self.edit_descriptor_cache[smiles] = result
+        return result
+
+    def molecular_edit_features(self, child: str, donor: str
+                                ) -> Optional[np.ndarray]:
+        """Direction-aware structural features for one donor-to-child edit.
+
+        Added and removed ECFP/FCFP environments are hashed separately, so a
+        one-token terminal sibling retains the identity and direction of its
+        local edit without creating a data-starved specialist.  Complementary
+        similarities and signed/absolute physicochemical deltas give the same
+        shared critic useful scale information for broader re-noised endpoints.
+        """
+        key = (child, donor)
+        if key in self.edit_feature_cache:
+            return self.edit_feature_cache[key]
+        child_desc = self.edit_descriptors(child)
+        donor_desc = self.edit_descriptors(donor)
+        if child_desc is None or donor_desc is None:
+            self.edit_feature_cache[key] = None
+            return None
+
+        pieces: List[np.ndarray] = []
+        similarities: List[float] = []
+        for view_index, kind in enumerate(GP_FINGERPRINTS):
+            child_fp = self.gp_fingerprint(child, kind)
+            donor_fp = self.gp_fingerprint(donor, kind)
+            if child_fp is None or donor_fp is None:
+                self.edit_feature_cache[key] = None
+                return None
+            left = np.asarray(child_fp, dtype=np.uint8)
+            right = np.asarray(donor_fp, dtype=np.uint8)
+            intersection = float(np.logical_and(left, right).sum())
+            union = float(np.logical_or(left, right).sum())
+            similarities.append(intersection / union if union > 0.0 else 0.0)
+            if kind in ("ecfp", "fcfp"):
+                added = np.flatnonzero((left > 0) & (right == 0))
+                removed = np.flatnonzero((right > 0) & (left == 0))
+                pieces.append(self._hashed_edit_bits(added, 2 * view_index + 1))
+                pieces.append(self._hashed_edit_bits(removed, 2 * view_index + 2))
+
+        descriptor_scale = np.asarray(
+            [10.0, 6.0, 3.0, 5.0, 50.0, 100.0, 2.0, 1.0],
+            dtype=np.float64,
+        )
+        delta = (child_desc - donor_desc) / descriptor_scale
+        continuous = np.concatenate((
+            np.asarray(similarities, dtype=np.float64),
+            np.clip(delta, -4.0, 4.0),
+            np.clip(np.abs(delta), 0.0, 4.0),
+        ))
+        result = np.concatenate(pieces + [continuous]).astype(np.float64)
+        if not bool(np.isfinite(result).all()):
+            result = None
+        self.edit_feature_cache[key] = result
+        return result
+
+    def observation_quantiles(self) -> Dict[str, float]:
+        """Task-local mid-quantiles; tied oracle labels remain tied exactly."""
+        scores = self.scores()
+        if not scores:
+            return {}
+        counts = collections.Counter(scores)
+        below: Dict[float, int] = {}
+        total = 0
+        for value in sorted(counts):
+            below[value] = total
+            total += counts[value]
+        n = float(len(scores))
+        return {
+            obs.smiles: (below[obs.score] + 0.5 * counts[obs.score]) / n
+            for obs in self.observations
+        }
+
+    def fit_edit_gain_posterior(self) -> None:
+        """Update one Bayesian-bootstrap posterior over all evaluated edits.
+
+        Every exponential-weight draw is a Bayesian-bootstrap draw over the
+        shared task-local edge table.  Ridge regularization is the zero-gain
+        prior that keeps the posterior defined with the first linked child; no
+        source partition, activation threshold, or specialist model is used.
+        """
+        quantiles = self.observation_quantiles()
+        features: List[np.ndarray] = []
+        targets: List[float] = []
+        for child, donor in self.gain_edges:
+            if child not in quantiles or donor not in quantiles:
+                continue
+            row = self.molecular_edit_features(child, donor)
+            if row is None:
+                continue
+            features.append(row)
+            targets.append(float(quantiles[child] - quantiles[donor]))
+        self.gain_last_training_edges = len(targets)
+        if not features:
+            self.gain_posterior = None
+            return
+
+        matrix = np.stack(features, axis=0).astype(np.float64)
+        target = np.asarray(targets, dtype=np.float64)
+        centre = matrix.mean(axis=0)
+        scale = matrix.std(axis=0)
+        scale = np.where(scale >= 1e-6, scale, 1.0)
+        standardized = np.clip((matrix - centre) / scale, -6.0, 6.0)
+        design = np.concatenate((
+            np.ones((len(standardized), 1), dtype=np.float64),
+            standardized,
+        ), axis=1)
+        penalty = np.full(design.shape[1], GAIN_RIDGE, dtype=np.float64)
+        penalty[0] = 0.5 * GAIN_RIDGE
+        ridge = np.diag(penalty)
+        draws: List[np.ndarray] = []
+        for _ in range(GAIN_BOOTSTRAPS):
+            weights = self.gain_rng.exponential(1.0, size=len(target))
+            weights /= max(float(weights.mean()), 1e-12)
+            root = np.sqrt(weights)
+            weighted_x = design * root[:, None]
+            weighted_y = target * root
+            lhs = weighted_x.T @ weighted_x + ridge
+            rhs = weighted_x.T @ weighted_y
+            try:
+                beta = np.linalg.solve(lhs, rhs)
+            except np.linalg.LinAlgError:
+                beta = np.linalg.lstsq(lhs, rhs, rcond=None)[0]
+            if bool(np.isfinite(beta).all()):
+                draws.append(beta)
+        self.gain_posterior = {
+            "betas": np.stack(draws, axis=0) if draws else np.zeros(
+                (1, design.shape[1]), dtype=np.float64
+            ),
+            "centre": centre,
+            "scale": scale,
+            "n_edges": len(targets),
+        }
+
+    def relative_gain_evidence(self, pool: Sequence[str],
+                               donors: Sequence[Optional[str]]) -> np.ndarray:
+        """Posterior evidence for lineage improvement; unlinked rows are neutral."""
+        evidence = np.zeros(len(pool), dtype=np.float64)
+        linked_indices: List[int] = []
+        rows: List[np.ndarray] = []
+        for index, (child, donor) in enumerate(zip(pool, donors)):
+            if donor is None or donor == child or donor not in self.by_smiles:
+                continue
+            row = self.molecular_edit_features(child, donor)
+            if row is None:
+                continue
+            linked_indices.append(index)
+            rows.append(row)
+        self.gain_last_linked_pool = len(linked_indices)
+        posterior = self.gain_posterior
+        if posterior is None or not rows:
+            self.gain_last_range = (0.0, 0.0)
+            return evidence
+
+        matrix = np.stack(rows, axis=0).astype(np.float64)
+        standardized = np.clip(
+            (matrix - posterior["centre"]) / posterior["scale"], -6.0, 6.0
+        )
+        design = np.concatenate((
+            np.ones((len(standardized), 1), dtype=np.float64),
+            standardized,
+        ), axis=1)
+        predictions = design @ posterior["betas"].T
+        mean = predictions.mean(axis=1)
+        spread = predictions.std(axis=1)
+        # A small credible penalty distinguishes repeatedly supported improving
+        # edits from exchangeable bootstrap uncertainty.  This is posterior use,
+        # not a source quota or an activation gate.
+        score = np.clip(mean - GAIN_CREDIBLE_PENALTY * spread, -1.5, 1.5)
+        for index, value in zip(linked_indices, score):
+            evidence[index] = float(value) if math.isfinite(float(value)) else 0.0
+        finite = evidence[np.asarray(linked_indices, dtype=np.int64)]
+        self.gain_last_range = (float(finite.min()), float(finite.max()))
+        return evidence
+
+    def prescreen(self, pool: Sequence[str],
+                  donors: Sequence[Optional[str]]) -> List[int]:
+        """Rank-fuse absolute and donor-relative utility, then local-penalize."""
         if len(pool) <= BATCH_SIZE:
             # Still fit: its state supplies held-out likelihood evidence when the
             # evaluator returns this batch, even if there is nothing to rank.
             self.fit_gp_models()
+            self.relative_gain_evidence(pool, donors)
             return list(range(len(pool)))
         acquisition, similarity = self.gp_expected_improvement(pool)
         if acquisition is None or similarity is None:
+            self.relative_gain_evidence(pool, donors)
             return list(range(BATCH_SIZE))
+        relative = self.relative_gain_evidence(pool, donors)
+        absolute_rank = self.fractional_ranks(acquisition)
+        relative_rank = self.fractional_ranks(relative)
+        # Geometric rank fusion makes every linked row competitive only when it
+        # has both absolute incumbent potential and a productive lineage edit.
+        # With no gain evidence all relative values tie, providing a neutral,
+        # deterministic cold start rather than a source-specific fallback.
+        fused = np.sqrt(np.maximum(absolute_rank * relative_rank, 1e-15))
         selected: List[int] = []
         available = np.ones(len(pool), dtype=bool)
         while len(selected) < BATCH_SIZE and bool(available.any()):
@@ -1421,9 +1695,9 @@ class Optimizer:
                 # Greedy local penalization is batch-aware: a second candidate
                 # must offer EI not already covered by the selected structures.
                 novelty = np.maximum(0.05, 1.0 - nearest)
-                utility = acquisition * novelty
+                utility = fused * novelty
             else:
-                utility = acquisition.copy()
+                utility = fused.copy()
             utility[~available] = -np.inf
             chosen = int(np.argmax(utility))
             selected.append(chosen)
@@ -1531,7 +1805,8 @@ class Optimizer:
         tail_tokens = fragments_to_tokens(others) if others else []
         tail = self.vocab.encode(tail_tokens) if tail_tokens else None
         return {"prompt": prompt, "tail": tail, "kind": kind,
-                "query": core_query(mol, core), "core_atoms": len(core)}
+                "query": core_query(mol, core), "core_atoms": len(core),
+                "donor_smiles": parent.smiles}
 
     def core_ok(self, smiles: str, query) -> bool:
         """Does a candidate still carry the clamped core?"""
@@ -1810,7 +2085,8 @@ class Optimizer:
                     spec: Dict[str, Any] = {"length": length, "prompt": prompt,
                                             "source": "constrained",
                                             "core_query": con["query"],
-                                            "core_kind": con["kind"]}
+                                            "core_kind": con["kind"],
+                                            "donor_smiles": con["donor_smiles"]}
                     if tail:
                         spec["tail_data"] = tail
                         spec["tail_keep"] = lo + (hi - lo) * self.rng.random()
@@ -1822,7 +2098,7 @@ class Optimizer:
             jitter = self.rng.randint(-6, 6)
             length = max(12, min(self.block, len(ids) + jitter))
             specs.append({"length": length, "data": ids, "keep_t": t_keep,
-                          "source": "renoise"})
+                          "source": "renoise", "donor_smiles": parent.smiles})
         return specs
 
     def prior_specs(self, n: int) -> List[Dict[str, Any]]:
@@ -1840,6 +2116,7 @@ class Optimizer:
         st: collections.Counter = collections.Counter()
         pool: List[str] = []
         pool_sources: List[str] = []
+        pool_donors: List[Optional[str]] = []
         pool_set: set = set()
         pool_fps: List[Any] = []
         sibling_queue: List[Tuple[np.ndarray, Dict[str, Any], str]] = []
@@ -1851,7 +2128,8 @@ class Optimizer:
         deferred_used = 0
 
         def offer(smi: Optional[str], source: str, fallback: bool, cap: float,
-                  allow_seen: bool = False, sibling: bool = False) -> bool:
+                  allow_seen: bool = False, sibling: bool = False,
+                  donor: Optional[str] = None) -> bool:
             """Push one raw candidate through the local validation funnel."""
             st["raw"] += 1
             if fallback:
@@ -1889,6 +2167,10 @@ class Optimizer:
                     pool_fps.append(fp)
             pool.append(smi)
             pool_sources.append(source)
+            # Only a task-local molecule already evaluated before this proposal
+            # is a real donor.  Prior/fallback/recombination rows stay unlinked.
+            linked_donor = donor if donor in self.by_smiles and donor != smi else None
+            pool_donors.append(linked_donor)
             pool_set.add(smi)
             if sibling:
                 st["sibling_pool"] += 1
@@ -1927,7 +2209,8 @@ class Optimizer:
                     kinds[spec.get("core_kind", "core")] += 1
                 source = "fallback" if fallback else spec["source"]
                 accepted = offer(smi, source, fallback,
-                                 CORE_SIM_CAP if query is not None else cap)
+                                 CORE_SIM_CAP if query is not None else cap,
+                                 donor=spec.get("donor_smiles"))
                 if accepted:
                     queue_branches(branches, spec, source)
                 else:
@@ -1964,7 +2247,10 @@ class Optimizer:
         while len(pool) < PRESCREEN_POOL and deferred_used < len(deferred):
             smi, branches, origin_spec = deferred[deferred_used]
             deferred_used += 1
-            accepted = offer(smi, "constrained_offcore", False, SIM_CAP)
+            accepted = offer(
+                smi, "constrained_offcore", False, SIM_CAP,
+                donor=origin_spec.get("donor_smiles")
+            )
             if accepted:
                 offcore_spec = dict(origin_spec)
                 offcore_spec.pop("core_query", None)
@@ -2044,11 +2330,18 @@ class Optimizer:
                 continue
             sibling_source = "sibling_" + base_source
             fallback_sibling = base_source in FALLBACK_SOURCES
-            offer(smi, sibling_source, fallback_sibling, 1.0, sibling=True)
+            offer(
+                smi, sibling_source, fallback_sibling, 1.0, sibling=True,
+                donor=origin_spec.get("donor_smiles")
+            )
 
-        selected = self.prescreen(pool)
+        selected = self.prescreen(pool, pool_donors)
         emitted = [pool[index] for index in selected]
         selected_sources = [pool_sources[index] for index in selected]
+        selected_donors = [pool_donors[index] for index in selected]
+        self.pending_donors = {
+            smi: donor for smi, donor in zip(emitted, selected_donors)
+        }
         sources = collections.Counter(selected_sources)
         all_sources = collections.Counter(pool_sources)
         st["prescreened_out"] = max(0, len(pool) - len(emitted))
@@ -2059,6 +2352,7 @@ class Optimizer:
         sibling_selected = sum(
             count for src, count in sources.items() if src.startswith("sibling_")
         )
+        linked_selected = sum(donor is not None for donor in selected_donors)
         bucket_sum = (st["invalid"] + st["within_batch"] + st["previously_seen"]
                       + st["prescreened_out"] + len(emitted))
         record = {
@@ -2142,6 +2436,14 @@ class Optimizer:
             "gp_weights": {k: round(v, 6)
                            for k, v in sorted(self.gp_last_weights.items())},
             "gp_ei_range": [round(v, 8) for v in self.gp_last_ei],
+            "gain_training_edges": int(self.gain_last_training_edges),
+            "gain_posterior_draws": int(
+                0 if self.gain_posterior is None
+                else self.gain_posterior["betas"].shape[0]
+            ),
+            "gain_evidence_range": [round(v, 8) for v in self.gain_last_range],
+            "linked_pool": int(self.gain_last_linked_pool),
+            "linked_selected": int(linked_selected),
             "optimizer_seconds": round(self.optimizer_seconds, 2),
             "elapsed_s": round(self.elapsed(), 1),
             **record,
@@ -2157,12 +2459,19 @@ class Optimizer:
         t_begin = time.monotonic()
         batch_scores = [float(a["score"]) for a in accepted]
         labeled: List[Tuple[str, float]] = []
+        linked: List[Tuple[str, str]] = []
         for entry in accepted:
-            smi = entry.get("canonical_smiles") or entry["smiles"]
+            submitted = entry["smiles"]
+            smi = entry.get("canonical_smiles") or submitted
             canon = Chem.MolFromSmiles(smi)
             if canon is not None:
                 smi = Chem.MolToSmiles(canon, canonical=True, isomericSmiles=True)
             labeled.append((smi, float(entry["score"])))
+            donor = self.pending_donors.get(smi)
+            if donor is None:
+                donor = self.pending_donors.get(submitted)
+            if donor is not None and donor in self.by_smiles and donor != smi:
+                linked.append((smi, donor))
 
         # The fitted models predate this batch, so this is honest predictive
         # evidence for choosing among complementary molecular representations.
@@ -2170,6 +2479,9 @@ class Optimizer:
         for smi, score in labeled:
             self.add_observation(smi, score)
         self.gp_models = {}
+        self.gain_edges.extend(linked)
+        self.fit_edit_gain_posterior()
+        self.pending_donors = {}
 
         degenerate = False
         batch_modal: Optional[float] = None
