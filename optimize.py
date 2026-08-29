@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Genetic-GFN with a protected, decaying count-based GAFlowNet head.
+"""Genetic-GFN with protected prefix exploration and feedback prescreening.
 
 The reusable artifact is a character-token SMILES GRU trained only on the
 unlabelled corpus.  At optimization time, terminal trajectory balance is
@@ -14,6 +14,12 @@ no access to scores and no parameter shared with the terminal reward flow.  At
 sampling time its coefficient is exactly 0.5 * (1 - accepted / 200), clipped
 at zero.  Thus it can diversify early constructive paths without changing the
 terminal balance target or its gradients.
+
+Each lane retains an expanded de novo pool.  A task-local ensemble of
+complementary-fingerprint Tanimoto Gaussian processes is refit after each
+accepted batch, weighted by prequential predictive likelihood, and uses
+uncertainty-aware expected improvement plus fingerprint diversity to select
+exactly five molecules per lane.
 
 Mechanisms are adapted from the official Genetic-GFN implementation
 (https://github.com/hyeonahkimm/genetic_gfn) and official GAFlowNet
@@ -38,8 +44,8 @@ from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 import numpy as np
 import torch
 import torch.nn.functional as F
-from rdkit import Chem, RDLogger
-from rdkit.Chem import BRICS
+from rdkit import Chem, DataStructs, RDLogger
+from rdkit.Chem import BRICS, rdFingerprintGenerator
 from torch import nn
 
 
@@ -61,11 +67,22 @@ MODEL_HIDDEN = 256
 MODEL_LAYERS = 2
 GRAPH_SLOTS = 5
 POLICY_SLOTS = 5
+POLICY_POOL_SIZE = 32
+GRAPH_POOL_SIZE = 48
+FINGERPRINT_SIZE = 1024
+GP_NOISE = 0.06
 RANK_COEFFICIENT = 0.01
 TERMINAL_BETA = 8.0
 HASH_MASK = (1 << 64) - 1
 HASH_OFFSET = 1469598103934665603
 HASH_PRIME = 1099511628211
+
+FINGERPRINT_GENERATORS = (
+    rdFingerprintGenerator.GetMorganGenerator(radius=2, fpSize=FINGERPRINT_SIZE),
+    rdFingerprintGenerator.GetMorganGenerator(radius=3, fpSize=FINGERPRINT_SIZE),
+    rdFingerprintGenerator.GetRDKitFPGenerator(fpSize=FINGERPRINT_SIZE),
+    rdFingerprintGenerator.GetAtomPairGenerator(fpSize=FINGERPRINT_SIZE),
+)
 
 
 def log(message: str) -> None:
@@ -121,6 +138,28 @@ def canonicalize(smiles: str) -> Optional[str]:
         return Chem.MolToSmiles(mol, canonical=True, isomericSmiles=True)
     except Exception:
         return None
+
+
+def fingerprint_views(smiles: str) -> Tuple[np.ndarray, ...]:
+    mol = Chem.MolFromSmiles(smiles)
+    if mol is None:
+        raise ValueError("cannot fingerprint an invalid molecule")
+    rows: List[np.ndarray] = []
+    for generator in FINGERPRINT_GENERATORS:
+        row = np.zeros(FINGERPRINT_SIZE, dtype=np.float64)
+        DataStructs.ConvertToNumpyArray(generator.GetFingerprint(mol), row)
+        rows.append(row)
+    return tuple(rows)
+
+
+def tanimoto_kernel(left: np.ndarray, right: np.ndarray) -> np.ndarray:
+    intersections = left @ right.T
+    denominator = (
+        left.sum(axis=1, keepdims=True)
+        + right.sum(axis=1, keepdims=True).T
+        - intersections
+    )
+    return intersections / np.maximum(denominator, 1.0)
 
 
 class Vocabulary:
@@ -569,6 +608,12 @@ class GeneticFlowOptimizer:
         self.auxiliary_ready = False
         self.local_invalid = 0
         self.local_duplicate = 0
+        self.fingerprint_cache: Dict[str, Tuple[np.ndarray, ...]] = {}
+        self.gp_models: List[Tuple[np.ndarray, np.ndarray, np.ndarray, float, float]] = []
+        self.surrogate_log_weights = np.zeros(len(FINGERPRINT_GENERATORS), dtype=np.float64)
+        self.surrogate_weights = np.full(
+            len(FINGERPRINT_GENERATORS), 1.0 / len(FINGERPRINT_GENERATORS)
+        )
 
     def add_observation(self, smiles: str, score: float, source: str) -> None:
         canonical = canonicalize(smiles)
@@ -591,6 +636,123 @@ class GeneticFlowOptimizer:
         count = len(ranked)
         weights = [1.0 / (RANK_COEFFICIENT * count + rank) for rank in range(count)]
         return self.rng.choices(ranked, weights=weights, k=1)[0]
+
+    def fingerprints(self, smiles: str) -> Tuple[np.ndarray, ...]:
+        cached = self.fingerprint_cache.get(smiles)
+        if cached is None:
+            cached = fingerprint_views(smiles)
+            self.fingerprint_cache[smiles] = cached
+        return cached
+
+    def fit_surrogate(self) -> None:
+        """Refit complementary Tanimoto-GP views to this task's archive."""
+        if not self.observations:
+            self.gp_models = []
+            return
+        scores = np.asarray([row.score for row in self.observations], dtype=np.float64)
+        center = float(scores.mean())
+        scale = max(float(scores.std()), 0.05)
+        targets = (scores - center) / scale
+        cached = [self.fingerprints(row.smiles) for row in self.observations]
+        models: List[Tuple[np.ndarray, np.ndarray, np.ndarray, float, float]] = []
+        for view in range(len(FINGERPRINT_GENERATORS)):
+            train = np.stack([row[view] for row in cached])
+            kernel = tanimoto_kernel(train, train)
+            kernel.flat[:: len(train) + 1] += GP_NOISE
+            try:
+                factor = np.linalg.cholesky(kernel)
+            except np.linalg.LinAlgError:
+                kernel.flat[:: len(train) + 1] += 1.0e-4
+                factor = np.linalg.cholesky(kernel)
+            alpha = np.linalg.solve(factor.T, np.linalg.solve(factor, targets))
+            models.append((train, factor, alpha, center, scale))
+        self.gp_models = models
+
+    def predict_surrogate_views(
+        self, smiles: Sequence[str], include_noise: bool = False
+    ) -> Tuple[np.ndarray, np.ndarray, Tuple[np.ndarray, ...]]:
+        cached = [self.fingerprints(item) for item in smiles]
+        candidate_views = tuple(
+            np.stack([row[view] for row in cached])
+            for view in range(len(FINGERPRINT_GENERATORS))
+        )
+        means: List[np.ndarray] = []
+        variances: List[np.ndarray] = []
+        for view, (train, factor, alpha, center, scale) in enumerate(self.gp_models):
+            cross = tanimoto_kernel(candidate_views[view], train)
+            standardized_mean = cross @ alpha
+            projected = np.linalg.solve(factor, cross.T)
+            standardized_variance = np.maximum(
+                1.0 - np.square(projected).sum(axis=0), 1.0e-8
+            )
+            if include_noise:
+                standardized_variance += GP_NOISE
+            means.append(center + scale * standardized_mean)
+            variances.append(scale * scale * standardized_variance)
+        return np.stack(means), np.stack(variances), candidate_views
+
+    def update_prequential_weights(
+        self, smiles: Sequence[str], scores: Sequence[float]
+    ) -> None:
+        if not self.gp_models or not smiles:
+            return
+        means, variances, _ = self.predict_surrogate_views(smiles, include_noise=True)
+        targets = np.asarray(scores, dtype=np.float64)[None, :]
+        log_density = -0.5 * (
+            np.square(targets - means) / np.maximum(variances, 1.0e-10)
+            + np.log(2.0 * math.pi * np.maximum(variances, 1.0e-10))
+        )
+        self.surrogate_log_weights += np.clip(log_density.mean(axis=1), -12.0, 4.0)
+        shifted = self.surrogate_log_weights - self.surrogate_log_weights.max()
+        likelihood = np.exp(np.clip(shifted, -40.0, 0.0))
+        self.surrogate_weights = likelihood / likelihood.sum()
+
+    def select_with_surrogate(self, candidates: Sequence[str], count: int) -> List[str]:
+        """Greedily combine ensemble EI with complementary-view diversity."""
+        if len(candidates) <= count or not self.gp_models:
+            return list(candidates[:count])
+        means, variances, candidate_views = self.predict_surrogate_views(candidates)
+        weights = self.surrogate_weights[:, None]
+        ensemble_mean = (weights * means).sum(axis=0)
+        ensemble_variance = np.maximum(
+            (weights * (variances + np.square(means))).sum(axis=0)
+            - np.square(ensemble_mean),
+            1.0e-10,
+        )
+        standard_deviation = np.sqrt(ensemble_variance)
+        incumbent = max(row.score for row in self.observations)
+        z_score = (ensemble_mean - incumbent) / standard_deviation
+        cdf = 0.5 * (
+            1.0
+            + np.asarray(
+                [math.erf(float(value) / math.sqrt(2.0)) for value in z_score]
+            )
+        )
+        density = np.exp(-0.5 * np.square(z_score)) / math.sqrt(2.0 * math.pi)
+        improvement = np.maximum(
+            (ensemble_mean - incumbent) * cdf + standard_deviation * density,
+            1.0e-14,
+        )
+        similarities = [tanimoto_kernel(view, view) for view in candidate_views]
+        selected: List[int] = []
+        available = set(range(len(candidates)))
+        while len(selected) < count:
+            best_index = -1
+            best_utility = -1.0
+            for index in sorted(available):
+                diversity = 1.0
+                if selected:
+                    maximum_similarity = max(
+                        float(np.mean([matrix[index, chosen] for matrix in similarities]))
+                        for chosen in selected
+                    )
+                    diversity = 1.0 - maximum_similarity
+                utility = float(improvement[index]) * (0.65 + 0.35 * diversity)
+                if utility > best_utility:
+                    best_index, best_utility = index, utility
+            selected.append(best_index)
+            available.remove(best_index)
+        return [candidates[index] for index in selected]
 
     def train_terminal_flow(self, steps: int) -> None:
         ranked = self.ranked_observations()
@@ -846,7 +1008,7 @@ class GeneticFlowOptimizer:
                     self.local_duplicate += 1
                     continue
                 proposals.append(canonical)
-                if len(proposals) == POLICY_SLOTS:
+                if len(proposals) == POLICY_POOL_SIZE:
                     return proposals, trajectories
         # A model sample can be repaired at graph level without selecting corpus rows.
         for _ in range(240):
@@ -858,9 +1020,9 @@ class GeneticFlowOptimizer:
             encoded = self.encode_generated(child)
             if encoded is not None:
                 trajectories.append(encoded)
-            if len(proposals) == POLICY_SLOTS:
+            if len(proposals) == POLICY_POOL_SIZE:
                 return proposals, trajectories
-        self.fill_constructed(proposals, blocked, POLICY_SLOTS, trajectories)
+        self.fill_constructed(proposals, blocked, POLICY_POOL_SIZE, trajectories)
         return proposals, trajectories
 
     def generate_graph_lane(self, blocked: set[str]):
@@ -889,9 +1051,9 @@ class GeneticFlowOptimizer:
                 self.local_duplicate += 1
                 continue
             proposals.append(child)
-            if len(proposals) == GRAPH_SLOTS:
+            if len(proposals) == GRAPH_POOL_SIZE:
                 return proposals, trajectories
-        self.fill_constructed(proposals, blocked, GRAPH_SLOTS, trajectories)
+        self.fill_constructed(proposals, blocked, GRAPH_POOL_SIZE, trajectories)
         return proposals, trajectories
 
     def constructed_smiles(self) -> Optional[str]:
@@ -929,10 +1091,12 @@ class GeneticFlowOptimizer:
             scout_trajectories = self.sample_policy(96, 0.0)
             self.train_intrinsic_flow(scout_trajectories)
         blocked = self.seen | self.emitted
-        policy, policy_trajectories = self.generate_policy_lane(blocked)
-        graph_blocked = blocked | set(policy)
-        graph, graph_trajectories = self.generate_graph_lane(graph_blocked)
+        policy_pool, policy_trajectories = self.generate_policy_lane(blocked)
+        graph_blocked = blocked | set(policy_pool)
+        graph_pool, graph_trajectories = self.generate_graph_lane(graph_blocked)
         self.train_intrinsic_flow(policy_trajectories + graph_trajectories)
+        policy = self.select_with_surrogate(policy_pool, POLICY_SLOTS)
+        graph = self.select_with_surrogate(graph_pool, GRAPH_SLOTS)
         suggestions = policy + graph
         if len(policy) != POLICY_SLOTS or len(graph) != GRAPH_SLOTS or len(suggestions) != 10:
             raise RuntimeError("proposal lane allocation did not produce five plus five")
@@ -948,6 +1112,11 @@ class GeneticFlowOptimizer:
                 "round": self.round,
                 "policy_slots": POLICY_SLOTS,
                 "rank_graph_ga_slots": GRAPH_SLOTS,
+                "policy_pool": len(policy_pool),
+                "rank_graph_ga_pool": len(graph_pool),
+                "surrogate_weights": [
+                    round(float(value), 6) for value in self.surrogate_weights
+                ],
                 "intrinsic_coefficient": round(self.intrinsic_coefficient, 6),
                 "accepted_proposals": self.accepted_proposals,
                 "local_invalid_total": self.local_invalid,
@@ -958,6 +1127,7 @@ class GeneticFlowOptimizer:
 
     def observe(self, message: Dict[str, Any]) -> None:
         accepted = message.get("accepted", [])
+        new_rows: List[Tuple[str, float, str]] = []
         for entry in accepted:
             canonical = canonicalize(
                 str(entry.get("canonical_smiles") or entry.get("smiles") or "")
@@ -965,7 +1135,14 @@ class GeneticFlowOptimizer:
             if canonical is None:
                 continue
             source = self.emitted_source.get(canonical, "feedback")
-            self.add_observation(canonical, float(entry["score"]), source)
+            if canonical not in self.by_smiles:
+                new_rows.append((canonical, float(entry["score"]), source))
+        self.update_prequential_weights(
+            [row[0] for row in new_rows], [row[1] for row in new_rows]
+        )
+        for canonical, score, source in new_rows:
+            self.add_observation(canonical, score, source)
+        self.fit_surrogate()
         self.accepted_proposals += len(accepted)
         self.round += 1
         self.train_terminal_flow(steps=10)
@@ -978,6 +1155,9 @@ class GeneticFlowOptimizer:
                 "intrinsic_coefficient_next": round(self.intrinsic_coefficient, 6),
                 "archive": len(self.observations),
                 "log_z": round(float(self.log_z.detach()), 5),
+                "surrogate_weights": [
+                    round(float(value), 6) for value in self.surrogate_weights
+                ],
             }
         )
 
@@ -995,6 +1175,7 @@ def run_mode(args) -> int:
     optimizer = GeneticFlowOptimizer(artifact_dir, device_name, seed)
     for entry in initial.get("initial_observations", []):
         optimizer.add_observation(str(entry["smiles"]), float(entry["score"]), "initial")
+    optimizer.fit_surrogate()
     optimizer.train_terminal_flow(steps=24)
     remaining = int(initial.get("budget_remaining", 0))
     log(
