@@ -8,6 +8,14 @@ batch come from rank-only Graph-GA, so genetically refined molecules are also
 distilled by the terminal replay.  The other five are sampled de novo from the
 SMILES policy.
 
+Evaluated parentage is retained for every emitted molecule.  Prefix-policy
+discoveries open independent lineages, and one of the five Graph-GA slots is
+reserved for the best ordinally ranked lineage whose current frontier has not
+yet received genetic follow-up.  A lineage frontier moves only when its
+evaluated child outranks its exact parent; if no lineage is eligible or the
+bounded relay construction fails, that slot follows the original global
+rank-only Graph-GA path.
+
 An auxiliary head sees detached prefix representations and learns
 inverse-square-root state and edge visit-count pseudoflows.  Its optimizer has
 no access to scores and no parameter shared with the terminal reward flow.  At
@@ -61,6 +69,7 @@ MODEL_HIDDEN = 256
 MODEL_LAYERS = 2
 GRAPH_SLOTS = 5
 POLICY_SLOTS = 5
+RELAY_ATTEMPTS = 160
 RANK_COEFFICIENT = 0.01
 TERMINAL_BETA = 8.0
 HASH_MASK = (1 << 64) - 1
@@ -513,6 +522,32 @@ class Observation:
     smiles: str
     score: float
     source: str
+    parents: Tuple[str, ...] = ()
+    prefix_ancestry: Tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class Emission:
+    source: str
+    parents: Tuple[str, ...]
+    prefix_ancestry: Tuple[str, ...]
+
+
+@dataclass
+class PrefixLineage:
+    root: str
+    frontier: str
+    path: Tuple[str, ...]
+    frontier_expanded: bool = False
+    pending_child: Optional[str] = None
+    reserved: bool = False
+
+
+@dataclass(frozen=True)
+class LineageExpansion:
+    root: str
+    parent: str
+    source: str
 
 
 class GeneticFlowOptimizer:
@@ -560,7 +595,9 @@ class GeneticFlowOptimizer:
         self.by_smiles: Dict[str, Observation] = {}
         self.seen: set[str] = set()
         self.emitted: set[str] = set()
-        self.emitted_source: Dict[str, str] = {}
+        self.emitted_metadata: Dict[str, Emission] = {}
+        self.prefix_lineages: Dict[str, PrefixLineage] = {}
+        self.pending_lineage_expansions: Dict[str, List[LineageExpansion]] = {}
         self.state_visits: collections.Counter[int] = collections.Counter()
         self.edge_visits: collections.Counter[int] = collections.Counter()
         self.accepted_proposals = 0
@@ -569,15 +606,163 @@ class GeneticFlowOptimizer:
         self.auxiliary_ready = False
         self.local_invalid = 0
         self.local_duplicate = 0
+        self.relay_suggestions = 0
+        self.relay_advances = 0
+        self.global_lineage_advances = 0
 
-    def add_observation(self, smiles: str, score: float, source: str) -> None:
+    def add_observation(
+        self,
+        smiles: str,
+        score: float,
+        source: str,
+        parents: Sequence[str] = (),
+        prefix_ancestry: Sequence[str] = (),
+    ) -> Optional[Observation]:
         canonical = canonicalize(smiles)
         if canonical is None or canonical in self.by_smiles:
-            return
-        observation = Observation(canonical, float(score), source)
+            return None
+        exact_parents: List[str] = []
+        for parent in parents:
+            canonical_parent = canonicalize(parent)
+            if canonical_parent is None or canonical_parent not in self.by_smiles:
+                raise RuntimeError("emitted Graph-GA parentage was not evaluated")
+            if canonical_parent != canonical and canonical_parent not in exact_parents:
+                exact_parents.append(canonical_parent)
+        ancestry = set(prefix_ancestry)
+        if source == "prefix_flow_policy":
+            ancestry.add(canonical)
+        observation = Observation(
+            canonical,
+            float(score),
+            source,
+            tuple(exact_parents),
+            tuple(sorted(ancestry)),
+        )
         self.observations.append(observation)
         self.by_smiles[canonical] = observation
         self.seen.add(canonical)
+        if source == "prefix_flow_policy":
+            self.prefix_lineages[canonical] = PrefixLineage(
+                root=canonical,
+                frontier=canonical,
+                path=(canonical,),
+            )
+        return observation
+
+    def make_emission(
+        self, smiles: str, source: str, parents: Sequence[str]
+    ) -> Emission:
+        exact_parents: List[str] = []
+        ancestry: set[str] = set()
+        for parent in parents:
+            if parent not in self.by_smiles:
+                raise RuntimeError("Graph-GA proposal referenced an unevaluated parent")
+            if parent not in exact_parents:
+                exact_parents.append(parent)
+            ancestry.update(self.by_smiles[parent].prefix_ancestry)
+        if source == "prefix_flow_policy":
+            ancestry.add(smiles)
+        return Emission(source, tuple(exact_parents), tuple(sorted(ancestry)))
+
+    def ordinal_ranks(self) -> Dict[str, int]:
+        return {
+            observation.smiles: rank
+            for rank, observation in enumerate(self.ranked_observations())
+        }
+
+    def best_underexpanded_prefix_lineage(self) -> Optional[PrefixLineage]:
+        ranks = self.ordinal_ranks()
+        eligible = [
+            lineage
+            for lineage in self.prefix_lineages.values()
+            if not lineage.frontier_expanded
+            and lineage.pending_child is None
+            and not lineage.reserved
+            and lineage.frontier in ranks
+        ]
+        if not eligible:
+            return None
+        return min(
+            eligible,
+            key=lambda lineage: (ranks[lineage.frontier], lineage.root),
+        )
+
+    def register_graph_followup(
+        self,
+        child: str,
+        parents: Sequence[str],
+        source: str,
+        relay_root: Optional[str] = None,
+    ) -> int:
+        parent_set = set(parents)
+        if relay_root is None:
+            lineages = list(self.prefix_lineages.values())
+        else:
+            lineage = self.prefix_lineages.get(relay_root)
+            if lineage is None:
+                raise RuntimeError("reserved prefix lineage disappeared")
+            lineages = [lineage]
+        credited = 0
+        for lineage in lineages:
+            if relay_root is None:
+                available = (
+                    not lineage.frontier_expanded
+                    and lineage.pending_child is None
+                    and not lineage.reserved
+                )
+            else:
+                available = lineage.reserved and lineage.pending_child is None
+            if not available or lineage.frontier not in parent_set:
+                continue
+            parent = lineage.frontier
+            lineage.frontier_expanded = True
+            lineage.pending_child = child
+            lineage.reserved = False
+            self.pending_lineage_expansions.setdefault(child, []).append(
+                LineageExpansion(lineage.root, parent, source)
+            )
+            credited += 1
+        if relay_root is not None and credited != 1:
+            raise RuntimeError("relay child did not retain its reserved exact parent")
+        return credited
+
+    def resolve_lineage_expansions(self, accepted_smiles: set[str]) -> Dict[str, int]:
+        ranks = self.ordinal_ranks()
+        advanced_relay = 0
+        advanced_global = 0
+        rejected = 0
+        for child, expansions in list(self.pending_lineage_expansions.items()):
+            child_accepted = child in accepted_smiles and child in ranks
+            for expansion in expansions:
+                lineage = self.prefix_lineages.get(expansion.root)
+                if (
+                    lineage is None
+                    or lineage.frontier != expansion.parent
+                    or lineage.pending_child != child
+                ):
+                    raise RuntimeError("prefix lineage expansion state became inconsistent")
+                if not child_accepted:
+                    # No evaluated child means this frontier remains under-expanded.
+                    lineage.frontier_expanded = False
+                    rejected += 1
+                elif ranks[child] < ranks[expansion.parent]:
+                    lineage.frontier = child
+                    lineage.path = lineage.path + (child,)
+                    lineage.frontier_expanded = False
+                    if expansion.source == "prefix_lineage_relay":
+                        advanced_relay += 1
+                    else:
+                        advanced_global += 1
+                lineage.pending_child = None
+                lineage.reserved = False
+        self.pending_lineage_expansions.clear()
+        self.relay_advances += advanced_relay
+        self.global_lineage_advances += advanced_global
+        return {
+            "relay_advanced": advanced_relay,
+            "global_advanced": advanced_global,
+            "unevaluated_reopened": rejected,
+        }
 
     @property
     def intrinsic_coefficient(self) -> float:
@@ -833,6 +1018,7 @@ class GeneticFlowOptimizer:
     def generate_policy_lane(self, blocked: set[str]):
         proposals: List[str] = []
         trajectories: List[List[int]] = []
+        parentage: Dict[str, Tuple[str, ...]] = {}
         for _ in range(4):
             sampled = self.sample_policy(96, self.intrinsic_coefficient)
             trajectories.extend(sampled)
@@ -846,8 +1032,9 @@ class GeneticFlowOptimizer:
                     self.local_duplicate += 1
                     continue
                 proposals.append(canonical)
+                parentage[canonical] = ()
                 if len(proposals) == POLICY_SLOTS:
-                    return proposals, trajectories
+                    return proposals, trajectories, parentage
         # A model sample can be repaired at graph level without selecting corpus rows.
         for _ in range(240):
             parent = self.choose_rank_parent()
@@ -855,30 +1042,45 @@ class GeneticFlowOptimizer:
             if child is None or child in blocked or child in proposals:
                 continue
             proposals.append(child)
+            parentage[child] = (parent.smiles,)
             encoded = self.encode_generated(child)
             if encoded is not None:
                 trajectories.append(encoded)
             if len(proposals) == POLICY_SLOTS:
-                return proposals, trajectories
+                return proposals, trajectories, parentage
+        constructed_start = len(proposals)
         self.fill_constructed(proposals, blocked, POLICY_SLOTS, trajectories)
-        return proposals, trajectories
+        for candidate in proposals[constructed_start:]:
+            parentage[candidate] = ()
+        return proposals, trajectories, parentage
 
-    def generate_graph_lane(self, blocked: set[str]):
+    def construct_graph_child(
+        self, first: Observation, second: Observation
+    ) -> Tuple[Optional[str], Tuple[str, ...]]:
+        child: Optional[str] = None
+        parents = (first.smiles,)
+        if len(self.observations) >= 2 and self.rng.random() < 0.82:
+            child = graph_crossover(first.smiles, second.smiles, self.rng)
+            if child is not None:
+                parents = tuple(dict.fromkeys((first.smiles, second.smiles)))
+        if child is None:
+            child = first.smiles
+        if self.rng.random() < 0.90 or child == first.smiles:
+            mutated = graph_mutation(child, self.rng)
+            if mutated is not None:
+                child = mutated
+        return canonicalize(child), parents
+
+    def generate_graph_lane(self, blocked: set[str], target: int = GRAPH_SLOTS):
+        if target < 1 or target > GRAPH_SLOTS:
+            raise ValueError("Graph-GA lane target must be between one and five")
         proposals: List[str] = []
         trajectories: List[List[int]] = []
+        parentage: Dict[str, Tuple[str, ...]] = {}
         for _ in range(600):
             first = self.choose_rank_parent()
             second = self.choose_rank_parent()
-            child: Optional[str] = None
-            if len(self.observations) >= 2 and self.rng.random() < 0.82:
-                child = graph_crossover(first.smiles, second.smiles, self.rng)
-            if child is None:
-                child = first.smiles
-            if self.rng.random() < 0.90 or child == first.smiles:
-                mutated = graph_mutation(child, self.rng)
-                if mutated is not None:
-                    child = mutated
-            child = canonicalize(child)
+            child, parents = self.construct_graph_child(first, second)
             if child is None:
                 self.local_invalid += 1
                 continue
@@ -889,10 +1091,44 @@ class GeneticFlowOptimizer:
                 self.local_duplicate += 1
                 continue
             proposals.append(child)
-            if len(proposals) == GRAPH_SLOTS:
-                return proposals, trajectories
-        self.fill_constructed(proposals, blocked, GRAPH_SLOTS, trajectories)
-        return proposals, trajectories
+            parentage[child] = parents
+            if len(proposals) == target:
+                return proposals, trajectories, parentage
+        constructed_start = len(proposals)
+        self.fill_constructed(proposals, blocked, target, trajectories)
+        for candidate in proposals[constructed_start:]:
+            parentage[candidate] = ()
+        return proposals, trajectories, parentage
+
+    def generate_prefix_relay(
+        self, lineage: PrefixLineage, blocked: set[str]
+    ) -> Tuple[Optional[str], List[List[int]], Tuple[str, ...]]:
+        parent = self.by_smiles.get(lineage.frontier)
+        if parent is None:
+            return None, [], ()
+        # Failed relay construction must restore the original global Graph-GA
+        # path, including its deterministic RNG stream and generation counters.
+        rng_state = self.rng.getstate()
+        invalid_before = self.local_invalid
+        duplicate_before = self.local_duplicate
+        trajectories: List[List[int]] = []
+        for _ in range(RELAY_ATTEMPTS):
+            second = self.choose_rank_parent()
+            child, parents = self.construct_graph_child(parent, second)
+            if child is None:
+                self.local_invalid += 1
+                continue
+            encoded = self.encode_generated(child)
+            if encoded is not None:
+                trajectories.append(encoded)
+            if child in blocked:
+                self.local_duplicate += 1
+                continue
+            return child, trajectories, parents
+        self.rng.setstate(rng_state)
+        self.local_invalid = invalid_before
+        self.local_duplicate = duplicate_before
+        return None, [], ()
 
     def constructed_smiles(self) -> Optional[str]:
         suffixes = (
@@ -928,44 +1164,149 @@ class GeneticFlowOptimizer:
         if not self.auxiliary_ready:
             scout_trajectories = self.sample_policy(96, 0.0)
             self.train_intrinsic_flow(scout_trajectories)
+        invalid_before = self.local_invalid
+        duplicate_before = self.local_duplicate
         blocked = self.seen | self.emitted
-        policy, policy_trajectories = self.generate_policy_lane(blocked)
+        policy, policy_trajectories, policy_parentage = self.generate_policy_lane(
+            blocked
+        )
         graph_blocked = blocked | set(policy)
-        graph, graph_trajectories = self.generate_graph_lane(graph_blocked)
+        relay_lineage = self.best_underexpanded_prefix_lineage()
+        relay_smiles: Optional[str] = None
+        global_graph_slots = GRAPH_SLOTS
+        if relay_lineage is None:
+            graph, graph_trajectories, graph_parentage = self.generate_graph_lane(
+                graph_blocked
+            )
+            for child in graph:
+                self.register_graph_followup(
+                    child, graph_parentage[child], "rank_graph_ga"
+                )
+        else:
+            # The reservation is state-only and consumes no RNG, so the other
+            # four suggestions retain the parent's global Graph-GA hot path.
+            relay_lineage.reserved = True
+            graph, graph_trajectories, graph_parentage = self.generate_graph_lane(
+                graph_blocked, GRAPH_SLOTS - 1
+            )
+            for child in graph:
+                self.register_graph_followup(
+                    child, graph_parentage[child], "rank_graph_ga"
+                )
+            relay_smiles, relay_trajectories, relay_parents = self.generate_prefix_relay(
+                relay_lineage, graph_blocked | set(graph)
+            )
+            if relay_smiles is not None:
+                graph.append(relay_smiles)
+                graph_trajectories.extend(relay_trajectories)
+                graph_parentage[relay_smiles] = relay_parents
+                self.register_graph_followup(
+                    relay_smiles,
+                    relay_parents,
+                    "prefix_lineage_relay",
+                    relay_root=relay_lineage.root,
+                )
+                # A crossover mate can itself be another current prefix
+                # frontier.  Credit that exact parent opportunistically while
+                # keeping the single reserved relay assigned to its target.
+                self.register_graph_followup(
+                    relay_smiles, relay_parents, "rank_graph_ga"
+                )
+                self.relay_suggestions += 1
+                global_graph_slots = GRAPH_SLOTS - 1
+            else:
+                relay_lineage.reserved = False
+                fallback, fallback_trajectories, fallback_parentage = (
+                    self.generate_graph_lane(
+                        graph_blocked | set(graph),
+                        1,
+                    )
+                )
+                graph.extend(fallback)
+                graph_trajectories.extend(fallback_trajectories)
+                graph_parentage.update(fallback_parentage)
+                for child in fallback:
+                    self.register_graph_followup(
+                        child, fallback_parentage[child], "rank_graph_ga"
+                    )
         self.train_intrinsic_flow(policy_trajectories + graph_trajectories)
         suggestions = policy + graph
         if len(policy) != POLICY_SLOTS or len(graph) != GRAPH_SLOTS or len(suggestions) != 10:
             raise RuntimeError("proposal lane allocation did not produce five plus five")
         if len(set(suggestions)) != 10 or any(canonicalize(item) != item for item in suggestions):
             raise RuntimeError("proposal batch failed local canonical uniqueness checks")
-        for index, smiles in enumerate(suggestions):
-            source = "prefix_flow_policy" if index < POLICY_SLOTS else "rank_graph_ga"
+        for smiles in policy:
             self.emitted.add(smiles)
-            self.emitted_source[smiles] = source
+            self.emitted_metadata[smiles] = self.make_emission(
+                smiles, "prefix_flow_policy", policy_parentage[smiles]
+            )
+        for smiles in graph:
+            source = (
+                "prefix_lineage_relay"
+                if relay_smiles is not None and smiles == relay_smiles
+                else "rank_graph_ga"
+            )
+            self.emitted.add(smiles)
+            self.emitted_metadata[smiles] = self.make_emission(
+                smiles, source, graph_parentage[smiles]
+            )
+        eligible_lineages = sum(
+            1
+            for lineage in self.prefix_lineages.values()
+            if not lineage.frontier_expanded
+            and lineage.pending_child is None
+            and not lineage.reserved
+        )
         log_json(
             {
                 "event": "suggest",
                 "round": self.round,
                 "policy_slots": POLICY_SLOTS,
                 "rank_graph_ga_slots": GRAPH_SLOTS,
+                "global_graph_ga_slots": global_graph_slots,
+                "prefix_lineage_relay_slots": int(relay_smiles is not None),
+                "prefix_lineages": len(self.prefix_lineages),
+                "eligible_prefix_lineages_next": eligible_lineages,
                 "intrinsic_coefficient": round(self.intrinsic_coefficient, 6),
                 "accepted_proposals": self.accepted_proposals,
                 "local_invalid_total": self.local_invalid,
                 "local_duplicate_total": self.local_duplicate,
+                "generation_stats": {
+                    "batch": {
+                        "invalid": self.local_invalid - invalid_before,
+                        "duplicate": self.local_duplicate - duplicate_before,
+                    },
+                    "cumulative": {
+                        "invalid": self.local_invalid,
+                        "duplicate": self.local_duplicate,
+                    },
+                },
             }
         )
         return suggestions
 
     def observe(self, message: Dict[str, Any]) -> None:
         accepted = message.get("accepted", [])
+        accepted_smiles: set[str] = set()
         for entry in accepted:
             canonical = canonicalize(
                 str(entry.get("canonical_smiles") or entry.get("smiles") or "")
             )
             if canonical is None:
                 continue
-            source = self.emitted_source.get(canonical, "feedback")
-            self.add_observation(canonical, float(entry["score"]), source)
+            metadata = self.emitted_metadata.get(
+                canonical, Emission("feedback", (), ())
+            )
+            added = self.add_observation(
+                canonical,
+                float(entry["score"]),
+                metadata.source,
+                metadata.parents,
+                metadata.prefix_ancestry,
+            )
+            if added is not None:
+                accepted_smiles.add(canonical)
+        lineage_resolution = self.resolve_lineage_expansions(accepted_smiles)
         self.accepted_proposals += len(accepted)
         self.round += 1
         self.train_terminal_flow(steps=10)
@@ -978,6 +1319,11 @@ class GeneticFlowOptimizer:
                 "intrinsic_coefficient_next": round(self.intrinsic_coefficient, 6),
                 "archive": len(self.observations),
                 "log_z": round(float(self.log_z.detach()), 5),
+                "prefix_lineages": len(self.prefix_lineages),
+                "lineage_resolution": lineage_resolution,
+                "relay_suggestions_total": self.relay_suggestions,
+                "relay_advances_total": self.relay_advances,
+                "global_lineage_advances_total": self.global_lineage_advances,
             }
         )
 
