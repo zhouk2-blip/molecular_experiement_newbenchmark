@@ -48,6 +48,13 @@ TRACE_RESERVE_LIMIT = 512
 DIRECT_FALLBACK_ROUNDS = 32
 DIRECT_FALLBACK_BATCH_SIZE = 64
 
+# The absolute value of a standard normal lies below one with this probability.
+# Using that coverage makes the conformal residual quantile a direct
+# multiplicative correction to the GP's nominal one-standard-deviation scale.
+CONFORMAL_ONE_SIGMA_COVERAGE = 0.6826894921370859
+CONFORMAL_MIN_RESIDUALS = PROPOSAL_BATCH_SIZE
+CONFORMAL_MIN_LOCAL_ESS = 2.0
+
 MORGAN_GENERATOR = rdFingerprintGenerator.GetMorganGenerator(
     radius=MORGAN_RADIUS,
     fpSize=FINGERPRINT_SIZE,
@@ -391,6 +398,28 @@ def tanimoto_kernel(left: Tensor, right: Tensor) -> Tensor:
     return intersections / unions
 
 
+def weighted_quantile(
+    values: np.ndarray,
+    weights: np.ndarray,
+    quantile: float,
+) -> float:
+    """Return a deterministic weighted empirical quantile."""
+
+    if values.ndim != 1 or weights.shape != values.shape or len(values) == 0:
+        raise ValueError("weighted quantile requires aligned nonempty vectors")
+    finite = np.isfinite(values) & np.isfinite(weights) & (weights > 0.0)
+    if not bool(finite.any()):
+        raise ValueError("weighted quantile has no positive finite mass")
+    retained_values = values[finite]
+    retained_weights = weights[finite]
+    order = np.argsort(retained_values, kind="stable")
+    ordered_values = retained_values[order]
+    cumulative = np.cumsum(retained_weights[order], dtype=np.float64)
+    target = min(max(float(quantile), 0.0), 1.0) * float(cumulative[-1])
+    index = int(np.searchsorted(cumulative, target, side="left"))
+    return float(ordered_values[min(index, len(ordered_values) - 1)])
+
+
 class ZeroPotential:
     """The only GP cold-start fallback: exact zero potential."""
 
@@ -402,7 +431,7 @@ class ZeroPotential:
 
 
 class TanimotoGP:
-    """Exact task-local count-Morgan/Tanimoto GP and LogPI potential."""
+    """Exact Tanimoto GP with candidate-local LOO-conformal LogPI."""
 
     def __init__(self) -> None:
         self.device = torch.device("cpu")
@@ -413,6 +442,16 @@ class TanimotoGP:
         self.target_mean = 0.0
         self.target_scale = 1.0
         self.best_standardized = 0.0
+        self.loo_absolute_residuals = np.empty(0, dtype=np.float64)
+        self.conformal_quantile_level = CONFORMAL_ONE_SIGMA_COVERAGE
+        self.global_conformal_scale = 1.0
+        self.calibration_mode = "unit-sparse"
+        self.calibration_queries = 0
+        self.calibration_local_queries = 0
+        self.calibration_global_fallback_queries = 0
+        self.calibration_scale_sum = 0.0
+        self.calibration_scale_min = math.inf
+        self.calibration_scale_max = 0.0
 
     @classmethod
     def fit(
@@ -476,7 +515,133 @@ class TanimotoGP:
         if best is None:
             raise RuntimeError("Tanimoto GP covariance was not positive definite")
         _, fitted.noise, fitted.cholesky, fitted.alpha = best
+
+        # For C = K + noise*I and alpha = C^-1 y, exact fixed-hyperparameter
+        # leave-one-out residuals standardized by their LOO predictive standard
+        # deviation are alpha_i / sqrt((C^-1)_ii).  They expose task-local GP
+        # misspecification without spending or sharing any oracle labels.
+        precision_diagonal = torch.diagonal(
+            torch.cholesky_inverse(fitted.cholesky)
+        ).clamp_min(torch.finfo(torch.float64).eps)
+        loo_residuals = (
+            fitted.alpha.squeeze(1) / torch.sqrt(precision_diagonal)
+        )
+        fitted.loo_absolute_residuals = np.asarray(
+            loo_residuals.abs().detach().cpu().numpy(),
+            dtype=np.float64,
+        )
+        finite_residuals = fitted.loo_absolute_residuals[
+            np.isfinite(fitted.loo_absolute_residuals)
+        ]
+        if len(finite_residuals) >= CONFORMAL_MIN_RESIDUALS:
+            # The finite-sample conformal rank is rounded upward.  A single
+            # unit-scale pseudo-observation shrinks sparse task fits toward the
+            # GP's nominal calibration while vanishing as feedback accumulates.
+            fitted.conformal_quantile_level = min(
+                1.0,
+                math.ceil(
+                    (len(finite_residuals) + 1)
+                    * CONFORMAL_ONE_SIGMA_COVERAGE
+                )
+                / len(finite_residuals),
+            )
+            empirical_scale = weighted_quantile(
+                finite_residuals,
+                np.ones(len(finite_residuals), dtype=np.float64),
+                fitted.conformal_quantile_level,
+            )
+            resolution_floor = 1.0 / math.sqrt(len(finite_residuals) + 1.0)
+            empirical_scale = max(empirical_scale, resolution_floor)
+            fitted.global_conformal_scale = math.sqrt(
+                (
+                    len(finite_residuals) * empirical_scale * empirical_scale
+                    + 1.0
+                )
+                / (len(finite_residuals) + 1.0)
+            )
+            fitted.calibration_mode = "candidate-local-loo-conformal"
+        else:
+            fitted.global_conformal_scale = 1.0
+            fitted.calibration_mode = "unit-sparse"
         return fitted
+
+    def candidate_conformal_scales(self, cross: Tensor) -> np.ndarray:
+        """Scale GP uncertainty by local analytic-LOO nonconformity."""
+
+        query_count = int(cross.shape[0])
+        global_scale = max(
+            float(self.global_conformal_scale),
+            np.finfo(np.float64).eps,
+        )
+        if (
+            self.calibration_mode != "candidate-local-loo-conformal"
+            or len(self.loo_absolute_residuals) < CONFORMAL_MIN_RESIDUALS
+        ):
+            self.calibration_global_fallback_queries += query_count
+            return np.full(query_count, global_scale, dtype=np.float64)
+
+        similarities = np.asarray(
+            cross.detach().cpu().numpy(),
+            dtype=np.float64,
+        )
+        scales = np.full(query_count, global_scale, dtype=np.float64)
+        resolution_floor = 1.0 / math.sqrt(
+            len(self.loo_absolute_residuals) + 1.0
+        )
+        global_prior_mass = math.sqrt(len(self.loo_absolute_residuals))
+
+        for row, weights in enumerate(similarities):
+            weights = np.maximum(weights, 0.0)
+            weight_sum = float(weights.sum())
+            squared_weight_sum = float(np.square(weights).sum())
+            if weight_sum <= 0.0 or squared_weight_sum <= 0.0:
+                self.calibration_global_fallback_queries += 1
+                continue
+            effective_sample_size = (
+                weight_sum * weight_sum / squared_weight_sum
+            )
+            if effective_sample_size < CONFORMAL_MIN_LOCAL_ESS:
+                self.calibration_global_fallback_queries += 1
+                continue
+            local_scale = weighted_quantile(
+                self.loo_absolute_residuals,
+                weights,
+                self.conformal_quantile_level,
+            )
+            local_scale = max(local_scale, resolution_floor)
+            # Shrink the local conformal scale toward the better-supported
+            # global task scale according to its Tanimoto effective sample size.
+            local_fraction = effective_sample_size / (
+                effective_sample_size + global_prior_mass
+            )
+            scales[row] = math.exp(
+                local_fraction * math.log(local_scale)
+                + (1.0 - local_fraction) * math.log(global_scale)
+            )
+            self.calibration_local_queries += 1
+        return scales
+
+    def calibration_summary(self) -> dict[str, int | float | str]:
+        count = max(self.calibration_queries, 1)
+        minimum = (
+            self.calibration_scale_min
+            if math.isfinite(self.calibration_scale_min)
+            else self.global_conformal_scale
+        )
+        return {
+            "conformal_mode": self.calibration_mode,
+            "conformal_loo_residuals": len(self.loo_absolute_residuals),
+            "conformal_quantile_level": float(self.conformal_quantile_level),
+            "conformal_global_scale": float(self.global_conformal_scale),
+            "conformal_query_count": self.calibration_queries,
+            "conformal_local_query_count": self.calibration_local_queries,
+            "conformal_global_fallback_count": (
+                self.calibration_global_fallback_queries
+            ),
+            "conformal_scale_min": float(minimum),
+            "conformal_scale_max": float(self.calibration_scale_max),
+            "conformal_scale_mean": float(self.calibration_scale_sum / count),
+        }
 
     @torch.inference_mode()
     def values(self, features: np.ndarray) -> np.ndarray:
@@ -495,7 +660,26 @@ class TanimotoGP:
             upper=False,
         )
         variance = (1.0 - solved.square().sum(dim=0)).clamp_min(1.0e-9)
-        improvement = (mean - self.best_standardized) / torch.sqrt(variance)
+        conformal_scales = self.candidate_conformal_scales(cross)
+        conformal_scale_tensor = torch.as_tensor(
+            conformal_scales,
+            dtype=torch.float64,
+            device=self.device,
+        )
+        improvement = (
+            (mean - self.best_standardized)
+            / (torch.sqrt(variance) * conformal_scale_tensor)
+        )
+        self.calibration_queries += len(conformal_scales)
+        self.calibration_scale_sum += float(conformal_scales.sum())
+        self.calibration_scale_min = min(
+            self.calibration_scale_min,
+            float(conformal_scales.min()),
+        )
+        self.calibration_scale_max = max(
+            self.calibration_scale_max,
+            float(conformal_scales.max()),
+        )
         log_pi = np.asarray(
             log_ndtr(improvement.detach().cpu().numpy()),
             dtype=np.float64,
@@ -639,10 +823,13 @@ class MultipleTryCowboys:
             )
             return
         self.potential = fitted
-        self.potential_mode = "logpi"
+        self.potential_mode = "candidate-local-loo-conformal-logpi"
         diagnostic(
             f"tanimoto_gp labels={len(targets)} noise={fitted.noise:.4f} "
-            f"incumbent={float(targets.max()):.6f} potential=logpi"
+            f"incumbent={float(targets.max()):.6f} "
+            f"potential={self.potential_mode} "
+            f"loo_residuals={len(fitted.loo_absolute_residuals)} "
+            f"global_conformal_scale={fitted.global_conformal_scale:.6f}"
         )
 
     def decode_latents(
@@ -1085,6 +1272,9 @@ class MultipleTryCowboys:
             "selection_pool_unique",
             "reserve_selected",
             "direct_selected",
+            "conformal_query_count",
+            "conformal_local_query_count",
+            "conformal_global_fallback_count",
             "emitted",
         )
         self.generation_totals["batches"] += 1
@@ -1161,6 +1351,21 @@ class MultipleTryCowboys:
             [trace_pool[smiles].phi for smiles in suggestions],
             dtype=np.float64,
         )
+        if isinstance(self.potential, TanimotoGP):
+            calibration_stats = self.potential.calibration_summary()
+        else:
+            calibration_stats = {
+                "conformal_mode": self.potential_mode,
+                "conformal_loo_residuals": 0,
+                "conformal_quantile_level": 0.0,
+                "conformal_global_scale": 1.0,
+                "conformal_query_count": 0,
+                "conformal_local_query_count": 0,
+                "conformal_global_fallback_count": 0,
+                "conformal_scale_min": 1.0,
+                "conformal_scale_max": 1.0,
+                "conformal_scale_mean": 1.0,
+            }
         if direct_added:
             generation_path = "mtm_trace_direct_fallback"
         elif reserve_added:
@@ -1198,6 +1403,7 @@ class MultipleTryCowboys:
             "selected_logpi_min": float(selected_phi.min()),
             "emitted": len(suggestions),
         }
+        batch_stats.update(calibration_stats)
 
         diagnostic(
             f"multiple_try_pcn batch={self.batch_index} "
