@@ -4,7 +4,9 @@
 Preparation learns an absorbing-mask denoiser over complete, attachment-typed
 BRICS fragments from the *unlabelled* GuacaMol training corpus.  The resulting
 model is immutable during every objective session.  At run time, objective
-feedback is used only by an exact Morgan-count Tanimoto Gaussian process.
+feedback is used only by a task-local ensemble of exact fingerprint-Tanimoto
+Gaussian processes.  Held-out feedback from each completed batch updates
+prequential predictive-likelihood weights before the views are refit.
 
 Each proposal batch contains sixteen fragment-remasked de-novo particles.  At
 three reverse-diffusion checkpoints every particle draws three children from
@@ -14,7 +16,7 @@ log-mean-exp of the two clean-completion values is used to resample the child.
 Thus partial SAFE states are never assigned a molecular score.  Every
 canonical unseen clean completion is also retained in a bounded batch-local
 archive.  After the final descendants are decoded, the archive and descendants
-are ranked together by one correlated GP posterior draw.  The fixed
+are ranked together by one fused correlated ensemble-posterior draw.  The fixed
 16 * 3 * 3 * 2 construction still makes exactly 288 auxiliary completions per
 batch.
 
@@ -34,7 +36,7 @@ import re
 import sys
 import time
 from dataclasses import dataclass
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
 import numpy as np
 from rdkit import Chem, DataStructs, RDLogger
@@ -74,6 +76,9 @@ ROLLOUT_ARCHIVE_CAP = AUXILIARY_COMPLETION_CAP
 
 GP_NOISE = 0.05
 GP_JITTER = 1.0e-6
+PREQUENTIAL_EVIDENCE_DISCOUNT = 0.85
+PREQUENTIAL_LOG_SCORE_FLOOR = -20.0
+PREQUENTIAL_LOG_SCORE_CEILING = 3.0
 SOFT_VALUE_TEMPERATURE = 1.0
 
 DUMMY_RE = re.compile(r"\[(\d+)\*\]")
@@ -808,20 +813,79 @@ def run_prepare(args) -> int:
 
 
 # ---------------------------------------------------------------------------
-# Exact task-local Morgan-count Tanimoto Gaussian process
+# Prequentially weighted task-local fingerprint-Tanimoto GP ensemble
 # ---------------------------------------------------------------------------
 
-def morgan_count_fingerprint(smiles: str):
+def morgan_count_fingerprint(smiles: str, radius: int):
     mol = Chem.MolFromSmiles(smiles)
     if mol is None:
         return None
     return AllChem.GetMorganFingerprint(
         mol,
-        radius=2,
+        radius=int(radius),
         useChirality=True,
         useBondTypes=True,
         useCounts=True,
     )
+
+
+def morgan_feature_fingerprint(smiles: str):
+    mol = Chem.MolFromSmiles(smiles)
+    if mol is None:
+        return None
+    return AllChem.GetMorganFingerprintAsBitVect(
+        mol,
+        radius=2,
+        nBits=2048,
+        useChirality=True,
+        useFeatures=True,
+    )
+
+
+def rdkit_path_fingerprint(smiles: str):
+    mol = Chem.MolFromSmiles(smiles)
+    if mol is None:
+        return None
+    return Chem.RDKFingerprint(
+        mol,
+        minPath=1,
+        maxPath=7,
+        fpSize=2048,
+        nBitsPerHash=2,
+        useHs=False,
+    )
+
+
+def atom_pair_fingerprint(smiles: str):
+    mol = Chem.MolFromSmiles(smiles)
+    if mol is None:
+        return None
+    return AllChem.GetHashedAtomPairFingerprint(
+        mol,
+        nBits=2048,
+        includeChirality=True,
+    )
+
+
+def torsion_fingerprint(smiles: str):
+    mol = Chem.MolFromSmiles(smiles)
+    if mol is None:
+        return None
+    return AllChem.GetHashedTopologicalTorsionFingerprint(
+        mol,
+        nBits=2048,
+        includeChirality=True,
+    )
+
+
+FINGERPRINT_VIEWS: Tuple[Tuple[str, Callable[[str], Any]], ...] = (
+    ("morgan_count_r2", lambda value: morgan_count_fingerprint(value, 2)),
+    ("morgan_count_r3", lambda value: morgan_count_fingerprint(value, 3)),
+    ("morgan_feature_r2", morgan_feature_fingerprint),
+    ("rdkit_path", rdkit_path_fingerprint),
+    ("atom_pair", atom_pair_fingerprint),
+    ("topological_torsion", torsion_fingerprint),
+)
 
 
 def tanimoto_matrix(first: Sequence[Any], second: Sequence[Any]) -> np.ndarray:
@@ -846,13 +910,24 @@ def tanimoto_matrix(first: Sequence[Any], second: Sequence[Any]) -> np.ndarray:
 
 
 class ExactTanimotoGP:
-    """Exact non-sparse GP refit on every accepted feedback batch."""
+    """One exact non-sparse GP view, refit after every feedback batch."""
 
-    def __init__(self, torch, device, seed: int):
+    def __init__(
+        self,
+        torch,
+        device,
+        seed: int,
+        name: str,
+        fingerprint_fn: Callable[[str], Any],
+        view_index: int,
+    ):
         self.torch = torch
         self.device = device
+        self.name = str(name)
+        self.fingerprint_fn = fingerprint_fn
+        self.fingerprint_cache: Dict[str, Any] = {}
         self.generator = torch.Generator(device=device)
-        self.generator.manual_seed(int(seed) + 7001)
+        self.generator.manual_seed(int(seed) + 7001 + 104729 * int(view_index))
         self.train_fingerprints: List[Any] = []
         self.cholesky = None
         self.alpha = None
@@ -865,11 +940,16 @@ class ExactTanimotoGP:
     def size(self) -> int:
         return len(self.train_fingerprints)
 
+    def fingerprint(self, smiles: str):
+        if smiles not in self.fingerprint_cache:
+            self.fingerprint_cache[smiles] = self.fingerprint_fn(smiles)
+        return self.fingerprint_cache[smiles]
+
     def fit(self, observations: Sequence[Tuple[str, float]]) -> None:
         fingerprints: List[Any] = []
         scores: List[float] = []
         for smiles, raw_score in observations:
-            fingerprint = morgan_count_fingerprint(smiles)
+            fingerprint = self.fingerprint(smiles)
             score = float(raw_score)
             if fingerprint is None or not math.isfinite(score):
                 continue
@@ -918,22 +998,21 @@ class ExactTanimotoGP:
         # unperturbed; no arbitrary posterior direction is manufactured.
         self.active = len(scores) >= 3 and float(np.ptp(values)) > 1.0e-10
 
-    def posterior_draw(self, smiles: Sequence[Optional[str]]) -> np.ndarray:
-        output = np.full(len(smiles), np.nan, dtype=np.float64)
-        if not self.active or self.cholesky is None or self.alpha is None:
-            return output
+    def _posterior_tensors(self, smiles: Sequence[Optional[str]]):
+        if self.cholesky is None or self.alpha is None:
+            return None
         query_fingerprints: List[Any] = []
         query_indices: List[int] = []
         for index, value in enumerate(smiles):
             if value is None:
                 continue
-            fingerprint = morgan_count_fingerprint(value)
+            fingerprint = self.fingerprint(value)
             if fingerprint is None:
                 continue
             query_indices.append(index)
             query_fingerprints.append(fingerprint)
         if not query_fingerprints:
-            return output
+            return None
 
         cross = tanimoto_matrix(query_fingerprints, self.train_fingerprints)
         prior = tanimoto_matrix(query_fingerprints, query_fingerprints)
@@ -952,10 +1031,48 @@ class ExactTanimotoGP:
         covariance = covariance + self.torch.diag(
             self.torch.clamp(1.0e-8 - diagonal, min=0.0)
         )
+        return query_indices, mean[:, 0], covariance
+
+    def predictive_moments(
+        self, smiles: Sequence[Optional[str]]
+    ) -> Tuple[np.ndarray, np.ndarray]:
+        means = np.full(len(smiles), np.nan, dtype=np.float64)
+        variances = np.full(len(smiles), np.nan, dtype=np.float64)
+        posterior = self._posterior_tensors(smiles)
+        if posterior is None:
+            return means, variances
+        query_indices, normalized_mean, covariance = posterior
+        raw_mean = normalized_mean * self.y_scale + self.y_mean
+        # Prequential likelihood scores the next noisy oracle observation, not
+        # only the latent function, so the fitted observation noise is included.
+        raw_variance = (
+            self.torch.clamp(self.torch.diagonal(covariance), min=1.0e-8)
+            + GP_NOISE
+        ) * (self.y_scale ** 2)
+        mean_values = raw_mean.detach().cpu().numpy().tolist()
+        variance_values = raw_variance.detach().cpu().numpy().tolist()
+        for index, mean_value, variance_value in zip(
+            query_indices, mean_values, variance_values
+        ):
+            means[index] = float(mean_value)
+            variances[index] = max(float(variance_value), 1.0e-12)
+        return means, variances
+
+    def posterior_draw_components(
+        self, smiles: Sequence[Optional[str]]
+    ) -> Tuple[np.ndarray, np.ndarray]:
+        draws = np.full(len(smiles), np.nan, dtype=np.float64)
+        means = np.full(len(smiles), np.nan, dtype=np.float64)
+        if not self.active:
+            return draws, means
+        posterior = self._posterior_tensors(smiles)
+        if posterior is None:
+            return draws, means
+        query_indices, normalized_mean, covariance = posterior
 
         root = None
         identity = self.torch.eye(
-            len(query_fingerprints), dtype=self.torch.float64, device=self.device
+            len(query_indices), dtype=self.torch.float64, device=self.device
         )
         for jitter in (1.0e-7, 1.0e-6, 1.0e-5, 1.0e-4):
             try:
@@ -964,7 +1081,7 @@ class ExactTanimotoGP:
             except Exception:
                 root = None
         epsilon = self.torch.randn(
-            len(query_fingerprints),
+            len(query_indices),
             dtype=self.torch.float64,
             device=self.device,
             generator=self.generator,
@@ -973,15 +1090,182 @@ class ExactTanimotoGP:
             marginal = self.torch.sqrt(
                 self.torch.clamp(self.torch.diagonal(covariance), min=1.0e-8)
             )
-            normalized_draw = mean[:, 0] + marginal * epsilon
+            normalized_draw = normalized_mean + marginal * epsilon
         else:
-            normalized_draw = mean[:, 0] + root @ epsilon
-        draw = (
+            normalized_draw = normalized_mean + root @ epsilon
+        raw_draw = (
             normalized_draw * self.y_scale + self.y_mean
         ).detach().cpu().numpy()
-        for index, value in zip(query_indices, draw.tolist()):
-            output[index] = float(value)
+        raw_mean = (
+            normalized_mean * self.y_scale + self.y_mean
+        ).detach().cpu().numpy()
+        for index, draw_value, mean_value in zip(
+            query_indices, raw_draw.tolist(), raw_mean.tolist()
+        ):
+            draws[index] = float(draw_value)
+            means[index] = float(mean_value)
+        return draws, means
+
+
+class PrequentialTanimotoEnsemble:
+    """Multi-view GP guidance weighted by held-out batch predictive likelihood."""
+
+    def __init__(self, torch, device, seed: int):
+        self.models = [
+            ExactTanimotoGP(
+                torch=torch,
+                device=device,
+                seed=seed,
+                name=name,
+                fingerprint_fn=fingerprint_fn,
+                view_index=index,
+            )
+            for index, (name, fingerprint_fn) in enumerate(FINGERPRINT_VIEWS)
+        ]
+        self.names = [model.name for model in self.models]
+        self.log_evidence = np.zeros(len(self.models), dtype=np.float64)
+        self.weights = np.full(
+            len(self.models), 1.0 / len(self.models), dtype=np.float64
+        )
+        self.last_log_scores = np.full(len(self.models), np.nan, dtype=np.float64)
+        self.y_scale = 1.0
+        self.incumbent = 0.0
+
+    @property
+    def size(self) -> int:
+        return self.models[0].size if self.models else 0
+
+    @property
+    def active(self) -> bool:
+        return any(model.active for model in self.models)
+
+    def _sync_targets(self, observations: Sequence[Tuple[str, float]]) -> None:
+        values = np.asarray(
+            [
+                float(score)
+                for _smiles, score in observations
+                if math.isfinite(float(score))
+            ],
+            dtype=np.float64,
+        )
+        if not len(values):
+            self.y_scale = 1.0
+            self.incumbent = 0.0
+            return
+        self.y_scale = max(float(np.std(values)), 1.0e-3)
+        self.incumbent = float(np.max(values))
+
+    def fit_initial(self, observations: Sequence[Tuple[str, float]]) -> None:
+        for model in self.models:
+            model.fit(observations)
+        self._sync_targets(observations)
+
+    def update(
+        self,
+        new_observations: Sequence[Tuple[str, float]],
+        all_observations: Sequence[Tuple[str, float]],
+    ) -> None:
+        query = [smiles for smiles, _score in new_observations]
+        targets = np.asarray(
+            [float(score) for _smiles, score in new_observations],
+            dtype=np.float64,
+        )
+        batch_scores = np.full(len(self.models), np.nan, dtype=np.float64)
+        if query:
+            for index, model in enumerate(self.models):
+                means, variances = model.predictive_moments(query)
+                valid = (
+                    np.isfinite(means)
+                    & np.isfinite(variances)
+                    & (variances > 0.0)
+                    & np.isfinite(targets)
+                )
+                if not bool(valid.any()):
+                    continue
+                log_scores = -0.5 * (
+                    np.log(2.0 * math.pi * variances[valid])
+                    + ((targets[valid] - means[valid]) ** 2) / variances[valid]
+                )
+                log_scores = np.clip(
+                    log_scores,
+                    PREQUENTIAL_LOG_SCORE_FLOOR,
+                    PREQUENTIAL_LOG_SCORE_CEILING,
+                )
+                batch_scores[index] = float(np.mean(log_scores))
+
+            finite = np.isfinite(batch_scores)
+            if bool(finite.any()):
+                missing_score = min(
+                    float(np.min(batch_scores[finite])),
+                    PREQUENTIAL_LOG_SCORE_FLOOR,
+                )
+                complete_scores = np.where(finite, batch_scores, missing_score)
+                self.log_evidence = (
+                    PREQUENTIAL_EVIDENCE_DISCOUNT * self.log_evidence
+                    + complete_scores
+                )
+                centered = self.log_evidence - float(np.max(self.log_evidence))
+                unnormalized = np.exp(np.clip(centered, -60.0, 0.0))
+                total = float(np.sum(unnormalized))
+                if math.isfinite(total) and total > 0.0:
+                    self.weights = unnormalized / total
+        self.last_log_scores = batch_scores
+        # Crucially, held-out scores above are computed against the old models;
+        # only then may the just-observed labels enter all six exact GP fits.
+        for model in self.models:
+            model.fit(all_observations)
+        self._sync_targets(all_observations)
+
+    def posterior_draw(self, smiles: Sequence[Optional[str]]) -> np.ndarray:
+        output = np.full(len(smiles), np.nan, dtype=np.float64)
+        if not self.active:
+            return output
+        view_draws: List[np.ndarray] = []
+        view_means: List[np.ndarray] = []
+        for model in self.models:
+            draws, means = model.posterior_draw_components(smiles)
+            view_draws.append(draws)
+            view_means.append(means)
+        draw_matrix = np.stack(view_draws, axis=0)
+        mean_matrix = np.stack(view_means, axis=0)
+
+        for column in range(len(smiles)):
+            available = np.isfinite(draw_matrix[:, column]) & np.isfinite(
+                mean_matrix[:, column]
+            )
+            if not bool(available.any()):
+                continue
+            local_weights = self.weights[available]
+            local_total = float(np.sum(local_weights))
+            if not math.isfinite(local_total) or local_total <= 0.0:
+                local_weights = np.full(
+                    int(available.sum()), 1.0 / int(available.sum()), dtype=np.float64
+                )
+            else:
+                local_weights = local_weights / local_total
+            local_means = mean_matrix[available, column]
+            local_draws = draw_matrix[available, column]
+            fused_mean = float(np.dot(local_weights, local_means))
+            # Independent joint draws from each view are fused as a weighted
+            # latent sum.  sqrt(weights) preserves the convex combination of
+            # posterior covariances instead of spuriously collapsing Thompson
+            # uncertainty when several geometries remain plausible.
+            centered_draw = float(
+                np.dot(np.sqrt(local_weights), local_draws - local_means)
+            )
+            output[column] = fused_mean + centered_draw
         return output
+
+    def weight_dict(self) -> Dict[str, float]:
+        return {
+            name: float(weight) for name, weight in zip(self.names, self.weights)
+        }
+
+    def score_dict(self) -> Dict[str, Optional[float]]:
+        return {
+            name: (float(score) if math.isfinite(float(score)) else None)
+            for name, score in zip(self.names, self.last_log_scores)
+        }
 
 
 # ---------------------------------------------------------------------------
@@ -1057,8 +1341,10 @@ class SoftValueGenMol:
         if len(self.observations) < BATCH_SIZE:
             raise ValueError("init did not provide ten valid scored molecules")
 
-        self.gp = ExactTanimotoGP(self.torch, self.device, self.seed)
-        self.gp.fit(self.observations)
+        self.gp = PrequentialTanimotoEnsemble(
+            self.torch, self.device, self.seed
+        )
+        self.gp.fit_initial(self.observations)
         self.batch_index = 0
         self.pending: List[str] = []
         jlog(
@@ -1070,6 +1356,8 @@ class SoftValueGenMol:
                 ),
                 "gp_rows": self.gp.size,
                 "gp_active": self.gp.active,
+                "gp_views": list(self.gp.names),
+                "gp_weights": self.gp.weight_dict(),
             }
         )
 
@@ -1487,10 +1775,10 @@ class SoftValueGenMol:
                 % len(merged_pool)
             )
 
-        # One call constructs the full exact conditional covariance over the
-        # merged pool, so all ten selections are the highest entries of the
-        # same correlated Thompson draw rather than independent marginals or
-        # separately ranked rollout/terminal subsets.
+        # Each view constructs its full exact conditional covariance over the
+        # merged pool.  Their task-local likelihood-weighted latent sum is one
+        # fused correlated Thompson draw, so all ten selections still share a
+        # joint realization rather than independently sampled marginals.
         pool_draws = self.gp.posterior_draw(merged_pool)
         finite_pool_draws = int(np.isfinite(pool_draws).sum())
         if self.gp.active and finite_pool_draws:
@@ -1551,12 +1839,15 @@ class SoftValueGenMol:
                 "selected_from_terminal_pool_only": selected_terminal_only,
                 "gp_rows": self.gp.size,
                 "gp_active": self.gp.active,
+                "gp_views": list(self.gp.names),
+                "gp_weights": self.gp.weight_dict(),
             }
         )
         return batch
 
     def observe(self, message: Dict[str, Any]) -> None:
         accepted_count = 0
+        new_observations: List[Tuple[str, float]] = []
         for row in message.get("accepted", []):
             raw_smiles = row.get("canonical_smiles") or row.get("smiles") or ""
             canonical = canonicalize(str(raw_smiles))
@@ -1565,14 +1856,17 @@ class SoftValueGenMol:
                 continue
             self.seen.add(canonical)
             self.observations.append((canonical, score))
+            new_observations.append((canonical, score))
             accepted_count += 1
         for row in message.get("rejected", []):
             canonical = canonicalize(str(row.get("smiles", "")))
             if canonical is not None:
                 self.seen.add(canonical)
-        # The exact Cholesky factor and posterior are rebuilt after every batch;
-        # no labels or state survive an objective-process restart.
-        self.gp.fit(self.observations)
+        # Score the accepted batch against the six pre-update predictive
+        # distributions, update task-local view weights, and only then rebuild
+        # every exact Cholesky factor with the new labels.  No label, evidence,
+        # or ensemble state survives an objective-process restart.
+        self.gp.update(new_observations, self.observations)
         jlog(
             {
                 "event": "feedback",
@@ -1581,6 +1875,8 @@ class SoftValueGenMol:
                 "gp_rows": self.gp.size,
                 "gp_active": self.gp.active,
                 "best": self.gp.incumbent,
+                "gp_weights": self.gp.weight_dict(),
+                "prequential_log_scores": self.gp.score_dict(),
             }
         )
 
