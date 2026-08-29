@@ -571,6 +571,9 @@ class MultipleTryCowboys:
         self.attempted: set[str] = set()
         self.feature_cache: dict[str, np.ndarray] = {}
         self.chains: list[ChainState] = []
+        self.accepted_reserves: list[list[str]] = [
+            [] for _ in range(CHAIN_COUNT)
+        ]
         self.potential: TanimotoGP | ZeroPotential | None = None
         self.potential_mode = "unfitted"
         self.batch_index = 0
@@ -868,8 +871,6 @@ class MultipleTryCowboys:
         batch_seen: set[str],
     ) -> None:
         for chain_index in sorted(accepted_states):
-            if outputs[chain_index] is not None:
-                continue
             candidate = accepted_states[chain_index]
             if (
                 candidate in self.observed
@@ -877,8 +878,33 @@ class MultipleTryCowboys:
                 or candidate in batch_seen
             ):
                 continue
-            outputs[chain_index] = candidate
-            batch_seen.add(candidate)
+            if outputs[chain_index] is None:
+                outputs[chain_index] = candidate
+                batch_seen.add(candidate)
+            elif candidate not in self.accepted_reserves[chain_index]:
+                self.accepted_reserves[chain_index].append(candidate)
+
+    def capture_reserved(
+        self,
+        outputs: list[str | None],
+        batch_seen: set[str],
+    ) -> None:
+        """Use only chain-local states accepted by earlier MTM transitions."""
+
+        for chain_index, reserve in enumerate(self.accepted_reserves):
+            if outputs[chain_index] is not None:
+                continue
+            while reserve:
+                candidate = reserve.pop(0)
+                if (
+                    candidate in self.observed
+                    or candidate in self.attempted
+                    or candidate in batch_seen
+                ):
+                    continue
+                outputs[chain_index] = candidate
+                batch_seen.add(candidate)
+                break
 
     def suggest(self) -> list[str]:
         if self.potential is None:
@@ -911,6 +937,7 @@ class MultipleTryCowboys:
             fill_stats.add(step_stats)
             self.capture_unseen(accepted, outputs, batch_seen)
 
+        self.capture_reserved(outputs, batch_seen)
         missing = [
             index for index, candidate in enumerate(outputs) if candidate is None
         ]
