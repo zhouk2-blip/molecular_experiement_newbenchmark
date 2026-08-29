@@ -46,9 +46,12 @@ Method (InVirtuoGen family, arXiv:2509.26405 / github.com/invirtuolabs/InVirtuoG
   that is bit-identical to the modal label of a tie-saturated batch and, when
   the history carries no above-modal molecule at all, reverts sampling to
   prior-plus-length-diversity.
-* Acquisition ....... every accepted batch also updates predictive-likelihood
-  weights over complementary Tanimoto-kernel Gaussian processes (ECFP, FCFP,
-  path, atom-pair, torsion, and MACCS views).  The next round decodes a broad
+* Acquisition ....... a hierarchical Bayesian fragment-factor critic first
+  assigns shrinkage-controlled effects to reusable generic BRICS fragments and
+  to the paired attachment environments that connect them.  Six complementary
+  Tanimoto-kernel Gaussian processes (ECFP, FCFP, path, atom-pair, torsion, and
+  MACCS views) model the remaining whole-molecule residual, and accepted batches
+  update their predictive-likelihood weights.  The next round decodes a broad
   pool from the same de novo flow channels.  Every original valid endpoint is
   protected, then the final uniform-flow categorical state is branched at its
   highest-probability compatible fragment-internal token positions.  Separator
@@ -140,6 +143,13 @@ GP_JITTER = 1e-6
 GP_FINGERPRINTS = ("ecfp", "fcfp", "rdk", "atom_pair", "torsion", "maccs")
 GP_CREDIBLE_PI = 0.05           # upper 95% credible bound reaches the incumbent
 DPP_EIGEN_TOL = 1e-12
+# Group-level prior scales for the hierarchical fragment-factor critic.  A
+# factor seen in few labeled molecules remains close to zero under the shared
+# Gaussian prior; repeated compatible constructions accumulate posterior credit.
+FRAGMENT_FACTOR_SCALE = 0.70
+ATTACHMENT_FACTOR_SCALE = 0.40
+FRAGMENT_FACTOR_NOISE = 0.30
+RESIDUAL_GP_SCALE_FLOOR = 0.12
 TOKEN_RE = re.compile(r"(\[[^\]]+\]|Br|Cl|Si|Se|se|As|@@|%\d{2}|.)")
 DUMMY_RE = re.compile(r"\[(\d+)\*\]")
 LAST_RESORT_TAILS = ("O", "N", "OC", "C(=O)O", "C(=O)N", "OCC", "S", "F",
@@ -1268,6 +1278,18 @@ class Optimizer:
         self.gp_last_weights: Dict[str, float] = {}
         self.gp_last_ei: Tuple[float, float] = (0.0, 0.0)
         self.gp_selector_stats: Dict[str, Any] = {}
+        self.fragment_factor_cache: Dict[
+            str, Dict[Tuple[str, ...], float]
+        ] = {}
+        self.fragment_model: Optional[Dict[str, Any]] = None
+        self.fragment_model_stats: Dict[str, Any] = {
+            "fragment_surrogate_active": False,
+            "fragment_factor_features": 0,
+            "attachment_pair_features": 0,
+            "shared_fragment_factors": 0,
+            "shared_attachment_pairs": 0,
+            "residual_gp_scale": 1.0,
+        }
         self.mol_cache: Dict[str, Any] = {}
         self.bond_cache: Dict[str, List[Any]] = {}
         self.block_cache: Dict[str, Any] = {}
@@ -1375,7 +1397,181 @@ class Optimizer:
         self.fp_cache[smiles] = fp
         return fp
 
-    # -- complementary-fingerprint structured GPs -----------------------
+    # -- hierarchical fragment factors + residual fingerprint GPs --------
+
+    def fragment_factor_row(self, smiles: str) -> Dict[Tuple[str, ...], float]:
+        """Sparse hierarchical factors for one molecule.
+
+        All BRICS bonds are cut deterministically for the critic (the lexical
+        flow's bounded, randomized representation is deliberately untouched).
+        Generic fragments share one random effect wherever they recur.  Each
+        original cut also contributes a paired endpoint interaction, including
+        the local attachment environments on both sides of the cut.  Within a
+        group the counts are L2-normalized, so the shared group-level prior
+        controls shrinkage rather than molecule size.
+        """
+        cached = self.fragment_factor_cache.get(smiles)
+        if cached is not None:
+            return cached
+        mol = self.mol_for(smiles)
+        if mol is None:
+            self.fragment_factor_cache[smiles] = {}
+            return {}
+        try:
+            bonds = self.bonds_for(smiles, mol)
+            broken = _break_bonds(mol, bonds) if bonds else Chem.Mol(mol)
+            pieces = Chem.GetMolFrags(
+                broken, asMols=True, sanitizeFrags=True
+            )
+        except Exception:
+            self.fragment_factor_cache[smiles] = {}
+            return {}
+
+        fragments: collections.Counter = collections.Counter()
+        endpoints: Dict[int, List[str]] = {}
+        for piece in pieces:
+            try:
+                labeled = Chem.MolToSmiles(
+                    piece, canonical=True, isomericSmiles=True
+                )
+                generic = strip_labels(labeled)
+            except Exception:
+                generic = None
+            if generic is None:
+                continue
+            fragments[generic] += 1
+            for atom in piece.GetAtoms():
+                label = int(atom.GetIsotope())
+                if atom.GetAtomicNum() != 0 or label <= 0:
+                    continue
+                neighbours = list(atom.GetNeighbors())
+                if len(neighbours) != 1:
+                    continue
+                neighbour = neighbours[0]
+                bond = piece.GetBondBetweenAtoms(atom.GetIdx(), neighbour.GetIdx())
+                environment = "%s|%d:%d:%d:%d:%s" % (
+                    generic,
+                    int(neighbour.GetAtomicNum()),
+                    int(neighbour.GetIsAromatic()),
+                    int(neighbour.GetDegree()),
+                    int(neighbour.GetFormalCharge()),
+                    str(bond.GetBondType()) if bond is not None else "NONE",
+                )
+                endpoints.setdefault(label, []).append(environment)
+
+        attachment_pairs: collections.Counter = collections.Counter()
+        for values in endpoints.values():
+            if len(values) != 2:
+                continue
+            left, right = sorted(values)
+            attachment_pairs[(left, right)] += 1
+
+        row: Dict[Tuple[str, ...], float] = {}
+        fragment_norm = math.sqrt(sum(value * value
+                                      for value in fragments.values()))
+        if fragment_norm > 0.0:
+            for generic, count in fragments.items():
+                row[("generic_fragment", generic)] = (
+                    FRAGMENT_FACTOR_SCALE * float(count) / fragment_norm
+                )
+        attachment_norm = math.sqrt(sum(value * value
+                                        for value in attachment_pairs.values()))
+        if attachment_norm > 0.0:
+            for (left, right), count in attachment_pairs.items():
+                row[("attachment_pair", left, right)] = (
+                    ATTACHMENT_FACTOR_SCALE * float(count) / attachment_norm
+                )
+        self.fragment_factor_cache[smiles] = row
+        return row
+
+    @staticmethod
+    def fragment_factor_kernel(
+        left: Sequence[Dict[Tuple[str, ...], float]],
+        right: Sequence[Dict[Tuple[str, ...], float]],
+    ) -> np.ndarray:
+        """Linear random-effect kernel without materializing global factors."""
+        keys = sorted({key for row in left for key in row}
+                      | {key for row in right for key in row})
+        if not keys:
+            return np.zeros((len(left), len(right)), dtype=np.float64)
+        positions = {key: index for index, key in enumerate(keys)}
+        lhs = np.zeros((len(left), len(keys)), dtype=np.float64)
+        rhs = np.zeros((len(right), len(keys)), dtype=np.float64)
+        for index, row in enumerate(left):
+            for key, value in row.items():
+                lhs[index, positions[key]] = float(value)
+        for index, row in enumerate(right):
+            for key, value in row.items():
+                rhs[index, positions[key]] = float(value)
+        return lhs @ rhs.T
+
+    def fit_fragment_model(self, target: np.ndarray) -> Optional[Dict[str, Any]]:
+        """Fit the Bayesian fragment-factor layer in standardized-score space."""
+        rows = [self.fragment_factor_row(obs.smiles)
+                for obs in self.observations]
+        if not rows or any(not row for row in rows):
+            return None
+        latent = self.fragment_factor_kernel(rows, rows)
+        latent = 0.5 * (latent + latent.T)
+        matrix = latent.copy()
+        diagonal = np.diag_indices_from(matrix)
+        matrix[diagonal] += FRAGMENT_FACTOR_NOISE + GP_JITTER
+        try:
+            chol = np.linalg.cholesky(matrix)
+        except np.linalg.LinAlgError:
+            matrix[diagonal] += 100.0 * GP_JITTER
+            try:
+                chol = np.linalg.cholesky(matrix)
+            except np.linalg.LinAlgError:
+                return None
+        alpha = solve_triangular(
+            chol.T,
+            solve_triangular(chol, target, lower=True, check_finite=False),
+            lower=False,
+            check_finite=False,
+        )
+        support = collections.Counter(key for row in rows for key in row)
+        fragment_keys = [key for key in support if key[0] == "generic_fragment"]
+        attachment_keys = [key for key in support if key[0] == "attachment_pair"]
+        self.fragment_model_stats = {
+            "fragment_surrogate_active": True,
+            "fragment_factor_features": int(len(fragment_keys)),
+            "attachment_pair_features": int(len(attachment_keys)),
+            "shared_fragment_factors": int(sum(
+                support[key] >= 2 for key in fragment_keys
+            )),
+            "shared_attachment_pairs": int(sum(
+                support[key] >= 2 for key in attachment_keys
+            )),
+            "residual_gp_scale": 1.0,
+        }
+        return {
+            "rows": rows,
+            "chol": chol,
+            "alpha": alpha,
+            "fitted": latent @ alpha,
+        }
+
+    def fragment_predict_posterior(
+        self, model: Optional[Dict[str, Any]], smiles: Sequence[str]
+    ) -> Optional[Tuple[np.ndarray, np.ndarray]]:
+        """Joint standardized posterior of the shared fragment random effects."""
+        if model is None:
+            return None
+        test_rows = [self.fragment_factor_row(smi) for smi in smiles]
+        if any(not row for row in test_rows):
+            return None
+        cross = self.fragment_factor_kernel(model["rows"], test_rows)
+        prior = self.fragment_factor_kernel(test_rows, test_rows)
+        try:
+            solved = solve_triangular(model["chol"], cross, lower=True,
+                                      check_finite=False)
+        except (ValueError, np.linalg.LinAlgError):
+            return None
+        mean = cross.T @ model["alpha"]
+        covariance = prior - solved.T @ solved
+        covariance = 0.5 * (covariance + covariance.T)
+        return mean, covariance
 
     def gp_fingerprint(self, smiles: str, kind: str) -> Optional[np.ndarray]:
         """A cached binary view used by one member of the GP ensemble."""
@@ -1432,14 +1628,25 @@ class Optimizer:
         return out
 
     def fit_gp_models(self) -> Dict[str, Dict[str, Any]]:
-        """Fit independent Tanimoto GPs on the current task-local history.
+        """Fit fragment factors, then six GPs on their molecular residuals.
 
-        Scores are standardized once for numerical conditioning; every model
-        sees exactly the same labels and differs only in molecular view.  Model
-        weights are not in-sample fit scores: they are accumulated from the
-        predictive likelihood of batches that arrived after the prior fit.
+        Scores are standardized once for numerical conditioning.  The shared
+        Bayesian factor layer transfers every label through recurring generic
+        fragments and paired attachment environments.  Every fingerprint view
+        then sees the same remaining residual and differs only in its
+        whole-molecule geometry.  Model weights are accumulated from predictive
+        likelihood on batches that arrived after the prior fit.
         """
+        self.fragment_model_stats = {
+            "fragment_surrogate_active": False,
+            "fragment_factor_features": 0,
+            "attachment_pair_features": 0,
+            "shared_fragment_factors": 0,
+            "shared_attachment_pairs": 0,
+            "residual_gp_scale": 1.0,
+        }
         if len(self.observations) < 3:
+            self.fragment_model = None
             self.gp_models = {}
             self.gp_last_weights = {}
             return self.gp_models
@@ -1447,10 +1654,20 @@ class Optimizer:
         centre = float(scores.mean())
         scale = float(scores.std())
         if not math.isfinite(scale) or scale < 1e-8:
+            self.fragment_model = None
             self.gp_models = {}
             self.gp_last_weights = {}
             return self.gp_models
         target = (scores - centre) / scale
+        self.fragment_model = self.fit_fragment_model(target)
+        residual_target = target.copy()
+        if self.fragment_model is not None:
+            residual_target -= self.fragment_model["fitted"]
+        residual_scale = float(np.sqrt(np.mean(residual_target * residual_target)))
+        residual_scale = min(1.0, max(RESIDUAL_GP_SCALE_FLOOR, residual_scale))
+        self.fragment_model_stats["residual_gp_scale"] = float(residual_scale)
+        amplitude2 = residual_scale * residual_scale
+
         models: Dict[str, Dict[str, Any]] = {}
         for kind in GP_FINGERPRINTS:
             vectors = [self.gp_fingerprint(obs.smiles, kind)
@@ -1458,7 +1675,7 @@ class Optimizer:
             if any(vec is None for vec in vectors):
                 continue
             train = np.stack(vectors, axis=0)
-            kernel = self.tanimoto_matrix(train, train)
+            kernel = amplitude2 * self.tanimoto_matrix(train, train)
             kernel = 0.5 * (kernel + kernel.T)
             diagonal = np.diag_indices_from(kernel)
             kernel[diagonal] += GP_NOISE + GP_JITTER
@@ -1466,7 +1683,8 @@ class Optimizer:
                 chol = np.linalg.cholesky(kernel)
                 alpha = solve_triangular(
                     chol.T,
-                    solve_triangular(chol, target, lower=True, check_finite=False),
+                    solve_triangular(chol, residual_target, lower=True,
+                                     check_finite=False),
                     lower=False,
                     check_finite=False,
                 )
@@ -1479,7 +1697,8 @@ class Optimizer:
                     chol = np.linalg.cholesky(kernel)
                     alpha = solve_triangular(
                         chol.T,
-                        solve_triangular(chol, target, lower=True, check_finite=False),
+                        solve_triangular(chol, residual_target, lower=True,
+                                         check_finite=False),
                         lower=False,
                         check_finite=False,
                     )
@@ -1493,6 +1712,7 @@ class Optimizer:
                 "centre": centre,
                 "scale": scale,
                 "noise": GP_NOISE,
+                "amplitude2": amplitude2,
             }
         self.gp_models = models
         self.gp_last_weights = self.gp_weights(models)
@@ -1515,23 +1735,17 @@ class Optimizer:
         raw = 0.9 * raw + 0.1 / len(kinds)
         return {kind: float(value) for kind, value in zip(kinds, raw)}
 
-    def gp_predict_model(self, model: Dict[str, Any], smiles: Sequence[str]
-                         ) -> Optional[Tuple[np.ndarray, np.ndarray]]:
-        vectors = [self.gp_fingerprint(smi, model["kind"]) for smi in smiles]
-        if any(vec is None for vec in vectors):
+    def gp_predict_model(
+        self, model: Dict[str, Any], smiles: Sequence[str],
+        fragment_posterior: Optional[Tuple[np.ndarray, np.ndarray]] = None,
+    ) -> Optional[Tuple[np.ndarray, np.ndarray]]:
+        posterior = self.gp_predict_posterior(
+            model, smiles, fragment_posterior=fragment_posterior
+        )
+        if posterior is None:
             return None
-        test = np.stack(vectors, axis=0)
-        cross = self.tanimoto_matrix(model["train"], test)
-        mean_z = cross.T @ model["alpha"]
-        try:
-            solved = solve_triangular(model["chol"], cross, lower=True,
-                                      check_finite=False)
-        except (ValueError, np.linalg.LinAlgError):
-            return None
-        var_z = np.maximum(1e-8, 1.0 - np.sum(solved * solved, axis=0))
-        mean = model["centre"] + model["scale"] * mean_z
-        variance = (model["scale"] ** 2) * var_z
-        return mean, variance
+        mean, covariance = posterior
+        return mean, np.maximum(np.diag(covariance), 1e-12)
 
     def update_gp_likelihood(self, labeled: Sequence[Tuple[str, float]]) -> None:
         """Update critic weights using only genuinely held-out batch labels."""
@@ -1539,8 +1753,13 @@ class Optimizer:
             return
         smiles = [smi for smi, _ in labeled]
         actual = np.asarray([score for _, score in labeled], dtype=np.float64)
+        fragment_posterior = self.fragment_predict_posterior(
+            self.fragment_model, smiles
+        )
         for kind, model in self.gp_models.items():
-            predicted = self.gp_predict_model(model, smiles)
+            predicted = self.gp_predict_model(
+                model, smiles, fragment_posterior=fragment_posterior
+            )
             if predicted is None:
                 continue
             mean, latent_var = predicted
@@ -1557,22 +1776,41 @@ class Optimizer:
             for kind in self.gp_log_weights:
                 self.gp_log_weights[kind] -= offset
 
-    def gp_predict_posterior(self, model: Dict[str, Any], smiles: Sequence[str]
-                             ) -> Optional[Tuple[np.ndarray, np.ndarray]]:
-        """Joint latent posterior mean/covariance for one fingerprint GP."""
+    def gp_predict_posterior(
+        self, model: Dict[str, Any], smiles: Sequence[str],
+        fragment_posterior: Optional[Tuple[np.ndarray, np.ndarray]] = None,
+    ) -> Optional[Tuple[np.ndarray, np.ndarray]]:
+        """Joint fragment-plus-residual posterior for one fingerprint view."""
         vectors = [self.gp_fingerprint(smi, model["kind"]) for smi in smiles]
         if any(vector is None for vector in vectors):
             return None
         test = np.stack(vectors, axis=0)
-        cross = self.tanimoto_matrix(model["train"], test)
+        amplitude2 = float(model["amplitude2"])
+        cross = amplitude2 * self.tanimoto_matrix(model["train"], test)
         try:
             solved = solve_triangular(model["chol"], cross, lower=True,
                                       check_finite=False)
         except (ValueError, np.linalg.LinAlgError):
             return None
-        mean_z = cross.T @ model["alpha"]
-        prior = self.tanimoto_matrix(test, test)
-        covariance_z = prior - solved.T @ solved
+        residual_mean = cross.T @ model["alpha"]
+        residual_prior = amplitude2 * self.tanimoto_matrix(test, test)
+        residual_covariance = residual_prior - solved.T @ solved
+        residual_covariance = 0.5 * (
+            residual_covariance + residual_covariance.T
+        )
+        if fragment_posterior is None:
+            fragment_posterior = self.fragment_predict_posterior(
+                self.fragment_model, smiles
+            )
+        if fragment_posterior is None:
+            fragment_mean = np.zeros(len(smiles), dtype=np.float64)
+            fragment_covariance = np.zeros(
+                (len(smiles), len(smiles)), dtype=np.float64
+            )
+        else:
+            fragment_mean, fragment_covariance = fragment_posterior
+        mean_z = fragment_mean + residual_mean
+        covariance_z = fragment_covariance + residual_covariance
         covariance_z = 0.5 * (covariance_z + covariance_z.T)
         mean = model["centre"] + model["scale"] * mean_z
         covariance = (model["scale"] ** 2) * covariance_z
@@ -1583,14 +1821,18 @@ class Optimizer:
                                    Optional[np.ndarray]]:
         """Global likelihood-weighted LogEI, LogPI, and posterior covariance.
 
-        Every candidate uses the same task-global six-view likelihood weights.
-        Expected improvements are mixed in log space, while the covariance is
-        the corresponding weighted average of the six latent GP posteriors.
+        Every component is the common fragment-factor posterior plus one
+        whole-molecule residual GP.  Candidates use the same task-global
+        six-view likelihood weights.  Expected improvements are mixed in log
+        space, while covariance is the corresponding weighted joint posterior.
         """
         models = self.fit_gp_models()
         weights = self.gp_last_weights
         if not models or not weights or not pool:
             return None, None, None
+        fragment_posterior = self.fragment_predict_posterior(
+            self.fragment_model, pool
+        )
         best = max(self.scores())
         component_logei: List[np.ndarray] = []
         component_logpi: List[np.ndarray] = []
@@ -1600,7 +1842,9 @@ class Optimizer:
             weight = weights.get(kind, 0.0)
             if weight <= 0.0:
                 continue
-            posterior = self.gp_predict_posterior(model, pool)
+            posterior = self.gp_predict_posterior(
+                model, pool, fragment_posterior=fragment_posterior
+            )
             if posterior is None:
                 continue
             mean, covariance = posterior
@@ -1663,11 +1907,13 @@ class Optimizer:
             # Still fit: its state supplies held-out likelihood evidence when the
             # evaluator returns this batch, even if there is nothing to rank.
             self.fit_gp_models()
+            self.gp_selector_stats.update(self.fragment_model_stats)
             return list(range(len(pool)))
 
         logei, logpi, covariance = self.gp_global_logei(pool)
         if logei is None or logpi is None or covariance is None:
             self.gp_selector_stats["dpp_method"] = "model_unavailable_top_pool"
+            self.gp_selector_stats.update(self.fragment_model_stats)
             return list(range(BATCH_SIZE))
 
         # Keep every score finite so telemetry and ordering remain JSON-safe even
@@ -1771,6 +2017,7 @@ class Optimizer:
             "dpp_selected_max_abs_correlation": float(off_diagonal.max())
             if off_diagonal.size else 0.0,
             "dpp_selected_logei_ranks": [int(rank[value]) for value in selected],
+            **self.fragment_model_stats,
         }
         return selected
 
@@ -2515,6 +2762,7 @@ class Optimizer:
         for smi, score in labeled:
             self.add_observation(smi, score)
         self.gp_models = {}
+        self.fragment_model = None
 
         degenerate = False
         batch_modal: Optional[float] = None
