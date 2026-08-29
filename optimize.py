@@ -58,10 +58,11 @@ Method (InVirtuoGen family, arXiv:2509.26405 / github.com/invirtuolabs/InVirtuoG
   expanded union with tail-stable LogEI and retains candidates whose posterior
   chance of improvement makes them credible incumbent improvers (with an
   explicit top-LogEI fill when fewer than ten qualify).  A quality-conditioned
-  fixed-cardinality DPP over the likelihood-weighted posterior covariance then
-  selects all ten calls jointly.  Thus the flow remains the proposal generator
-  while score feedback directly decides which of its generated molecules are
-  evaluated.
+  fixed-cardinality DPP uses LogEI as item quality and the diagonally normalized
+  likelihood-weighted posterior correlation as diversity, so marginal variance
+  is priced only by LogEI.  It then selects all ten calls jointly.  Thus the flow
+  remains the proposal generator while score feedback directly decides which of
+  its generated molecules are evaluated.
 * Fallback .......... if the flow cannot fill a batch, the bounded fallback is
   prior sampling from the same flow at a raised temperature; the last resort is
   attachment-typed recombination of fragments taken from the scored molecules,
@@ -211,6 +212,27 @@ def normal_log_expected_improvement(gain: np.ndarray,
             log_phi[far_negative] - 2.0 * np.log(a) + np.log(remainder)
         )
     return np.log(sigma) + log_standard
+
+
+def posterior_correlation_matrix(covariance: np.ndarray
+                                 ) -> Tuple[np.ndarray, np.ndarray]:
+    """Return unit-diagonal posterior correlation and the original variances.
+
+    LogEI already incorporates each candidate's marginal posterior variance.
+    Normalizing the covariance here leaves only dependence structure for the
+    k-DPP diversity factor, preventing its determinant from rewarding marginal
+    variance a second time.  Setting the diagonal exactly to one also absorbs
+    roundoff at effectively deterministic candidates without changing any
+    off-diagonal dependence carried by the posterior.
+    """
+    matrix = np.asarray(covariance, dtype=np.float64)
+    matrix = 0.5 * (matrix + matrix.T)
+    diagonal = np.maximum(np.diag(matrix), 0.0)
+    scale = np.sqrt(np.maximum(diagonal, 1e-15))
+    correlation = matrix / (scale[:, None] * scale[None, :])
+    correlation = 0.5 * (correlation + correlation.T)
+    np.fill_diagonal(correlation, 1.0)
+    return correlation, diagonal
 
 
 def sample_fixed_k_dpp(kernel: np.ndarray, k: int,
@@ -1642,7 +1664,7 @@ class Optimizer:
         return logei, logpi, covariance
 
     def prescreen(self, pool: Sequence[str]) -> List[int]:
-        """Select ten jointly with a credible-set, quality-weighted k-DPP."""
+        """Select ten with a credible-set, LogEI-quality/correlation k-DPP."""
         self.gp_selector_stats = {
             "gp_logei_range": [0.0, 0.0],
             "gp_logei_quantiles": [0.0, 0.0, 0.0, 0.0, 0.0],
@@ -1651,10 +1673,13 @@ class Optimizer:
             "credible_set_size": 0,
             "credible_fallback_added": 0,
             "dpp_method": "pool_all",
+            "dpp_diversity_matrix": "not_applied",
             "dpp_covariance_rank": 0,
             "dpp_covariance_diag_range": [0.0, 0.0],
+            "dpp_correlation_diag_range": [0.0, 0.0],
             "dpp_quality_range": [0.0, 0.0],
             "dpp_selected_logdet": None,
+            "dpp_selected_posterior_variance_range": [0.0, 0.0],
             "dpp_selected_mean_abs_correlation": 0.0,
             "dpp_selected_max_abs_correlation": 0.0,
             "dpp_selected_logei_ranks": list(range(1, len(pool) + 1)),
@@ -1705,10 +1730,10 @@ class Optimizer:
         feasible_covariance = covariance[np.ix_(feasible, feasible)]
         feasible_covariance = 0.5 * (feasible_covariance
                                      + feasible_covariance.T)
-        diagonal = np.maximum(np.diag(feasible_covariance), 0.0)
-        covariance_scale = max(float(diagonal.max()), 1e-15)
-        normalized_covariance = feasible_covariance / covariance_scale
-        kernel = quality[:, None] * normalized_covariance * quality[None, :]
+        posterior_correlation, diagonal = posterior_correlation_matrix(
+            feasible_covariance
+        )
+        kernel = quality[:, None] * posterior_correlation * quality[None, :]
         kernel = 0.5 * (kernel + kernel.T)
 
         try:
@@ -1739,12 +1764,9 @@ class Optimizer:
             method = "top_logei_cardinality_fallback"
         selected = [int(feasible[value]) for value in local_selected]
 
-        selected_covariance = feasible_covariance[np.ix_(local_selected,
-                                                          local_selected)]
-        selected_diagonal = np.maximum(np.diag(selected_covariance), 1e-15)
-        correlation = selected_covariance / np.sqrt(
-            selected_diagonal[:, None] * selected_diagonal[None, :]
-        )
+        selected_diagonal = diagonal[np.asarray(local_selected, dtype=np.int64)]
+        correlation = posterior_correlation[np.ix_(local_selected,
+                                                    local_selected)]
         off_diagonal = np.abs(correlation[np.triu_indices(BATCH_SIZE, k=1)])
         selected_kernel = kernel[np.ix_(local_selected, local_selected)]
         sign, logdet = np.linalg.slogdet(
@@ -1760,12 +1782,20 @@ class Optimizer:
             "credible_set_size": int(len(feasible)),
             "credible_fallback_added": int(fallback_added),
             "dpp_method": method,
+            "dpp_diversity_matrix": "posterior_correlation",
             "dpp_covariance_rank": int(kernel_rank),
             "dpp_covariance_diag_range": [float(diagonal.min()),
                                            float(diagonal.max())],
+            "dpp_correlation_diag_range": [
+                float(np.diag(posterior_correlation).min()),
+                float(np.diag(posterior_correlation).max()),
+            ],
             "dpp_quality_range": [float(quality.min()), float(quality.max())],
             "dpp_selected_logdet": float(logdet)
             if sign > 0.0 and math.isfinite(float(logdet)) else None,
+            "dpp_selected_posterior_variance_range": [
+                float(selected_diagonal.min()), float(selected_diagonal.max())
+            ],
             "dpp_selected_mean_abs_correlation": float(off_diagonal.mean())
             if off_diagonal.size else 0.0,
             "dpp_selected_max_abs_correlation": float(off_diagonal.max())
