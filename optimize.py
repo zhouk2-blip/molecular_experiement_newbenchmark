@@ -5,16 +5,22 @@ discrete flow-matching generator over BRICS-fragmented SMILES.
 Method (InVirtuoGen family, arXiv:2509.26405 / github.com/invirtuolabs/InVirtuoGen_results):
 
 * Representation .... a molecule is broken on up to ``MAX_FRAGS - 1`` BRICS bonds;
-  the broken ends carry paired isotope attachment labels ``[k*]``.  The fragment
-  SMILES are ordered canonically and concatenated with an explicit separator
-  token, giving a fixed-length token sequence padded with PAD.
-* Generator ......... a DDiT-style transformer denoiser trained unsupervised in
+  the broken ends carry paired isotope attachment labels ``[k*]``.  Every
+  fragment is a self-contained block terminated by an explicit separator.  A
+  block's coordinate system contains only positions *inside that fragment*;
+  whole-fragment order is deliberately absent from the representation.
+* Generator ......... an exact fragment-set quotient denoiser trained unsupervised in
   ``prepare`` as a *uniform-source* discrete flow: ``x_0`` is uniform over the
   content vocabulary (NOT an absorbing mask), the conditional path is
   ``p_t(x^i | x_0, x_1) = (1 - t) d_{x_0} + t d_{x_1}``, and the loss supervises
   the ``x_1`` prediction at *every* position with the reference weighting
   ``1 / (1 - t^2)``.  Consequently every already-placed token stays revisable at
-  sampling time -- the model refines rather than completes.
+  sampling time -- the model refines rather than completes.  Shared token
+  updates combine within-fragment coordinates, an elementwise-max fragment/set
+  pool, and messages gathered from the token at the other end of each paired
+  attachment edge.  These operations commute with every whole-block
+  permutation by construction, and the shared output head maps the resulting
+  token states to permutation-equivariant logits.
 * Sampler ........... the discrete-flow update of the reference implementation,
   ``p(x_{t+h}^i) = d_{x_t^i} + h / (1 - t) * (p_{1|t}(. | x_t) - d_{x_t^i})``,
   applied to *all* positions simultaneously with Gumbel noise damped by
@@ -38,11 +44,16 @@ Method (InVirtuoGen family, arXiv:2509.26405 / github.com/invirtuolabs/InVirtuoG
   candidate is verified against the core substructure derived from the same
   labeled observations before it enters the batch, and candidates that lost the
   core are deferred rather than discarded.  A third channel draws
-  unconditionally from the prior with corpus length diversity.
-* Feedback .......... after every accepted batch the flow denoiser is fine-tuned
+  unconditionally from the prior with unlabeled corpus structural-layout
+  diversity while resampling every categorical token from uniform noise.
+* Feedback .......... after every accepted batch the quotient flow denoiser is
+  fine-tuned
   with scale-free quantile-rank advantages (no raw score magnitude, no absolute
   epsilon) plus an unlabeled-corpus anchor term that keeps the generator on the
-  drug-like manifold.  A tie-fraction guard zeroes the advantage of every label
+  drug-like manifold.  The same structural layout is carried through uniform
+  corruption, so a rank update to one serialization updates all fragment-block
+  permutations without orbit augmentation.  A tie-fraction guard zeroes the
+  advantage of every label
   that is bit-identical to the modal label of a tie-saturated batch and, when
   the history carries no above-modal molecule at all, reverts sampling to
   prior-plus-length-diversity.
@@ -140,6 +151,8 @@ GP_JITTER = 1e-6
 GP_FINGERPRINTS = ("ecfp", "fcfp", "rdk", "atom_pair", "torsion", "maccs")
 GP_CREDIBLE_PI = 0.05           # upper 95% credible bound reaches the incumbent
 DPP_EIGEN_TOL = 1e-12
+QUOTIENT_ARCH = "exact_fragment_set_quotient_v2"
+EQUIVARIANCE_TOL = 2e-5
 TOKEN_RE = re.compile(r"(\[[^\]]+\]|Br|Cl|Si|Se|se|As|@@|%\d{2}|.)")
 DUMMY_RE = re.compile(r"\[(\d+)\*\]")
 LAST_RESORT_TAILS = ("O", "N", "OC", "C(=O)O", "C(=O)N", "OCC", "S", "F",
@@ -658,11 +671,16 @@ def bridge_fragments(frags: Sequence[str]) -> Optional[str]:
 
 
 def fragments_to_tokens(frags: Sequence[str]) -> List[str]:
+    """Encode independently permutable blocks with an owned terminator.
+
+    Keeping the separator inside its fragment makes any whole-block
+    permutation an ordinary token-position permutation.  No boundary token is
+    stranded between blocks, which is required for the exact quotient action.
+    """
     tokens: List[str] = []
-    for i, frag in enumerate(frags):
-        if i:
-            tokens.append(SEP)
+    for frag in frags:
         tokens.extend(TOKEN_RE.findall(frag))
+        tokens.append(SEP)
     return tokens
 
 
@@ -673,6 +691,10 @@ def tokens_to_fragments(tokens: Sequence[str]) -> Optional[List[str]]:
             pieces.append([])
         else:
             pieces[-1].append(tok)
+    # Every normal quotient block owns its terminal separator.  Retaining the
+    # legacy unterminated-last-block form keeps bounded degraded paths benign.
+    if pieces and not pieces[-1]:
+        pieces.pop()
     frags = ["".join(p) for p in pieces]
     if any(not f for f in frags):
         return None
@@ -697,6 +719,78 @@ class Vocab:
 
     def decode(self, ids: Sequence[int]) -> List[str]:
         return [self.itos[i] for i in ids if i != PAD_ID]
+
+
+def fragment_block_indices(ids: Sequence[int], sep_id: int) -> List[List[int]]:
+    """Return the token positions of every complete or trailing fragment block."""
+    blocks: List[List[int]] = []
+    start = 0
+    active = 0
+    for position, raw in enumerate(ids):
+        value = int(raw)
+        if value == PAD_ID:
+            break
+        active = position + 1
+        if value == sep_id:
+            blocks.append(list(range(start, position + 1)))
+            start = position + 1
+    if start < active:
+        blocks.append(list(range(start, active)))
+    return [block for block in blocks if block]
+
+
+def permute_fragment_blocks(ids: Sequence[int], sep_id: int,
+                            rng: random.Random,
+                            aligned: Optional[Sequence[Any]] = None,
+                            force_nontrivial: bool = False,
+                            move_marked: bool = False
+                            ) -> Tuple[List[int], List[int], Optional[List[Any]], bool]:
+    """Permute whole blocks and every aligned field with one exact group action.
+
+    ``mapping`` maps quotient/orbit positions back to input positions.  A core
+    clamp is just an aligned boolean field, so moving it away from block zero
+    cannot create a privileged conditioning coordinate.
+    """
+    values = [int(value) for value in ids if int(value) != PAD_ID]
+    blocks = fragment_block_indices(values, sep_id)
+    identity = list(range(len(blocks)))
+    aligned_values = list(aligned[:len(values)]) if aligned is not None else None
+    if len(blocks) < 2:
+        return values, list(range(len(values))), aligned_values, False
+    order = identity.copy()
+    rng.shuffle(order)
+    if move_marked and aligned_values is not None:
+        marked_blocks = [index for index, block in enumerate(blocks)
+                         if any(bool(aligned_values[pos]) for pos in block)]
+        if marked_blocks and order[0] in marked_blocks:
+            alternatives = [pos for pos in range(1, len(order))
+                            if order[pos] not in marked_blocks]
+            if alternatives:
+                swap = alternatives[rng.randrange(len(alternatives))]
+                order[0], order[swap] = order[swap], order[0]
+    if force_nontrivial and order == identity:
+        order = order[1:] + order[:1]
+    mapping = [position for block_index in order for position in blocks[block_index]]
+    if len(mapping) != len(values):
+        return values, list(range(len(values))), aligned_values, False
+    moved_aligned = ([aligned_values[position] for position in mapping]
+                     if aligned_values is not None else None)
+    return ([values[position] for position in mapping], mapping,
+            moved_aligned, order != identity)
+
+
+def structural_relation_counts(ids: Sequence[int], vocab: Vocab) -> Tuple[int, int]:
+    """Directed within-fragment and valid paired-attachment relation counts."""
+    values = [int(value) for value in ids if int(value) != PAD_ID]
+    blocks = fragment_block_indices(values, vocab.stoi[SEP])
+    within = sum(len(block) * max(0, len(block) - 1) for block in blocks)
+    labels: collections.Counter = collections.Counter()
+    for value in values:
+        match = DUMMY_RE.fullmatch(vocab.itos[value])
+        if match is not None:
+            labels[int(match.group(1))] += 1
+    paired = sum(count * (count - 1) for count in labels.values() if count == 2)
+    return int(within), int(paired)
 
 
 def encode_molecule(smiles: str, vocab: Vocab, rng: random.Random) -> Optional[List[int]]:
@@ -822,26 +916,6 @@ def make_model_classes(torch):
     import torch.nn as nn
     import torch.nn.functional as F
 
-    class Rotary(nn.Module):
-        def __init__(self, dim: int, base: int = 10000):
-            super().__init__()
-            inv = 1.0 / (base ** (torch.arange(0, dim, 2).float() / dim))
-            self.register_buffer("inv_freq", inv, persistent=False)
-            self._cached = None
-
-        def forward(self, length: int, device, dtype):
-            if self._cached is None or self._cached[0] < length or self._cached[1] != device:
-                pos = torch.arange(length, device=device).float()
-                freqs = torch.outer(pos, self.inv_freq.to(device))
-                self._cached = (length, device, freqs.cos(), freqs.sin())
-            _, _, cos, sin = self._cached
-            return (cos[:length].to(dtype)[None, :, None, :],
-                    sin[:length].to(dtype)[None, :, None, :])
-
-    def apply_rotary(x, cos, sin):
-        x1, x2 = x.chunk(2, dim=-1)
-        return torch.cat([x1 * cos - x2 * sin, x1 * sin + x2 * cos], dim=-1)
-
     class WeightNorm(nn.Module):
         def __init__(self, dim: int):
             super().__init__()
@@ -869,14 +943,24 @@ def make_model_classes(torch):
             emb = torch.cat([torch.cos(args), torch.sin(args)], dim=-1)
             return self.mlp(emb)
 
-    class Block(nn.Module):
-        def __init__(self, dim: int, heads: int, cond: int, dropout: float):
+    class QuotientBlock(nn.Module):
+        """One exact fragment-set-equivariant update.
+
+        There is intentionally no lexical self-attention.  Each token receives
+        four covariant/invariant views: itself, the max pool of its fragment,
+        the max pool of the fragment set, and the state at the opposite end of
+        its paired attachment edge.  Shared pointwise maps then preserve the
+        group action all the way to token logits.
+        """
+
+        def __init__(self, dim: int, cond: int, dropout: float):
             super().__init__()
-            self.heads = heads
-            self.head_dim = dim // heads
             self.norm1 = WeightNorm(dim)
-            self.qkv = nn.Linear(dim, 3 * dim, bias=False)
-            self.proj = nn.Linear(dim, dim, bias=False)
+            self.self_context = nn.Linear(dim, dim, bias=False)
+            self.fragment_context = nn.Linear(dim, dim, bias=False)
+            self.set_context = nn.Linear(dim, dim, bias=False)
+            self.edge_context = nn.Linear(dim, dim, bias=False)
+            self.context_out = nn.Linear(dim, dim)
             self.norm2 = WeightNorm(dim)
             self.mlp = nn.Sequential(
                 nn.Linear(dim, 4 * dim), nn.GELU(approximate="tanh"), nn.Linear(4 * dim, dim)
@@ -886,32 +970,77 @@ def make_model_classes(torch):
             self.ada.bias.data.zero_()
             self.dropout = dropout
 
-        def forward(self, x, rot, c, mask):
+        @staticmethod
+        def pooled_context(h, fragment_id, token_mask):
+            """Own-fragment and whole-set max pools, exactly order invariant."""
+            b, s, d = h.shape
+            pools = []
+            present = []
+            floor = torch.finfo(h.dtype).min
+            for fragment in range(MAX_FRAGS):
+                active = token_mask & fragment_id.eq(fragment)
+                pooled = h.masked_fill(~active[:, :, None], floor).amax(dim=1)
+                has_fragment = active.any(dim=1)
+                pooled = torch.where(has_fragment[:, None], pooled,
+                                     torch.zeros_like(pooled))
+                pools.append(pooled)
+                present.append(has_fragment)
+            fragment_pool = torch.stack(pools, dim=1)
+            fragment_present = torch.stack(present, dim=1)
+            own_index = fragment_id.clamp(0, MAX_FRAGS - 1)
+            own = fragment_pool.gather(
+                1, own_index[:, :, None].expand(-1, -1, d)
+            )
+            set_pool = fragment_pool.masked_fill(
+                ~fragment_present[:, :, None], floor
+            ).amax(dim=1)
+            any_fragment = fragment_present.any(dim=1)
+            set_pool = torch.where(any_fragment[:, None], set_pool,
+                                   torch.zeros_like(set_pool))
+            return own, set_pool[:, None, :].expand(-1, s, -1)
+
+        def forward(self, x, c, token_mask, fragment_id,
+                    partner_index, partner_mask):
             b, s, d = x.shape
             shift1, scale1, gate1, shift2, scale2, gate2 = self.ada(c)[:, None].chunk(6, dim=2)
             h = self.norm1(x) * (1 + scale1) + shift1
-            qkv = self.qkv(h).view(b, s, 3, self.heads, self.head_dim)
-            q, k, v = qkv[:, :, 0], qkv[:, :, 1], qkv[:, :, 2]
-            cos, sin = rot
-            q = apply_rotary(q, cos, sin)
-            k = apply_rotary(k, cos, sin)
-            q, k, v = (t.transpose(1, 2) for t in (q, k, v))
-            att = F.scaled_dot_product_attention(q, k, v, attn_mask=mask)
-            att = att.transpose(1, 2).reshape(b, s, d)
-            x = x + gate1 * F.dropout(self.proj(att), self.dropout, self.training)
+            fragment_context, set_context = self.pooled_context(
+                h, fragment_id, token_mask
+            )
+            partner = h.gather(
+                1, partner_index[:, :, None].expand(-1, -1, d)
+            )
+            partner = partner * partner_mask[:, :, None].to(partner.dtype)
+            update = self.self_context(h)
+            update = update + self.fragment_context(fragment_context)
+            update = update + self.set_context(set_context)
+            update = update + self.edge_context(partner)
+            update = self.context_out(F.silu(update))
+            update = update * token_mask[:, :, None].to(update.dtype)
+            x = x + gate1 * F.dropout(update, self.dropout, self.training)
             h = self.norm2(x) * (1 + scale2) + shift2
             x = x + gate2 * F.dropout(self.mlp(h), self.dropout, self.training)
             return x
 
     class FlowNet(nn.Module):
         def __init__(self, vocab_size: int, dim: int, layers: int, heads: int,
-                     cond: int = 128, dropout: float = 0.05):
+                     cond: int = 128, dropout: float = 0.0, sep_id: int = 1,
+                     attachment_lookup: Optional[Sequence[int]] = None):
             super().__init__()
             self.embed = nn.Embedding(vocab_size, dim)
+            self.local_position = nn.Embedding(BLOCK, dim)
+            self.structural_role = nn.Embedding(3, dim)
+            self.attachment_label = nn.Embedding(MAX_LABELS + 1, dim)
             self.time = TimeEmbed(cond)
-            self.rotary = Rotary(dim // heads)
+            self.sep_id = int(sep_id)
+            if attachment_lookup is None:
+                attachment_lookup = [0] * vocab_size
+            lookup = torch.as_tensor(list(attachment_lookup), dtype=torch.long)
+            if int(lookup.numel()) != vocab_size:
+                raise ValueError("attachment lookup must align with vocabulary")
+            self.register_buffer("attachment_lookup", lookup, persistent=False)
             self.blocks = nn.ModuleList(
-                [Block(dim, heads, cond, dropout) for _ in range(layers)]
+                [QuotientBlock(dim, cond, dropout) for _ in range(layers)]
             )
             self.norm_out = WeightNorm(dim)
             self.ada_out = nn.Linear(cond, 2 * dim)
@@ -921,13 +1050,63 @@ def make_model_classes(torch):
             self.head.weight.data.zero_()
             self.head.bias.data.zero_()
 
-        def forward(self, x, t, mask):
-            h = self.embed(x)
+        def structural_features(self, layout, mask):
+            """Derive only quotient coordinates/edges from the clean layout.
+
+            The categorical flow state may revise every position, including
+            separators and attachment tokens.  Structure is therefore carried
+            separately from that state: it supplies coordinates, delimiter/
+            attachment roles, and edges, never target fragment content.
+            Permuting a block in ``layout`` and the aligned state conjugates
+            every returned relation by the same permutation.
+            """
+            b, s = layout.shape
+            position = torch.arange(s, device=layout.device)[None, :].expand(b, -1)
+            separator = layout.eq(self.sep_id) & mask
+            after_separator = torch.zeros_like(separator)
+            after_separator[:, 1:] = separator[:, :-1]
+            starts = torch.where(after_separator, position,
+                                 torch.zeros_like(position))
+            block_start = torch.cummax(starts, dim=1).values
+            local_position = (position - block_start).clamp(0, BLOCK - 1)
+            fragment_id = torch.cumsum(separator.long(), dim=1) - separator.long()
+            fragment_id = torch.where(mask, fragment_id,
+                                      torch.full_like(fragment_id, -1))
+
+            attachment = self.attachment_lookup[layout]
+            same_label = (
+                attachment[:, :, None].eq(attachment[:, None, :])
+                & attachment[:, :, None].gt(0)
+                & mask[:, :, None] & mask[:, None, :]
+            )
+            diagonal = torch.eye(s, dtype=torch.bool, device=layout.device)[None]
+            other = same_label & ~diagonal
+            # A valid paired attachment has exactly one counterpart.  Direct
+            # gather avoids any order-dependent reduction over the token axis.
+            unique_partner = other.sum(dim=-1).eq(1)
+            candidate = torch.arange(s, device=layout.device)[None, None, :]
+            partner_index = torch.where(
+                other, candidate, torch.full_like(candidate, s)
+            ).amin(dim=-1)
+            partner_mask = unique_partner & partner_index.lt(s) & mask
+            partner_index = partner_index.clamp(0, max(0, s - 1))
+            role = torch.zeros_like(layout)
+            role = torch.where(separator, torch.ones_like(role), role)
+            role = torch.where(attachment.gt(0), torch.full_like(role, 2), role)
+            role = torch.where(mask, role, torch.zeros_like(role))
+            attachment = attachment.clamp(0, MAX_LABELS)
+            return (local_position, fragment_id, partner_index, partner_mask,
+                    role, attachment)
+
+        def forward(self, x, t, mask, layout):
+            (local_position, fragment_id, partner_index, partner_mask,
+             role, attachment) = self.structural_features(layout, mask)
+            h = self.embed(x) + self.local_position(local_position)
+            h = h + self.structural_role(role)
+            h = h + self.attachment_label(attachment)
             c = F.silu(self.time(t))
-            rot = self.rotary(x.shape[1], x.device, h.dtype)
-            attn = mask[:, None, None, :]
             for block in self.blocks:
-                h = block(h, rot, c, attn)
+                h = block(h, c, mask, fragment_id, partner_index, partner_mask)
             shift, scale = self.ada_out(c)[:, None].chunk(2, dim=2)
             h = self.norm_out(h) * (1 + scale) + shift
             return self.head(h)
@@ -1056,6 +1235,11 @@ def run_prepare(args) -> int:
     torch = build_torch(device)
     torch.manual_seed(seed)
     FlowNet = make_model_classes(torch)
+    attachment_lookup = [0] * vocab.size
+    for token_id, token in enumerate(vocab.itos):
+        match = DUMMY_RE.fullmatch(token)
+        if match is not None:
+            attachment_lookup[token_id] = int(match.group(1))
 
     if device == "cuda" and torch.cuda.is_available():
         dev = torch.device("cuda:0")
@@ -1067,7 +1251,9 @@ def run_prepare(args) -> int:
         dim, layers, heads, batch = 192, 4, 4, 64
         train_deadline = started + 1500.0
 
-    model = FlowNet(vocab.size, dim, layers, heads).to(dev)
+    model = FlowNet(vocab.size, dim, layers, heads,
+                    sep_id=vocab.stoi[SEP],
+                    attachment_lookup=attachment_lookup).to(dev)
     n_params = sum(p.numel() for p in model.parameters())
     log("prepare: model dim=%d layers=%d params=%.2fM" % (dim, layers, n_params / 1e6))
 
@@ -1112,7 +1298,7 @@ def run_prepare(args) -> int:
         for group in opt.param_groups:
             group["lr"] = lr
         with torch.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
-            logits = model(xt, t, token_mask)
+            logits = model(xt, t, token_mask, x1)
         loss_tok = torch.nn.functional.cross_entropy(
             logits.float().transpose(1, 2), x1, reduction="none"
         )
@@ -1148,6 +1334,13 @@ def run_prepare(args) -> int:
                 "train_steps": step,
                 "train_rows": int(n_rows),
                 "seed": seed,
+                "architecture": QUOTIENT_ARCH,
+                "terminal_fragment_separator": True,
+                "position_encoding": "within_fragment_learned",
+                "pooled_context": "fragment_and_set_elementwise_max",
+                "attachment_message": "unique_paired_counterpart_gather",
+                "structural_roles": "separator_and_paired_attachment_layout",
+                "serialization_invariant_core": True,
             },
             handle,
         )
@@ -1181,6 +1374,11 @@ class Optimizer:
         # new k-DPP may change future generation through its labels, but merely
         # drawing a DPP subset does not shift the generator's existing RNG stream.
         self.dpp_rng = np.random.default_rng(seed ^ 0xD33F5EED)
+        # Quotient representatives are likewise sampled from an isolated stream:
+        # moving a serialization must not incidentally change elite choice,
+        # flow noise, or the parent's adaptive proposal mixture.
+        self.quotient_rng = random.Random(seed ^ 0x51E7F10A)
+        self.layout_rng = np.random.default_rng(seed ^ 0x1A7A0A7)
 
         self.vocab: Optional[Vocab] = None
         self.sibling_ids_by_class: Dict[str, List[int]] = {}
@@ -1190,11 +1388,17 @@ class Optimizer:
         self.dev = None
         self.opt = None
         self.anchor = None
+        self.equivariance_probe_error: Optional[float] = None
+        self.equivariance_probe_blocks = 0
+        self.equivariance_probe_paired_edges = 0
+        self.structure_cum: collections.Counter = collections.Counter()
 
         cfg: Optional[Dict[str, Any]] = None
         try:
             with open(os.path.join(artifact_dir, "config.json"), "r", encoding="utf-8") as fh:
                 cfg = json.load(fh)
+            if cfg.get("architecture") != QUOTIENT_ARCH:
+                raise ValueError("prepared artifact lacks exact fragment-set quotient")
             self.vocab = Vocab(cfg["vocab"])
             self.block = int(cfg.get("block", BLOCK))
             for token_id, token in enumerate(self.vocab.itos):
@@ -1230,8 +1434,14 @@ class Optimizer:
                     self.torch.cuda.manual_seed_all(seed)
                 else:
                     self.dev = self.torch.device("cpu")
+                attachment_lookup = [0] * self.vocab.size
+                for token_id, token in enumerate(self.vocab.itos):
+                    match = DUMMY_RE.fullmatch(token)
+                    if match is not None:
+                        attachment_lookup[token_id] = int(match.group(1))
                 model = FlowNet(self.vocab.size, int(cfg["dim"]), int(cfg["layers"]),
-                                int(cfg["heads"])).to(self.dev)
+                                int(cfg["heads"]), sep_id=self.vocab.stoi[SEP],
+                                attachment_lookup=attachment_lookup).to(self.dev)
                 state = self.torch.load(os.path.join(artifact_dir, "model.pt"),
                                         map_location="cpu", weights_only=True)
                 model.load_state_dict(state)
@@ -1866,15 +2076,16 @@ class Optimizer:
         if pieces is None:
             return None
         core_frag, others = pieces
-        tokens = TOKEN_RE.findall(core_frag)
-        if not tokens or len(tokens) + 1 > self.block - 8:
-            return None
-        prompt = self.vocab.encode(tokens + [SEP])
-        if prompt is None:
-            return None
+        core_tokens = fragments_to_tokens([core_frag])
         tail_tokens = fragments_to_tokens(others) if others else []
-        tail = self.vocab.encode(tail_tokens) if tail_tokens else None
-        return {"prompt": prompt, "tail": tail, "kind": kind,
+        tokens = core_tokens + tail_tokens
+        if not core_tokens or not tail_tokens or len(tokens) > self.block:
+            return None
+        data = self.vocab.encode(tokens)
+        if data is None:
+            return None
+        clamp_mask = [True] * len(core_tokens) + [False] * len(tail_tokens)
+        return {"data": data, "clamp_mask": clamp_mask, "kind": kind,
                 "query": core_query(mol, core), "core_atoms": len(core)}
 
     def core_ok(self, smiles: str, query) -> bool:
@@ -1919,6 +2130,21 @@ class Optimizer:
     def sample_length(self, n: int) -> np.ndarray:
         return self.np_rng.choice(self.length_v, size=n, p=self.length_p)
 
+    def prior_layout(self) -> Optional[List[int]]:
+        """Draw an unlabeled structural scaffold, never its molecular content.
+
+        Only separator positions and paired-attachment relations are consumed by
+        the model.  The categorical state at *every* active position is freshly
+        sampled from the uniform source, so this is a generative topology prior,
+        not corpus-pool selection or decoding of a corpus row.
+        """
+        if self.anchor is None or int(self.anchor.shape[0]) <= 0:
+            return None
+        index = int(self.layout_rng.integers(0, int(self.anchor.shape[0])))
+        row = self.anchor[index]
+        values = [int(value) for value in row.tolist() if int(value) != PAD_ID]
+        return values if values else None
+
     # -- flow sampling -----------------------------------------------------
 
     def generate(self, specs: List[Dict[str, Any]], noise: float, temperature: float):
@@ -1932,54 +2158,124 @@ class Optimizer:
             self.model = None
             return np.zeros((0, 0), dtype=np.int64), []
 
+    def _probe_equivariance(self, x, t, token_mask, layout) -> None:
+        """Numerically verify the exact group action in one matched forward.
+
+        The prior orbit child compared a row taken from a large mixed-precision
+        batch with a second batch-of-one forward, confounding permutation error
+        with different GEMM shapes.  Here both the base and permuted state are
+        evaluated together in FP32, while the architecture itself has removed
+        every order-sensitive sequence reduction.
+        """
+        if self.equivariance_probe_error is not None or self.model is None:
+            return
+        layouts = layout.detach().cpu().numpy()
+        masks = token_mask.detach().cpu().numpy()
+        sep_id = self.vocab.stoi[SEP]
+        probe_rng = random.Random(self.seed * 1000003 + 8675309)
+        for row_index, (raw_layout, raw_mask) in enumerate(zip(layouts, masks)):
+            length = int(np.asarray(raw_mask, dtype=np.int64).sum())
+            base_layout = [int(value) for value in raw_layout[:length]]
+            blocks = fragment_block_indices(base_layout, sep_id)
+            if len(blocks) < 2:
+                continue
+            moved_layout, mapping, _aligned, changed = permute_fragment_blocks(
+                base_layout, sep_id, probe_rng, force_nontrivial=True
+            )
+            if not changed:
+                continue
+            index = self.torch.as_tensor(mapping, device=x.device,
+                                         dtype=self.torch.long)
+            base_x = x[row_index, :length]
+            pair_x = self.torch.stack([base_x, base_x[index]], dim=0)
+            pair_layout = self.torch.stack([
+                layout[row_index, :length],
+                self.torch.as_tensor(moved_layout, device=x.device,
+                                     dtype=self.torch.long),
+            ], dim=0)
+            pair_mask = self.torch.ones_like(pair_x, dtype=self.torch.bool)
+            pair_t = t[row_index].repeat(2)
+            # Same-call FP32 is both stricter and better controlled than the
+            # failed cross-kernel BF16 probe in the randomized-orbit child.
+            logits = self.model(pair_x, pair_t, pair_mask, pair_layout).float()
+            expected = logits[0, index]
+            error = (logits[1] - expected).abs().max()
+            self.equivariance_probe_error = float(error.detach().cpu())
+            _within, paired = structural_relation_counts(base_layout, self.vocab)
+            self.equivariance_probe_blocks = len(blocks)
+            self.equivariance_probe_paired_edges = int(paired)
+            self.structure_cum["equivariance_probes"] += 1
+            self.structure_cum["equivariance_probe_passed"] += int(
+                self.equivariance_probe_error <= EQUIVARIANCE_TOL
+            )
+            return
+
     def _generate(self, specs: List[Dict[str, Any]], noise: float, temperature: float):
         torch = self.torch
         F = torch.nn.functional
         b = len(specs)
         width = max(int(s["length"]) for s in specs)
-        width = max(12, min(self.block, width))
+        width = max(8, min(self.block, width))
         dev = self.dev
         V = self.vocab.size
 
         xn = self.np_rng.integers(self.vocab.first_content, V, size=(b, width),
                                   dtype=np.int64)
+        layoutn = np.zeros((b, width), dtype=np.int64)
         initn = np.zeros((b, width), dtype=np.int64)
         clampn = np.zeros((b, width), dtype=bool)
         maskn = np.zeros((b, width), dtype=bool)
         tstartn = np.zeros(b, dtype=np.float32)
 
         for i, spec in enumerate(specs):
-            length = max(12, min(width, int(spec["length"])))
-            maskn[i, :length] = True
-            n_data = 0
             data_ids = spec.get("data")
+            base_layout = data_ids if data_ids else spec.get("layout")
+            if not base_layout:
+                continue
+            base = [int(value) for value in base_layout[:width]
+                    if int(value) != PAD_ID]
+            base_clamp = [bool(value) for value in spec.get(
+                "clamp_mask", [False] * len(base)
+            )[:len(base)]]
+            if len(base_clamp) < len(base):
+                base_clamp.extend([False] * (len(base) - len(base_clamp)))
+            orbit, _mapping, moved_clamp, changed = permute_fragment_blocks(
+                base, self.vocab.stoi[SEP], self.quotient_rng, aligned=base_clamp,
+                force_nontrivial=True, move_marked=any(base_clamp),
+            )
+            arr = np.asarray(orbit, dtype=np.int64)
+            m = int(arr.shape[0])
+            if m <= 0:
+                continue
+            clamp_values = np.asarray(moved_clamp or [False] * m, dtype=bool)
+            maskn[i, :m] = True
+            layoutn[i, :m] = arr
+            n_blocks = len(fragment_block_indices(orbit, self.vocab.stoi[SEP]))
+            self.structure_cum["quotient_serializations"] += 1
+            self.structure_cum["quotient_multiblock"] += int(n_blocks >= 2)
+            self.structure_cum["quotient_nontrivial_permutations"] += int(changed)
+            if bool(clamp_values.any()):
+                first_clamped = int(np.flatnonzero(clamp_values)[0])
+                self.structure_cum["core_serializations"] += 1
+                self.structure_cum["core_nonfirst"] += int(first_clamped > 0)
+            n_data = 0
             if data_ids:
-                arr = np.asarray(data_ids[:length], dtype=np.int64)
-                m = int(arr.shape[0])
                 keep = self.np_rng.random(m) < float(spec.get("keep_t", 0.0))
+                keep = keep & ~clamp_values
                 xn[i, :m] = np.where(keep, arr, xn[i, :m])
                 n_data += int(keep.sum())
-            prompt = spec.get("prompt")
-            if prompt:
-                arr = np.asarray(prompt[:length], dtype=np.int64)
-                p = int(arr.shape[0])
-                xn[i, :p] = arr
-                initn[i, :p] = arr
-                clampn[i, :p] = True
-                n_data += p
-                tail = spec.get("tail_data")
-                if tail:
-                    seg = np.asarray(tail[: max(0, length - p)], dtype=np.int64)
-                    m = int(seg.shape[0])
-                    if m > 0:
-                        keep = self.np_rng.random(m) < float(spec.get("tail_keep", 0.5))
-                        xn[i, p:p + m] = np.where(keep, seg, xn[i, p:p + m])
-                        n_data += int(keep.sum())
-            tstartn[i] = min(0.92, n_data / float(length))
+                if bool(clamp_values.any()):
+                    xn[i, :m] = np.where(clamp_values, arr, xn[i, :m])
+                    initn[i, :m] = np.where(clamp_values, arr, initn[i, :m])
+                    clampn[i, :m] = clamp_values
+                    n_data += int(clamp_values.sum())
+            tstartn[i] = min(0.92, n_data / float(m))
 
         xn = np.where(maskn, xn, PAD_ID)
+        layoutn = np.where(maskn, layoutn, PAD_ID)
         has_clamp = bool(clampn.any())
         x = torch.from_numpy(xn).to(dev)
+        layout = torch.from_numpy(layoutn).to(dev)
         token_mask = torch.from_numpy(maskn).to(dev)
         t_start = torch.from_numpy(tstartn).to(dev)
         clamp = torch.from_numpy(clampn).to(dev) if has_clamp else None
@@ -1991,14 +2287,16 @@ class Optimizer:
         use_amp = dev.type == "cuda"
         amp_dtype = torch.bfloat16 if use_amp else torch.float32
 
-        # no_grad (not inference_mode): the rotary cache is populated here and is
-        # reused by the fine-tuning forward, which needs ordinary autograd tensors.
+        # no_grad (not inference_mode) keeps the same ordinary parameters available
+        # to the online rank-update forward without retaining refinement graphs.
         terminal_logits = None
         with torch.no_grad():
             for step in range(steps):
                 with torch.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
-                    logits = self.model(x, t, token_mask)
+                    logits = self.model(x, t, token_mask, layout)
                 logits = logits.float()
+                if step == 0:
+                    self._probe_equivariance(x, t, token_mask, layout)
                 if step == steps - 1:
                     # These are the generator's probabilities for counterfactual
                     # outcomes of the same final categorical update.  Capture them
@@ -2024,6 +2322,13 @@ class Optimizer:
                 t = t + dt
             x = torch.where(token_mask, x, torch.full_like(x, PAD_ID))
         rows = x.cpu().numpy()
+        self.structure_cum["quotient_forward_calls"] += int(steps)
+        self.structure_cum["quotient_sequence_states"] += int(steps * b)
+        for row, raw_mask in zip(layoutn, maskn):
+            length = int(raw_mask.sum())
+            within, paired = structural_relation_counts(row[:length], self.vocab)
+            self.structure_cum["within_fragment_relations"] += within
+            self.structure_cum["paired_attachment_messages"] += paired * steps
         if terminal_logits is None:
             return rows, [[] for _ in range(len(rows))]
         try:
@@ -2131,10 +2436,12 @@ class Optimizer:
                    has_core: bool, force_prior: bool) -> List[Dict[str, Any]]:
         specs: List[Dict[str, Any]] = []
         lo, hi = self.t_window()
-        lengths = self.sample_length(n)
         if force_prior or regime == "blind" or not elites:
-            for i in range(n):
-                specs.append({"length": int(lengths[i]), "source": "prior"})
+            for _ in range(n):
+                layout = self.prior_layout()
+                if layout:
+                    specs.append({"length": len(layout), "layout": layout,
+                                  "source": "prior"})
             return specs
         weights = self.mixture(regime, has_core)
         keys = list(weights.keys())
@@ -2142,36 +2449,40 @@ class Optimizer:
         for i in range(n):
             source = self.rng.choices(keys, weights=probs, k=1)[0]
             if source == "prior":
-                specs.append({"length": int(lengths[i]), "source": "prior"})
+                layout = self.prior_layout()
+                if layout:
+                    specs.append({"length": len(layout), "layout": layout,
+                                  "source": "prior"})
                 continue
             if source == "constrained":
                 con = self.core_constraint(elites)
                 if con is not None:
-                    prompt = con["prompt"]
-                    tail = con["tail"] or []
-                    room = len(prompt) + len(tail) + self.rng.randint(-2, 10)
-                    length = min(self.block, max(room, len(prompt) + 8))
-                    spec: Dict[str, Any] = {"length": length, "prompt": prompt,
-                                            "source": "constrained",
-                                            "core_query": con["query"],
-                                            "core_kind": con["kind"]}
-                    if tail:
-                        spec["tail_data"] = tail
-                        spec["tail_keep"] = lo + (hi - lo) * self.rng.random()
+                    data = con["data"]
+                    spec: Dict[str, Any] = {
+                        "length": len(data), "data": data,
+                        "clamp_mask": con["clamp_mask"],
+                        "keep_t": lo + (hi - lo) * self.rng.random(),
+                        "source": "constrained",
+                        "core_query": con["query"],
+                        "core_kind": con["kind"],
+                    }
                     specs.append(spec)
                     continue
             parent = self.pick_parent(elites)
             ids = self.rng.choice(parent.encodings)
             t_keep = lo + (hi - lo) * self.rng.random()
-            jitter = self.rng.randint(-6, 6)
-            length = max(12, min(self.block, len(ids) + jitter))
-            specs.append({"length": length, "data": ids, "keep_t": t_keep,
+            specs.append({"length": len(ids), "data": ids, "keep_t": t_keep,
                           "source": "renoise"})
         return specs
 
     def prior_specs(self, n: int) -> List[Dict[str, Any]]:
-        lengths = self.sample_length(n)
-        return [{"length": int(lengths[i]), "source": "fallback"} for i in range(n)]
+        specs: List[Dict[str, Any]] = []
+        for _ in range(n):
+            layout = self.prior_layout()
+            if layout:
+                specs.append({"length": len(layout), "layout": layout,
+                              "source": "fallback"})
+        return specs
 
     # -- batch assembly ----------------------------------------------------
 
@@ -2182,6 +2493,7 @@ class Optimizer:
         force_prior = (regime == "blind")
 
         st: collections.Counter = collections.Counter()
+        structure_before = self.structure_cum.copy()
         pool: List[str] = []
         pool_sources: List[str] = []
         pool_set: set = set()
@@ -2437,6 +2749,18 @@ class Optimizer:
         )
         self.dup_rate = baseline_duplicates / max(1, baseline_raw)
         self.optimizer_seconds += time.monotonic() - t_begin
+        structure_fields = (
+            "quotient_serializations", "quotient_multiblock",
+            "quotient_nontrivial_permutations", "core_serializations",
+            "core_nonfirst", "quotient_forward_calls",
+            "quotient_sequence_states", "within_fragment_relations",
+            "paired_attachment_messages", "equivariance_probes",
+            "equivariance_probe_passed",
+        )
+        structural_batch = {
+            key: int(self.structure_cum[key] - structure_before[key])
+            for key in structure_fields
+        }
         jlog({
             "event": "generation_stats",
             "batch": self.batch_index,
@@ -2482,6 +2806,46 @@ class Optimizer:
             "prescreen_pool": int(len(pool)),
             "pool_sources": {k: int(v) for k, v in sorted(all_sources.items())},
             "sources": {k: int(v) for k, v in sorted(sources.items())},
+            "quotient_architecture": QUOTIENT_ARCH,
+            "quotient_serializations": structural_batch["quotient_serializations"],
+            "quotient_multiblock": structural_batch["quotient_multiblock"],
+            "quotient_nontrivial_permutations": structural_batch[
+                "quotient_nontrivial_permutations"
+            ],
+            "core_serializations": structural_batch["core_serializations"],
+            "core_nonfirst": structural_batch["core_nonfirst"],
+            "quotient_forward_calls": structural_batch["quotient_forward_calls"],
+            "quotient_sequence_states": structural_batch["quotient_sequence_states"],
+            "within_fragment_relations": structural_batch[
+                "within_fragment_relations"
+            ],
+            "paired_attachment_messages": structural_batch[
+                "paired_attachment_messages"
+            ],
+            "equivariance_probes": structural_batch["equivariance_probes"],
+            "equivariance_probe_max_error": (
+                None if self.equivariance_probe_error is None
+                else round(self.equivariance_probe_error, 10)
+            ),
+            "equivariance_probe_blocks": int(self.equivariance_probe_blocks),
+            "equivariance_probe_paired_edges": int(
+                self.equivariance_probe_paired_edges
+            ),
+            "equivariance_probe_passed": bool(
+                self.equivariance_probe_error is not None
+                and self.equivariance_probe_error <= EQUIVARIANCE_TOL
+            ),
+            "fragment_set_quotient_invariant_ok": bool(
+                structural_batch["quotient_nontrivial_permutations"]
+                == structural_batch["quotient_multiblock"]
+                and structural_batch["core_nonfirst"]
+                == structural_batch["core_serializations"]
+                and self.equivariance_probe_error is not None
+                and self.equivariance_probe_error <= EQUIVARIANCE_TOL
+            ),
+            "cumulative_fragment_set_quotient": {
+                key: int(self.structure_cum[key]) for key in structure_fields
+            },
             "gp_models": sorted(self.gp_models),
             "gp_weights": {k: round(v, 6)
                            for k, v in sorted(self.gp_last_weights.items())},
@@ -2633,7 +2997,7 @@ class Optimizer:
                 xt, _ = sample_path(torch, t, x0, x1)
                 xt = torch.where(token_mask, xt, torch.full_like(xt, PAD_ID))
                 with torch.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
-                    logits = self.model(xt, t, token_mask)
+                    logits = self.model(xt, t, token_mask, x1)
                 loss_tok = torch.nn.functional.cross_entropy(
                     logits.float().transpose(1, 2), x1, reduction="none")
                 tw = time_weight(torch, t)
@@ -2726,7 +3090,9 @@ def run_loop(args) -> int:
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
-    parser = argparse.ArgumentParser(description="uniform-source discrete flow optimizer")
+    parser = argparse.ArgumentParser(
+        description="exact fragment-set quotient uniform-source flow optimizer"
+    )
     sub = parser.add_subparsers(dest="mode", required=True)
 
     prep = sub.add_parser("prepare")
