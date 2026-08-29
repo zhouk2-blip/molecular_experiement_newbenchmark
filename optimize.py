@@ -11,8 +11,12 @@ three reverse-diffusion checkpoints every particle draws three children from
 the frozen denoiser.  Two independent frozen-denoiser rollouts complete every
 child before it is valued by a draw from the GP posterior.  A stable
 log-mean-exp of the two clean-completion values is used to resample the child.
-Thus partial SAFE states are never assigned a molecular score.  The fixed
-16 * 3 * 3 * 2 construction makes exactly 288 auxiliary completions per batch.
+Thus partial SAFE states are never assigned a molecular score.  Every
+canonical unseen clean completion is also retained in a bounded batch-local
+archive.  After the final descendants are decoded, the archive and descendants
+are ranked together by one correlated GP posterior draw.  The fixed
+16 * 3 * 3 * 2 construction still makes exactly 288 auxiliary completions per
+batch.
 
 Corpus molecules are never retained as a run-time proposal pool.  All emitted
 molecules are newly decoded fragment graphs rooted only in molecules already
@@ -66,6 +70,7 @@ AUXILIARY_COMPLETION_CAP = (
     * CHILDREN_PER_CHECKPOINT
     * ROLLOUTS_PER_CHILD
 )
+ROLLOUT_ARCHIVE_CAP = AUXILIARY_COMPLETION_CAP
 
 GP_NOISE = 0.05
 GP_JITTER = 1.0e-6
@@ -1404,6 +1409,15 @@ class SoftValueGenMol:
         valid_auxiliary = 0
         guided_total = 0
         fallback_total = 0
+        # This archive is deliberately local to one proposal batch.  Since
+        # there are exactly 288 auxiliary completions, retaining every unique
+        # canonical unseen molecule is bounded without truncation or a second
+        # source of generated candidates.
+        rollout_archive: List[str] = []
+        rollout_archive_seen: set[str] = set()
+        archive_checkpoint_additions: List[int] = []
+        archive_evaluated_filtered = 0
+        archive_duplicate_filtered = 0
 
         for checkpoint in range(GUIDANCE_CHECKPOINTS):
             children = self._sample_children(current, checkpoint)
@@ -1416,6 +1430,26 @@ class SoftValueGenMol:
             clean_smiles = self._assemble_many(completed)
             auxiliary_count += len(clean_smiles)
             valid_auxiliary += sum(value is not None for value in clean_smiles)
+            additions_before = len(rollout_archive)
+            for smiles in clean_smiles:
+                # assemble_graph returns only candidate-side canonicalized,
+                # valid, connected molecules.  Invalid clean decodes remain
+                # unavailable to both guidance and the proposal pool.
+                if smiles is None:
+                    continue
+                if smiles in self.seen:
+                    archive_evaluated_filtered += 1
+                    continue
+                if smiles in rollout_archive_seen:
+                    archive_duplicate_filtered += 1
+                    continue
+                if len(rollout_archive) >= ROLLOUT_ARCHIVE_CAP:
+                    raise RuntimeError("batch-local rollout archive exceeded its cap")
+                rollout_archive_seen.add(smiles)
+                rollout_archive.append(smiles)
+            archive_checkpoint_additions.append(
+                len(rollout_archive) - additions_before
+            )
             posterior_scores = self.gp.posterior_draw(clean_smiles)
             current, guided, fallbacks = self._resample_checkpoint(
                 children, posterior_scores
@@ -1435,24 +1469,57 @@ class SoftValueGenMol:
                 % len(candidates)
             )
 
-        terminal_draws = self.gp.posterior_draw(candidates)
-        if self.gp.active and np.isfinite(terminal_draws).any():
+        terminal_members = set(candidates)
+        archive_terminal_overlap = sum(
+            candidate in rollout_archive_seen for candidate in candidates
+        )
+        merged_pool = list(rollout_archive)
+        merged_seen = set(rollout_archive_seen)
+        for candidate in candidates:
+            if candidate not in merged_seen:
+                merged_seen.add(candidate)
+                merged_pool.append(candidate)
+        if len(merged_pool) > ROLLOUT_ARCHIVE_CAP + PARTICLE_COUNT:
+            raise RuntimeError("merged rollout and terminal pool exceeded its bound")
+        if len(merged_pool) < BATCH_SIZE:
+            raise RuntimeError(
+                "merged rollout and terminal pool produced only %d molecules"
+                % len(merged_pool)
+            )
+
+        # One call constructs the full exact conditional covariance over the
+        # merged pool, so all ten selections are the highest entries of the
+        # same correlated Thompson draw rather than independent marginals or
+        # separately ranked rollout/terminal subsets.
+        pool_draws = self.gp.posterior_draw(merged_pool)
+        finite_pool_draws = int(np.isfinite(pool_draws).sum())
+        if self.gp.active and finite_pool_draws:
             order = sorted(
-                range(len(candidates)),
+                range(len(merged_pool)),
                 key=lambda index: (
-                    -float(terminal_draws[index])
-                    if math.isfinite(float(terminal_draws[index]))
+                    -float(pool_draws[index])
+                    if math.isfinite(float(pool_draws[index]))
                     else float("inf"),
-                    candidates[index],
+                    merged_pool[index],
                 ),
             )
         else:
-            order = list(range(len(candidates)))
-        batch = [candidates[index] for index in order[:BATCH_SIZE]]
+            order = list(range(len(merged_pool)))
+        batch = [merged_pool[index] for index in order[:BATCH_SIZE]]
         if len(batch) != BATCH_SIZE or len(set(batch)) != BATCH_SIZE:
-            raise RuntimeError("terminal selection did not produce ten unique molecules")
+            raise RuntimeError("joint pool selection did not produce ten unique molecules")
         if any(value in self.seen for value in batch):
-            raise RuntimeError("terminal selection repeated an evaluated molecule")
+            raise RuntimeError("joint pool selection repeated an evaluated molecule")
+        selected_archive = sum(value in rollout_archive_seen for value in batch)
+        selected_terminal = sum(value in terminal_members for value in batch)
+        selected_archive_only = sum(
+            value in rollout_archive_seen and value not in terminal_members
+            for value in batch
+        )
+        selected_terminal_only = sum(
+            value in terminal_members and value not in rollout_archive_seen
+            for value in batch
+        )
         self.pending = list(batch)
         self.batch_index += 1
         jlog(
@@ -1469,6 +1536,19 @@ class SoftValueGenMol:
                 "base_transition_fallbacks": fallback_total,
                 "terminal_pool": len(candidates),
                 "terminal_refills": refill_count,
+                "rollout_archive_cap": ROLLOUT_ARCHIVE_CAP,
+                "rollout_archive_size": len(rollout_archive),
+                "rollout_archive_checkpoint_additions": archive_checkpoint_additions,
+                "rollout_archive_evaluated_filtered": archive_evaluated_filtered,
+                "rollout_archive_duplicate_filtered": archive_duplicate_filtered,
+                "archive_terminal_overlap": archive_terminal_overlap,
+                "merged_pool": len(merged_pool),
+                "joint_posterior_draw": True,
+                "joint_posterior_finite": finite_pool_draws,
+                "selected_from_rollout_archive": selected_archive,
+                "selected_from_terminal_pool": selected_terminal,
+                "selected_from_rollout_archive_only": selected_archive_only,
+                "selected_from_terminal_pool_only": selected_terminal_only,
                 "gp_rows": self.gp.size,
                 "gp_active": self.gp.active,
             }
