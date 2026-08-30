@@ -26,19 +26,17 @@ Method (InVirtuoGen family, arXiv:2509.26405 / github.com/invirtuolabs/InVirtuoG
   already-scored elite back to flow time ``t`` and then re-refining ALL token
   positions simultaneously.  ``t`` is the continuous, scale-free
   exploration-radius dial (small ``t`` -> de novo, large ``t`` -> tight analog);
-  it replaces every absolute score threshold.  A second proposal channel is
-  TOPOLOGY-AWARE core-constrained conditioning: the clamp is a *connected*
-  subgraph of the labeled top scorers -- the maximum common substructure of the
-  distinguished elites when at least two of them exist, otherwise a random
-  connected block of the single distinguished molecule's BRICS fragment graph --
-  and the donor is re-fragmented so that NO bond internal to that core is ever
-  broken, so the whole core (including the small connector fragments that a
-  size-filtered fragment selection would discard) is clamped as one unit while
-  the decorations around it are partially re-noised and re-refined.  Each such
-  candidate is verified against the core substructure derived from the same
-  labeled observations before it enters the batch, and candidates that lost the
-  core are deferred rather than discarded.  A third channel draws
-  unconditionally from the prior with corpus length diversity.
+  it replaces every absolute score threshold.  A second proposal channel keeps
+  persistent task-local BRICS-core lineages.  Every distinct deterministic core
+  retains its best labeled head and its own peripheral-fragment cursor.  A
+  lineage proposal re-fragments that head around the preserved core, clamps the
+  core, attachment topology, and every non-active peripheral block, and sends
+  exactly one peripheral block at a time through the same uniform-source
+  re-noising/refinement path.  Labeled descendants can replace only their own
+  lineage head, so compatible coordinate improvements accumulate across rounds
+  instead of every constrained draw rebuilding all decorations around one
+  transient global core.  A third channel draws unconditionally from the prior
+  with corpus length diversity.
 * Feedback .......... after every accepted batch the flow denoiser is fine-tuned
   with scale-free quantile-rank advantages (no raw score magnitude, no absolute
   epsilon) plus an unlabeled-corpus anchor term that keeps the generator on the
@@ -1273,6 +1271,14 @@ class Optimizer:
         self.block_cache: Dict[str, Any] = {}
         self._mcs_key: Tuple[str, ...] = ()
         self._mcs_query = None
+        # A lineage is local to this Objective Session.  Its key is the
+        # canonical, attachment-aware identity of one deterministic BRICS core;
+        # its head is always the highest labeled observation known to carry that
+        # core.  Proposal provenance is held only until the matching observe.
+        self.lineages: Dict[str, Dict[str, Any]] = {}
+        self.lineage_created = 0
+        self.lineage_promotions = 0
+        self.pending_lineage_by_smiles: Dict[str, str] = {}
         self.cum: collections.Counter = collections.Counter()
         self.batch_index = 0
         self.dup_rate = 0.0
@@ -1318,6 +1324,7 @@ class Optimizer:
         self.observations.append(obs)
         self.by_smiles[smiles] = obs
         self.seen.add(smiles)
+        self.register_observation_lineage(obs)
         return obs
 
     def scores(self) -> List[float]:
@@ -1820,62 +1827,183 @@ class Optimizer:
             self._mcs_query = None
         return self._mcs_query
 
-    def core_constraint(self, elites: List[Observation]) -> Optional[Dict[str, Any]]:
-        """One topology-aware clamp: a connected core of a labeled top scorer.
+    def derive_lineage(self, obs: Observation
+                       ) -> Optional[Tuple[str, Any]]:
+        """Derive one deterministic, attachment-aware BRICS scaffold.
 
-        The core is the elites' maximum common substructure when several are
-        distinguished, otherwise a random connected block of the single
-        distinguished molecule.  The donor is then re-fragmented without ever
-        cutting inside the core, so the core -- connectors included -- becomes
-        one clamped fragment while its decorations are re-noised and re-refined.
+        A lineage needs an identity stable under peripheral edits.  The largest
+        clampable BRICS block (degree breaks size ties) supplies that identity;
+        dummy atoms in its isolated fragment retain attachment positions while
+        their numeric labels are canonicalized away.  Unlike the old global MCS,
+        this decision depends only on the molecule that seeds the lineage.
         """
-        if self.vocab is None or not elites:
+        mol = self.mol_for(obs.smiles)
+        if mol is None or mol.GetNumAtoms() < 6:
             return None
-        for _ in range(3):                  # a tiny donor carries no clampable core
-            spec = self._core_from_donor(elites, self.pick_parent(elites))
+        bonds = self.bonds_for(obs.smiles, mol)
+        graph = self.blocks_for(obs.smiles, mol, bonds)
+        if not bonds or graph is None:
+            return None
+        atoms, adjacency, sizes = graph
+        ranked: List[Tuple[int, int, str, int]] = []
+        for position, group in enumerate(atoms):
+            if (len(group) < MCS_MIN_ATOMS
+                    or len(group) > CORE_MAX_FRAC * mol.GetNumAtoms()
+                    or not adjacency.get(position)):
+                continue
+            try:
+                identity = Chem.MolFragmentToSmiles(
+                    mol, atomsToUse=sorted(group), canonical=True,
+                    isomericSmiles=True
+                )
+            except Exception:
+                identity = ""
+            ranked.append((-int(sizes[position]),
+                           -len(adjacency.get(position, ())), identity, position))
+        ranked.sort()
+        for _neg_size, _neg_degree, _identity, position in ranked:
+            core = set(atoms[position])
+            stable = int(hashlib.md5(
+                (obs.smiles + "|lineage|" + str(position)).encode("utf-8")
+            ).hexdigest()[:8], 16)
+            pieces = fragment_with_core(
+                mol, core, random.Random(stable), bonds=bonds
+            )
+            if pieces is None:
+                continue
+            core_fragment, _others = pieces
+            key = strip_labels(core_fragment)
+            query = core_query(mol, core)
+            if key and query is not None:
+                return key, query
+        return None
+
+    def promote_lineage(self, key: str, obs: Observation,
+                        query=None) -> bool:
+        """Create a lineage or replace its head only with a better observation."""
+        lineage = self.lineages.get(key)
+        if lineage is None:
+            if query is None:
+                return False
+            self.lineages[key] = {
+                "key": key,
+                "query": query,
+                "head": obs,
+                "cursor": 0,
+                "updates": 0,
+            }
+            self.lineage_created += 1
+            return True
+        if obs.score <= lineage["head"].score:
+            return False
+        # Provenance is sufficient to identify a descendant, but retain the
+        # candidate-side structural check so a malformed decode cannot corrupt a
+        # persistent head.
+        if not self.core_ok(obs.smiles, lineage["query"]):
+            return False
+        lineage["head"] = obs
+        lineage["updates"] += 1
+        self.lineage_promotions += 1
+        return True
+
+    def register_observation_lineage(self, obs: Observation) -> None:
+        derived = self.derive_lineage(obs)
+        if derived is not None:
+            key, query = derived
+            self.promote_lineage(key, obs, query=query)
+
+    def lineage_pool(self, elites: List[Observation]) -> List[Dict[str, Any]]:
+        """Best persistent scaffold heads that remain in the current elite set."""
+        allowed = {obs.smiles for obs in elites}
+        pool = [lineage for lineage in self.lineages.values()
+                if lineage["head"].smiles in allowed]
+        pool.sort(key=lambda lineage: (-lineage["head"].score, lineage["key"]))
+        return pool[:ELITE_K]
+
+    def lineage_spec(self, lineage: Dict[str, Any], keep_t: float
+                     ) -> Optional[Dict[str, Any]]:
+        """Clamp a lineage head except for its next peripheral BRICS block."""
+        if self.vocab is None:
+            return None
+        head: Observation = lineage["head"]
+        mol = self.mol_for(head.smiles)
+        if mol is None:
+            return None
+        query = lineage["query"]
+        try:
+            match = mol.GetSubstructMatch(query)
+        except Exception:
+            match = ()
+        if not match:
+            return None
+        bonds = self.bonds_for(head.smiles, mol)
+        stable = int(hashlib.md5(
+            (lineage["key"] + "|" + head.smiles).encode("utf-8")
+        ).hexdigest()[:8], 16)
+        pieces = fragment_with_core(
+            mol, set(match), random.Random(stable), bonds=bonds
+        )
+        if pieces is None:
+            return None
+        core_fragment, peripheral = pieces
+        if not peripheral:
+            return None
+
+        fragments = [core_fragment] + peripheral
+        tokens: List[str] = []
+        spans: List[Tuple[int, int]] = []
+        for fragment in fragments:
+            if tokens:
+                tokens.append(SEP)
+            start = len(tokens)
+            fragment_tokens = TOKEN_RE.findall(fragment)
+            if not fragment_tokens:
+                return None
+            tokens.extend(fragment_tokens)
+            spans.append((start, len(tokens)))
+        if not tokens or len(tokens) > self.block:
+            return None
+        ids = self.vocab.encode(tokens)
+        if ids is None:
+            return None
+
+        coordinate = int(lineage["cursor"]) % len(peripheral)
+        start, end = spans[coordinate + 1]
+        mutable = [False] * len(tokens)
+        for position in range(start, end):
+            # Attachment labels encode how this block reconnects to the fixed
+            # head.  They and all separators remain clamped; every other token in
+            # this one block follows the ordinary uniform-source flow path.
+            if DUMMY_RE.fullmatch(tokens[position]) is None:
+                mutable[position] = True
+        if not any(mutable):
+            return None
+        lineage["cursor"] = (coordinate + 1) % len(peripheral)
+        return {
+            "length": len(ids),
+            "coordinate_data": ids,
+            "coordinate_mutable": mutable,
+            "keep_t": float(keep_t),
+            "source": "constrained",
+            "core_query": query,
+            "core_kind": "lineage",
+            "lineage_key": lineage["key"],
+            "lineage_coordinate": coordinate,
+            "lineage_coordinate_count": len(peripheral),
+        }
+
+    def lineage_constraint(self, elites: List[Observation], keep_t: float
+                           ) -> Optional[Dict[str, Any]]:
+        """Choose a persistent lineage by elite rank and advance one coordinate."""
+        candidates = list(self.lineage_pool(elites))
+        while candidates:
+            weights = [1.0 / (index + 1.0) for index in range(len(candidates))]
+            chosen = self.rng.choices(range(len(candidates)), weights=weights, k=1)[0]
+            lineage = candidates.pop(chosen)
+            spec = self.lineage_spec(lineage, keep_t)
             if spec is not None:
                 return spec
         return None
-
-    def _core_from_donor(self, elites: List[Observation],
-                         parent: Observation) -> Optional[Dict[str, Any]]:
-        mol = self.mol_for(parent.smiles)
-        if mol is None or mol.GetNumAtoms() < 6:
-            return None
-        core: Optional[set] = None
-        kind = "block"
-        query = self.elite_mcs(elites)
-        if query is not None and self.rng.random() < 0.7:
-            try:
-                match = mol.GetSubstructMatch(query)
-            except Exception:
-                match = ()
-            if (match and len(match) >= MCS_MIN_ATOMS
-                    and len(match) <= CORE_MAX_FRAC * mol.GetNumAtoms()):
-                core = set(match)
-                kind = "mcs"
-        bonds = self.bonds_for(parent.smiles, mol)
-        if not bonds:
-            return None
-        if core is None:
-            core = block_core_atoms(mol, self.rng,
-                                    self.blocks_for(parent.smiles, mol, bonds))
-        if not core:
-            return None
-        pieces = fragment_with_core(mol, core, self.rng, bonds=bonds)
-        if pieces is None:
-            return None
-        core_frag, others = pieces
-        tokens = TOKEN_RE.findall(core_frag)
-        if not tokens or len(tokens) + 1 > self.block - 8:
-            return None
-        prompt = self.vocab.encode(tokens + [SEP])
-        if prompt is None:
-            return None
-        tail_tokens = fragments_to_tokens(others) if others else []
-        tail = self.vocab.encode(tail_tokens) if tail_tokens else None
-        return {"prompt": prompt, "tail": tail, "kind": kind,
-                "query": core_query(mol, core), "core_atoms": len(core)}
 
     def core_ok(self, smiles: str, query) -> bool:
         """Does a candidate still carry the clamped core?"""
@@ -1952,6 +2080,25 @@ class Optimizer:
             length = max(12, min(width, int(spec["length"])))
             maskn[i, :length] = True
             n_data = 0
+            coordinate_data = spec.get("coordinate_data")
+            coordinate_mutable = spec.get("coordinate_mutable")
+            if coordinate_data is not None and coordinate_mutable is not None:
+                arr = np.asarray(coordinate_data[:length], dtype=np.int64)
+                mutable = np.asarray(coordinate_mutable[:len(arr)], dtype=bool)
+                if len(arr) == 0 or mutable.shape != arr.shape:
+                    raise ValueError("malformed lineage coordinate")
+                m = int(arr.shape[0])
+                maskn[i, :] = False
+                maskn[i, :m] = True
+                initn[i, :m] = arr
+                fixed = ~mutable
+                clampn[i, :m] = fixed
+                keep = self.np_rng.random(m) < float(spec.get("keep_t", 0.0))
+                retain = fixed | keep
+                xn[i, :m] = np.where(retain, arr, xn[i, :m])
+                n_data = int(retain.sum())
+                tstartn[i] = min(0.92, n_data / float(m))
+                continue
             data_ids = spec.get("data")
             if data_ids:
                 arr = np.asarray(data_ids[:length], dtype=np.int64)
@@ -2145,20 +2292,10 @@ class Optimizer:
                 specs.append({"length": int(lengths[i]), "source": "prior"})
                 continue
             if source == "constrained":
-                con = self.core_constraint(elites)
+                keep_t = lo + (hi - lo) * self.rng.random()
+                con = self.lineage_constraint(elites, keep_t)
                 if con is not None:
-                    prompt = con["prompt"]
-                    tail = con["tail"] or []
-                    room = len(prompt) + len(tail) + self.rng.randint(-2, 10)
-                    length = min(self.block, max(room, len(prompt) + 8))
-                    spec: Dict[str, Any] = {"length": length, "prompt": prompt,
-                                            "source": "constrained",
-                                            "core_query": con["query"],
-                                            "core_kind": con["kind"]}
-                    if tail:
-                        spec["tail_data"] = tail
-                        spec["tail_keep"] = lo + (hi - lo) * self.rng.random()
-                    specs.append(spec)
+                    specs.append(con)
                     continue
             parent = self.pick_parent(elites)
             ids = self.rng.choice(parent.encodings)
@@ -2178,16 +2315,20 @@ class Optimizer:
     def propose(self) -> List[str]:
         t_begin = time.monotonic()
         regime, elites = self.regime()
-        has_core = bool(elites) and regime in ("gated", "dense") and self.vocab is not None
+        active_lineages = self.lineage_pool(elites) if self.vocab is not None else []
+        has_core = bool(active_lineages) and regime in ("gated", "dense")
         force_prior = (regime == "blind")
 
         st: collections.Counter = collections.Counter()
         pool: List[str] = []
         pool_sources: List[str] = []
+        pool_lineages: List[Optional[str]] = []
         pool_set: set = set()
         pool_fps: List[Any] = []
         sibling_queue: List[Tuple[np.ndarray, Dict[str, Any], str]] = []
         kinds: collections.Counter = collections.Counter()
+        lineage_coordinates: collections.Counter = collections.Counter()
+        lineage_heads_sampled: set = set()
         # candidates from the constrained channel that lost the clamped core are
         # deferred, not thrown away: they enter the funnel only if the broad pool
         # cannot be filled with core-preserving proposals.
@@ -2195,7 +2336,8 @@ class Optimizer:
         deferred_used = 0
 
         def offer(smi: Optional[str], source: str, fallback: bool, cap: float,
-                  allow_seen: bool = False, sibling: bool = False) -> bool:
+                  allow_seen: bool = False, sibling: bool = False,
+                  lineage_key: Optional[str] = None) -> bool:
             """Push one raw candidate through the local validation funnel."""
             st["raw"] += 1
             if fallback:
@@ -2233,6 +2375,7 @@ class Optimizer:
                     pool_fps.append(fp)
             pool.append(smi)
             pool_sources.append(source)
+            pool_lineages.append(lineage_key)
             pool_set.add(smi)
             if sibling:
                 st["sibling_pool"] += 1
@@ -2271,7 +2414,9 @@ class Optimizer:
                     kinds[spec.get("core_kind", "core")] += 1
                 source = "fallback" if fallback else spec["source"]
                 accepted = offer(smi, source, fallback,
-                                 CORE_SIM_CAP if query is not None else cap)
+                                 CORE_SIM_CAP if query is not None else cap,
+                                 lineage_key=None if fallback
+                                 else spec.get("lineage_key"))
                 if accepted:
                     queue_branches(branches, spec, source)
                 else:
@@ -2291,6 +2436,12 @@ class Optimizer:
             specs = self.make_specs(self.pool_size(), regime, elites, has_core,
                                     force_prior)
             st["core_specs"] += sum(1 for s in specs if s.get("core_query") is not None)
+            for spec in specs:
+                lineage_key = spec.get("lineage_key")
+                if lineage_key is not None:
+                    st["lineage_specs"] += 1
+                    lineage_heads_sampled.add(lineage_key)
+                    lineage_coordinates[int(spec["lineage_coordinate"])] += 1
             rows, terminal_siblings = self.generate(
                 specs, noise=1.0 if force_prior else noise, temperature=1.0
             )
@@ -2388,11 +2539,18 @@ class Optimizer:
                 continue
             sibling_source = "sibling_" + base_source
             fallback_sibling = base_source in FALLBACK_SOURCES
-            offer(smi, sibling_source, fallback_sibling, 1.0, sibling=True)
+            offer(smi, sibling_source, fallback_sibling, 1.0, sibling=True,
+                  lineage_key=origin_spec.get("lineage_key"))
 
         selected = self.prescreen(pool)
         emitted = [pool[index] for index in selected]
         selected_sources = [pool_sources[index] for index in selected]
+        selected_lineages = [pool_lineages[index] for index in selected]
+        self.pending_lineage_by_smiles = {
+            smi: lineage_key
+            for smi, lineage_key in zip(emitted, selected_lineages)
+            if lineage_key is not None
+        }
         sources = collections.Counter(selected_sources)
         all_sources = collections.Counter(pool_sources)
         st["prescreened_out"] = max(0, len(pool) - len(emitted))
@@ -2403,6 +2561,7 @@ class Optimizer:
         sibling_selected = sum(
             count for src, count in sources.items() if src.startswith("sibling_")
         )
+        lineage_selected = [key for key in selected_lineages if key is not None]
         bucket_sum = (st["invalid"] + st["within_batch"] + st["previously_seen"]
                       + st["prescreened_out"] + len(emitted))
         record = {
@@ -2452,6 +2611,18 @@ class Optimizer:
             "core_deferred_used": int(deferred_used),
             "core_kinds": {k: int(v) for k, v in sorted(kinds.items())},
             "mcs_available": bool(self._mcs_query is not None),
+            "lineages": int(len(self.lineages)),
+            "active_lineages": int(len(active_lineages)),
+            "lineage_created": int(self.lineage_created),
+            "lineage_promotions": int(self.lineage_promotions),
+            "lineage_specs": int(st["lineage_specs"]),
+            "lineage_heads_sampled": int(len(lineage_heads_sampled)),
+            "lineage_coordinates": {
+                str(key): int(value)
+                for key, value in sorted(lineage_coordinates.items())
+            },
+            "lineage_selected": int(len(lineage_selected)),
+            "lineage_selected_distinct": int(len(set(lineage_selected))),
             "n_elites": len(elites),
             "degenerate_previous": bool(self.degenerate_last),
             "near_duplicate": int(st["near_duplicate"]),
@@ -2513,7 +2684,11 @@ class Optimizer:
         # evidence for choosing among complementary molecular representations.
         self.update_gp_likelihood(labeled)
         for smi, score in labeled:
-            self.add_observation(smi, score)
+            provenance = self.pending_lineage_by_smiles.get(smi)
+            obs = self.add_observation(smi, score)
+            if provenance is not None:
+                self.promote_lineage(provenance, obs)
+        self.pending_lineage_by_smiles = {}
         self.gp_models = {}
 
         degenerate = False
