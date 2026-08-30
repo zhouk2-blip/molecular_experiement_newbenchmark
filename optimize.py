@@ -2116,7 +2116,7 @@ class Optimizer:
                                            "protected": len(specs)}
         protected = max(1, int(math.ceil(SOURCE_MCMC_PROTECTED * len(specs))))
         guided_idx = list(range(protected, len(specs)))
-        current_rows = [row.copy() for row in rows]
+        current_rows = np.asarray(rows, dtype=np.int64).copy()
         current_siblings = [list(value) for value in siblings]
         current_specs = [dict(value) for value in specs]
         attempted = accepted = 0
@@ -2158,11 +2158,15 @@ class Optimizer:
                 if math.isfinite(new) and (not math.isfinite(old)
                         or math.log(max(self.np_rng.random(), 1e-300))
                         < min(0.0, beta * (new - old))):
-                    current_rows[index] = proposed_rows[local].copy()
+                    accepted_row = np.full(current_rows.shape[1], PAD_ID,
+                                           dtype=np.int64)
+                    width = min(accepted_row.size, proposed_rows.shape[1])
+                    accepted_row[:width] = proposed_rows[local, :width]
+                    current_rows[index] = accepted_row
                     current_siblings[index] = list(proposed_siblings[local])
                     current_specs[index] = proposed_specs[local]
                     accepted += 1
-        return (np.asarray(current_rows, dtype=np.int64), current_siblings,
+        return (current_rows, current_siblings,
                 current_specs, {"attempted": attempted, "accepted": accepted,
                                 "protected": protected})
 
