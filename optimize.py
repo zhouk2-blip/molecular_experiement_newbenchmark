@@ -45,7 +45,13 @@ Method (InVirtuoGen family, arXiv:2509.26405 / github.com/invirtuolabs/InVirtuoG
   drug-like manifold.  A tie-fraction guard zeroes the advantage of every label
   that is bit-identical to the modal label of a tie-saturated batch and, when
   the history carries no above-modal molecule at all, reverts sampling to
-  prior-plus-length-diversity.
+  prior-plus-length-diversity.  A task-local reversible regime controller uses
+  incumbent-improvement hazard, score ties, held-out surrogate/oracle rank
+  agreement, and elite collapse to distinguish productive search from a true
+  plateau.  Every productive generator/core-archive state is checkpointed.  A
+  stalled state is jointly rolled back and reopened through broad prior and
+  re-noise channels; a near-saturated state is restored after every
+  non-improving batch so later labels cannot trade away the productive flow.
 * Acquisition ....... every accepted batch also updates predictive-likelihood
   weights over complementary Tanimoto-kernel Gaussian processes (ECFP, FCFP,
   path, atom-pair, torsion, and MACCS views).  The next round decodes a broad
@@ -1253,8 +1259,32 @@ class Optimizer:
         self.round = 0
         self.total_rounds = 29
         self.degenerate_last = False
+        # ``stagnation`` remains a diagnostic name used by the flow log, but is
+        # now the number of batches since a material incumbent improvement.  It
+        # is deliberately not the parent's exact equality test over a mutable
+        # top-ten tail.
         self.stagnation = 0
-        self.best_top10: List[float] = []
+        self.core_archive_keys: List[str] = []
+        self.core_archive_set: set = set()
+        self.controller_initialized = False
+        self.controller_mode = "steady"
+        self.productive_checkpoint: Optional[Dict[str, Any]] = None
+        self.checkpoint_count = 0
+        self.restore_count = 0
+        self.saturation_locked = False
+        self.improvement_events: List[bool] = []
+        self.incumbent_history: List[float] = []
+        self.rank_agreement_history: List[float] = []
+        self.last_rank_agreement: Optional[float] = None
+        self.last_batch_tie_fraction = 0.0
+        self.last_global_tie_fraction = 0.0
+        self.last_elite_collapse = 0.0
+        self.last_recent_hazard = 1.0
+        self.last_remaining_improvement_probability = 1.0
+        self.last_controller_stress = 0.0
+        self.last_controller_action = "initialize"
+        self.last_proposal_t_window: Optional[Tuple[float, float]] = None
+        self.last_proposal_mixture: Dict[str, float] = {}
         self.generic_cache: Dict[str, Optional[str]] = {}
         self.fp_cache: Dict[str, Any] = {}
         self.gp_fp_cache: Dict[Tuple[str, str], Optional[np.ndarray]] = {}
@@ -1323,20 +1353,253 @@ class Optimizer:
     def scores(self) -> List[float]:
         return [o.score for o in self.observations]
 
-    def modal(self) -> Tuple[float, float]:
-        scores = self.scores()
+    def modal(self, observations: Optional[Sequence[Observation]] = None
+              ) -> Tuple[float, float]:
+        source = self.observations if observations is None else observations
+        scores = [obs.score for obs in source]
         if not scores:
             return 0.0, 1.0
         counts = collections.Counter(scores)
         value, count = counts.most_common(1)[0]
         return value, count / len(scores)
 
+    # -- reversible single-state regime controller -----------------------
+
+    def core_observations(self) -> List[Observation]:
+        """The generator-facing archive; the GP always retains full history."""
+        if not self.core_archive_keys:
+            return list(self.observations)
+        return [self.by_smiles[key] for key in self.core_archive_keys
+                if key in self.by_smiles]
+
+    def archive_add(self, observations: Sequence[Observation]) -> None:
+        for obs in observations:
+            if obs.smiles not in self.core_archive_set:
+                self.core_archive_keys.append(obs.smiles)
+                self.core_archive_set.add(obs.smiles)
+
+    def _scheduled_t_window(self) -> Tuple[float, float]:
+        progress = min(1.0, self.round / max(1.0, self.total_rounds))
+        return 0.35 + 0.15 * progress, 0.70 + 0.15 * progress
+
+    def _clone_to_cpu(self, value):
+        if self.torch is not None and self.torch.is_tensor(value):
+            return value.detach().cpu().clone()
+        if isinstance(value, dict):
+            return {key: self._clone_to_cpu(item) for key, item in value.items()}
+        if isinstance(value, list):
+            return [self._clone_to_cpu(item) for item in value]
+        if isinstance(value, tuple):
+            return tuple(self._clone_to_cpu(item) for item in value)
+        return value
+
+    def checkpoint_productive(self, reason: str) -> None:
+        """Replace the retained checkpoint after every productive transition.
+
+        Only the latest productive state is needed because the incumbent is
+        monotone.  Keeping one CPU snapshot avoids a population of models while
+        still making all later fine-tuning reversible.
+        """
+        model_state = None
+        optimizer_state = None
+        if self.model is not None and self.torch is not None:
+            model_state = {
+                key: tensor.detach().cpu().clone()
+                for key, tensor in self.model.state_dict().items()
+            }
+            if self.opt is not None:
+                optimizer_state = self._clone_to_cpu(self.opt.state_dict())
+        incumbent = max(self.scores()) if self.observations else 0.0
+        proposal_window = self.last_proposal_t_window or self._scheduled_t_window()
+        self.productive_checkpoint = {
+            "model": model_state,
+            "optimizer": optimizer_state,
+            "core_archive": tuple(self.core_archive_keys),
+            "incumbent": float(incumbent),
+            "round": int(self.round),
+            "t_window": tuple(float(v) for v in proposal_window),
+            "mixture": dict(self.last_proposal_mixture),
+            "reason": reason,
+        }
+        self.checkpoint_count += 1
+
+    def restore_productive(self, reason: str) -> bool:
+        """Jointly restore flow, optimizer moments, and generator core archive."""
+        checkpoint = self.productive_checkpoint
+        if checkpoint is None:
+            return False
+        try:
+            if self.model is not None and checkpoint["model"] is not None:
+                self.model.load_state_dict(checkpoint["model"], strict=True)
+                self.model.to(self.dev)
+                self.model.eval()
+            if self.opt is not None and checkpoint["optimizer"] is not None:
+                # Optimizer.load_state_dict maps moment tensors to their owning
+                # parameters while preserving host-side scalar state such as the
+                # non-capturable Adam step counter.
+                self.opt.load_state_dict(checkpoint["optimizer"])
+        except Exception as exc:              # pragma: no cover - guarded fallback
+            log("run: productive checkpoint restore failed (%r)" % (exc,))
+            return False
+        self.core_archive_keys = list(checkpoint["core_archive"])
+        self.core_archive_set = set(self.core_archive_keys)
+        self._mcs_key = ()
+        self._mcs_query = None
+        self.restore_count += 1
+        self.last_controller_action = reason
+        return True
+
+    def initialize_controller(self) -> None:
+        if self.controller_initialized:
+            return
+        self.archive_add(self.observations)
+        if self.observations:
+            self.incumbent_history = [max(self.scores())]
+        self.last_elite_collapse = self.elite_collapse()
+        self.checkpoint_productive("initial_observations")
+        if self.near_saturated():
+            self.controller_mode = "saturation_lock"
+            self.saturation_locked = True
+        self.controller_initialized = True
+
+    @staticmethod
+    def _rank_values(values: np.ndarray) -> np.ndarray:
+        """Stable mid-ranks, including exact score ties."""
+        values = np.asarray(values, dtype=np.float64)
+        order = np.argsort(values, kind="mergesort")
+        ranks = np.empty(len(values), dtype=np.float64)
+        start = 0
+        while start < len(values):
+            end = start + 1
+            while end < len(values) and values[order[end]] == values[order[start]]:
+                end += 1
+            ranks[order[start:end]] = 0.5 * (start + end - 1)
+            start = end
+        return ranks
+
+    def surrogate_rank_agreement(self, labeled: Sequence[Tuple[str, float]]
+                                 ) -> Optional[float]:
+        """Held-out Spearman agreement for the unchanged pre-batch GP critic."""
+        if len(labeled) < 3 or not self.gp_models:
+            return None
+        smiles = [smi for smi, _score in labeled]
+        actual = np.asarray([score for _smi, score in labeled], dtype=np.float64)
+        predicted_sum = np.zeros(len(smiles), dtype=np.float64)
+        total_weight = 0.0
+        weights = self.gp_last_weights or self.gp_weights(self.gp_models)
+        for kind, model in self.gp_models.items():
+            prediction = self.gp_predict_model(model, smiles)
+            weight = float(weights.get(kind, 0.0))
+            if prediction is None or weight <= 0.0:
+                continue
+            predicted_sum += weight * prediction[0]
+            total_weight += weight
+        if total_weight <= 0.0:
+            return None
+        predicted = predicted_sum / total_weight
+        left = self._rank_values(predicted)
+        right = self._rank_values(actual)
+        left -= float(left.mean())
+        right -= float(right.mean())
+        denominator = math.sqrt(float(left @ left) * float(right @ right))
+        if denominator <= 1e-12:
+            return None
+        return float(np.clip(float(left @ right) / denominator, -1.0, 1.0))
+
+    def elite_collapse(self) -> float:
+        """Mean nearest-neighbour similarity among generator-facing elites."""
+        ranked = sorted(self.core_observations(), key=lambda obs: obs.score,
+                        reverse=True)[:16]
+        fps = [self.fingerprint(obs.smiles) for obs in ranked]
+        fps = [fp for fp in fps if fp is not None]
+        if len(fps) < 2:
+            return 0.0
+        nearest: List[float] = []
+        for index, fp in enumerate(fps):
+            others = fps[:index] + fps[index + 1:]
+            similarities = DataStructs.BulkTanimotoSimilarity(fp, others)
+            nearest.append(max(float(value) for value in similarities))
+        return float(np.clip(np.mean(nearest), 0.0, 1.0))
+
+    def improvement_hazard(self) -> Tuple[float, float]:
+        """Recent incumbent hazard and chance of another hit in remaining budget."""
+        if not self.improvement_events:
+            return 1.0, 1.0
+        recent = self.improvement_events[-min(6, len(self.improvement_events)):]
+        hazard = float(sum(recent)) / len(recent)
+        remaining = max(0, self.total_rounds - self.round)
+        future = 1.0 - (1.0 - hazard) ** remaining if remaining else 0.0
+        return hazard, float(np.clip(future, 0.0, 1.0))
+
+    def score_shape(self) -> Dict[str, float]:
+        scores = np.asarray(self.scores(), dtype=np.float64)
+        if scores.size == 0:
+            return {"span": 0.0, "upper_tail_fraction": 1.0}
+        q10, q50, q75, q95 = np.quantile(scores, [0.10, 0.50, 0.75, 0.95])
+        span = max(float(q95 - q10), np.finfo(np.float64).eps)
+        return {
+            "span": float(span),
+            "upper_tail_fraction": float(np.clip((q95 - q75) / span, 0.0, 1.0)),
+            "median": float(q50),
+            "q95": float(q95),
+        }
+
+    def material_gain_floor(self, previous_best: float) -> float:
+        """A scale-relative numerical floor, not a task or raw-score epsilon."""
+        shape = self.score_shape()
+        ulp = abs(float(np.spacing(max(1.0, abs(previous_best))))) * 8.0
+        return max(ulp, shape["span"] * 1e-6)
+
+    def near_saturated(self) -> bool:
+        """Detect a supported approach to the common normalized upper bound."""
+        scores = self.scores()
+        if not scores:
+            return False
+        best = max(scores)
+        if best < 0.90:
+            return False
+        shape = self.score_shape()
+        headroom = max(0.0, 1.0 - best)
+        support_band = max(headroom, 0.10 * shape["span"])
+        support = sum(score >= best - support_band for score in scores)
+        return bool(best >= 0.97 or support >= 3)
+
+    def controller_stress(self) -> float:
+        hazard, future = self.improvement_hazard()
+        agreements = self.rank_agreement_history[-4:]
+        agreement = float(np.median(agreements)) if agreements else 0.0
+        rank_pressure = float(np.clip((1.0 - agreement) * 0.5, 0.0, 1.0))
+        tie_pressure = max(self.last_batch_tie_fraction,
+                           self.last_global_tie_fraction)
+        collapse_pressure = self.last_elite_collapse
+        plateau_pressure = min(1.0, self.stagnation / 4.0)
+        shape_pressure = 1.0 - self.score_shape()["upper_tail_fraction"]
+        stress = (0.30 * plateau_pressure + 0.22 * (1.0 - future)
+                  + 0.13 * tie_pressure + 0.13 * rank_pressure
+                  + 0.12 * collapse_pressure + 0.10 * shape_pressure)
+        self.last_recent_hazard = hazard
+        self.last_remaining_improvement_probability = future
+        self.last_controller_stress = float(np.clip(stress, 0.0, 1.0))
+        return self.last_controller_stress
+
+    def should_reopen(self) -> bool:
+        if self.saturation_locked or self.controller_mode == "saturation_lock":
+            return False
+        remaining = max(0, self.total_rounds - self.round)
+        if remaining < 2:
+            return False
+        stress = self.controller_stress()
+        minimum_plateau = 2 if remaining <= 6 else 3
+        return bool(self.stagnation >= minimum_plateau
+                    and (stress >= 0.48 or self.stagnation >= 5))
+
     # -- elite / regime logic ---------------------------------------------
 
     def regime(self) -> Tuple[str, List[Observation]]:
         """Return (regime, elite pool).  Purely rank/tie based -- never an epsilon."""
-        modal_v, tie_frac = self.modal()
-        usable = [o for o in self.observations if o.encodings]
+        active = self.core_observations()
+        modal_v, tie_frac = self.modal(active)
+        usable = [o for o in active if o.encodings]
         if not usable:
             return "blind", []
         if tie_frac >= 0.5:
@@ -1889,7 +2152,8 @@ class Optimizer:
 
     def recombination_pools(self) -> Tuple[List[str], List[str]]:
         """Generic fragments of the best-scoring molecules, split by attachment count."""
-        ranked = sorted(self.observations, key=lambda o: o.score, reverse=True)[:48]
+        ranked = sorted(self.core_observations(), key=lambda o: o.score,
+                        reverse=True)[:48]
         pool1: List[str] = []
         pool2: List[str] = []
         for obs in ranked:
@@ -1908,12 +2172,25 @@ class Optimizer:
     # -- t schedule --------------------------------------------------------
 
     def t_window(self) -> Tuple[float, float]:
-        p = min(1.0, self.round / max(1.0, self.total_rounds))
-        lo = 0.35 + 0.15 * p
-        hi = 0.70 + 0.15 * p
-        widen = 0.12 * min(3, self.stagnation)
-        lo = max(0.15, lo - widen)
-        hi = max(lo + 0.10, hi - widen)
+        checkpoint = self.productive_checkpoint
+        if self.controller_mode == "saturation_lock" and checkpoint is not None:
+            # Freeze the exploration radius that produced the protected state.
+            return tuple(float(value) for value in checkpoint["t_window"])
+        if self.controller_mode == "reopen":
+            # A rollback changes several search components together: no core
+            # clamp, much more prior mass (in ``mixture``), and a re-noise
+            # interval spanning de-novo-like through moderate local refinement.
+            anchor = checkpoint["t_window"] if checkpoint is not None \
+                else self._scheduled_t_window()
+            lo = max(0.12, float(anchor[0]) - 0.25)
+            hi = max(0.68, min(0.80, float(anchor[1]) - 0.05))
+            return lo, max(lo + 0.20, hi)
+        lo, hi = self._scheduled_t_window()
+        # Before a full rollback, the multi-signal stress estimate gives the
+        # steady state a small reversible breadth increase.  It cannot by itself
+        # trigger or define the intervention.
+        widen = 0.08 * self.last_controller_stress
+        lo = max(0.20, lo - widen)
         return lo, hi
 
     def sample_length(self, n: int) -> np.ndarray:
@@ -2116,6 +2393,21 @@ class Optimizer:
     def mixture(self, regime: str, has_core: bool) -> Dict[str, float]:
         if regime == "blind":
             return {"prior": 1.0}
+        if self.controller_mode == "reopen":
+            # Single active state: both channels use the restored model/archive;
+            # there is no population, arm-specific credit, or selector change.
+            return {"prior": 0.55, "renoise": 0.45}
+        if self.controller_mode == "saturation_lock":
+            checkpoint = self.productive_checkpoint
+            saved = checkpoint.get("mixture", {}) if checkpoint is not None else {}
+            base = dict(saved) if saved else {
+                "renoise": 0.55, "constrained": 0.35, "prior": 0.10
+            }
+            if not has_core:
+                base["renoise"] = (base.get("renoise", 0.0)
+                                     + base.pop("constrained", 0.0))
+            total = sum(base.values())
+            return {key: value / total for key, value in base.items()}
         if self.degenerate_last:
             base = {"prior": 0.6, "constrained": 0.25, "renoise": 0.15}
         elif regime == "gated":
@@ -2177,9 +2469,12 @@ class Optimizer:
 
     def propose(self) -> List[str]:
         t_begin = time.monotonic()
+        self.initialize_controller()
         regime, elites = self.regime()
         has_core = bool(elites) and regime in ("gated", "dense") and self.vocab is not None
         force_prior = (regime == "blind")
+        self.last_proposal_t_window = self.t_window()
+        self.last_proposal_mixture = self.mixture(regime, has_core)
 
         st: collections.Counter = collections.Counter()
         pool: List[str] = []
@@ -2283,7 +2578,12 @@ class Optimizer:
             ))
             return examined
 
-        noise = 0.3 + 0.5 * min(1.0, self.dup_rate)
+        if self.controller_mode == "reopen":
+            generation_noise = 0.9
+            generation_temperature = 1.08
+        else:
+            generation_noise = 0.3 + 0.5 * min(1.0, self.dup_rate)
+            generation_temperature = 1.0
         passes = 0
         for _ in range(MAX_PRIMARY_PASSES):
             if len(pool) >= PRESCREEN_POOL:
@@ -2292,7 +2592,9 @@ class Optimizer:
                                     force_prior)
             st["core_specs"] += sum(1 for s in specs if s.get("core_query") is not None)
             rows, terminal_siblings = self.generate(
-                specs, noise=1.0 if force_prior else noise, temperature=1.0
+                specs,
+                noise=1.0 if force_prior else generation_noise,
+                temperature=generation_temperature,
             )
             st["sibling_enumerated"] += sum(len(value) for value in terminal_siblings)
             passes += 1
@@ -2441,6 +2743,31 @@ class Optimizer:
             "event": "generation_stats",
             "batch": self.batch_index,
             "regime": regime,
+            "controller_mode": self.controller_mode,
+            "controller_action": self.last_controller_action,
+            "controller_stress": round(self.last_controller_stress, 6),
+            "incumbent_plateau_batches": int(self.stagnation),
+            "recent_improvement_hazard": round(self.last_recent_hazard, 6),
+            "remaining_improvement_probability": round(
+                self.last_remaining_improvement_probability, 6
+            ),
+            "surrogate_rank_agreement": (
+                round(self.last_rank_agreement, 6)
+                if self.last_rank_agreement is not None else None
+            ),
+            "batch_tie_fraction": round(self.last_batch_tie_fraction, 6),
+            "global_tie_fraction": round(self.last_global_tie_fraction, 6),
+            "elite_collapse": round(self.last_elite_collapse, 6),
+            "core_archive_size": int(len(self.core_archive_keys)),
+            "productive_checkpoints": int(self.checkpoint_count),
+            "productive_restores": int(self.restore_count),
+            "saturation_locked": bool(self.saturation_locked),
+            "generation_noise": round(float(generation_noise), 6),
+            "generation_temperature": round(float(generation_temperature), 6),
+            "controller_mixture": {
+                key: round(value, 6)
+                for key, value in sorted(self.last_proposal_mixture.items())
+            },
             "t_window": [round(v, 3) for v in self.t_window()],
             "flow_steps": self.flow_steps(),
             "primary_passes": passes,
@@ -2500,6 +2827,8 @@ class Optimizer:
 
     def observe(self, accepted: List[Dict[str, Any]]) -> None:
         t_begin = time.monotonic()
+        self.initialize_controller()
+        previous_best = max(self.scores()) if self.observations else -math.inf
         batch_scores = [float(a["score"]) for a in accepted]
         labeled: List[Tuple[str, float]] = []
         for entry in accepted:
@@ -2510,43 +2839,130 @@ class Optimizer:
             labeled.append((smi, float(entry["score"])))
 
         # The fitted models predate this batch, so this is honest predictive
-        # evidence for choosing among complementary molecular representations.
+        # evidence about whether the current search regime is being ranked
+        # usefully.  It is diagnostic only: the inherited GP selector is not
+        # changed by the controller.
+        agreement = self.surrogate_rank_agreement(labeled)
+        self.last_rank_agreement = agreement
+        if agreement is not None:
+            self.rank_agreement_history.append(agreement)
         self.update_gp_likelihood(labeled)
+        new_observations: List[Observation] = []
         for smi, score in labeled:
-            self.add_observation(smi, score)
+            is_new = smi not in self.by_smiles
+            obs = self.add_observation(smi, score)
+            if is_new:
+                new_observations.append(obs)
         self.gp_models = {}
 
         degenerate = False
         batch_modal: Optional[float] = None
+        batch_tie_fraction = 0.0
         if batch_scores:
             counts = collections.Counter(batch_scores)
             batch_modal, modal_n = counts.most_common(1)[0]
-            degenerate = (modal_n / len(batch_scores)) >= 0.6
+            batch_tie_fraction = modal_n / len(batch_scores)
+            degenerate = batch_tie_fraction >= 0.6
+        self.last_batch_tie_fraction = float(batch_tie_fraction)
+        _modal, self.last_global_tie_fraction = self.modal()
 
-        regime, _ = self.regime()
-        # tie-fraction guard: bit-identical modal labels never carry advantage, and
-        # a fully uninformative history reverts sampling to prior + length diversity.
-        self.degenerate_last = bool(degenerate and regime == "blind")
-
-        top10 = sorted(self.scores(), reverse=True)[:10]
-        if self.best_top10 and top10 == self.best_top10:
-            self.stagnation += 1
-        else:
-            self.stagnation = 0
-        self.best_top10 = top10
+        new_best = max(self.scores()) if self.observations else previous_best
+        gain = new_best - previous_best
+        productive = bool(math.isfinite(previous_best)
+                          and gain > self.material_gain_floor(previous_best))
         self.round += 1
+        self.incumbent_history.append(float(new_best))
+        self.improvement_events.append(productive)
+        self.stagnation = 0 if productive else self.stagnation + 1
 
-        if self.pressure() < 2:
-            self.finetune(degenerate, batch_modal)
+        if productive:
+            # In a reopened/locked state, only the batch that actually improves
+            # the incumbent is admitted back into the restored core archive.
+            self.archive_add(new_observations)
+            # Snapshot before another optimizer step: this is the actual model
+            # that generated the improved molecule, paired with an archive that
+            # now contains the evidence it earned.
+            self.checkpoint_productive("productive_pre_feedback_state")
+            if self.near_saturated():
+                self.controller_mode = "saturation_lock"
+                self.saturation_locked = True
+                self.last_controller_action = "checkpoint_and_lock_saturation"
+            else:
+                if self.pressure() < 2:
+                    self.finetune(degenerate, batch_modal)
+                self.controller_mode = "steady"
+                self.saturation_locked = False
+                self.last_controller_action = "checkpoint_and_resume_steady"
+        elif self.controller_mode == "saturation_lock":
+            # Non-improving labels still update the full-history GP, but neither
+            # the productive generator nor its core archive is allowed to drift.
+            self.restore_productive("restore_saturation_checkpoint")
+        elif self.controller_mode == "reopen":
+            # Keep one restored active state until broad search earns a new
+            # incumbent.  There is no independent arm or population to starve.
+            self.restore_productive("hold_reopened_checkpoint")
+        else:
+            # Steady search learns normally until the joint evidence says the
+            # remaining budget is unlikely to improve without restructuring.
+            self.archive_add(new_observations)
+            self.last_elite_collapse = self.elite_collapse()
+            if self.should_reopen():
+                if self.restore_productive("rollback_and_reopen"):
+                    self.controller_mode = "reopen"
+                elif self.pressure() < 2:     # guarded degraded path
+                    self.last_controller_action = "rollback_failed_steady_update"
+                    self.finetune(degenerate, batch_modal)
+            elif self.pressure() < 2:
+                self.last_controller_action = "steady_update"
+                self.finetune(degenerate, batch_modal)
+
+        # Tie handling follows the final active archive state for this batch.
+        regime, _ = self.regime()
+        self.degenerate_last = bool(degenerate and regime == "blind")
+        self.last_elite_collapse = self.elite_collapse()
+        self.controller_stress()
+        shape = self.score_shape()
+        checkpoint_incumbent = None
+        if self.productive_checkpoint is not None:
+            checkpoint_incumbent = float(self.productive_checkpoint["incumbent"])
+        jlog({
+            "event": "regime_controller",
+            "batch": self.batch_index,
+            "mode": self.controller_mode,
+            "action": self.last_controller_action,
+            "productive": productive,
+            "incumbent": float(new_best),
+            "incumbent_gain": float(gain) if math.isfinite(gain) else 0.0,
+            "checkpoint_incumbent": checkpoint_incumbent,
+            "checkpoint_count": int(self.checkpoint_count),
+            "restore_count": int(self.restore_count),
+            "core_archive_size": int(len(self.core_archive_keys)),
+            "full_history_size": int(len(self.observations)),
+            "plateau_batches": int(self.stagnation),
+            "recent_improvement_hazard": self.last_recent_hazard,
+            "remaining_improvement_probability": (
+                self.last_remaining_improvement_probability
+            ),
+            "surrogate_rank_agreement": self.last_rank_agreement,
+            "batch_tie_fraction": self.last_batch_tie_fraction,
+            "global_tie_fraction": self.last_global_tie_fraction,
+            "elite_collapse": self.last_elite_collapse,
+            "score_span": shape["span"],
+            "upper_tail_fraction": shape["upper_tail_fraction"],
+            "controller_stress": self.last_controller_stress,
+            "remaining_batches": max(0, self.total_rounds - self.round),
+            "saturation_locked": bool(self.saturation_locked),
+        })
         self.optimizer_seconds += time.monotonic() - t_begin
 
     def advantages(self) -> List[Tuple[Observation, float]]:
         """Scale-free quantile-rank advantage; never a raw score or an epsilon."""
-        scores = self.scores()
+        active = self.core_observations()
+        scores = [obs.score for obs in active]
         n = len(scores)
         if n < 2:
             return []
-        modal_v, tie_frac = self.modal()
+        modal_v, tie_frac = self.modal(active)
         counts = collections.Counter(scores)
         below: Dict[float, int] = {}
         acc = 0
@@ -2554,7 +2970,7 @@ class Optimizer:
             below[value] = acc
             acc += counts[value]
         out = []
-        for obs in self.observations:
+        for obs in active:
             if not obs.encodings:
                 continue
             quant = (below[obs.score] + 0.5 * counts[obs.score]) / n
@@ -2682,6 +3098,7 @@ def run_loop(args) -> int:
         opt.add_observation(smi, float(entry["score"]))
     budget = int(init.get("budget_remaining", 290))
     opt.total_rounds = max(1, math.ceil(budget / BATCH_SIZE))
+    opt.initialize_controller()
     log("run: device=%s budget=%d observations=%d flow=%s"
         % (device, budget, len(opt.observations), opt.model is not None))
 
