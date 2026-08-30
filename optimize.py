@@ -135,6 +135,10 @@ MAX_FALLBACK_PASSES = 4
 MAX_RECOMBINATIONS = 400
 PRESCREEN_POOL = 64             # broad flow pool ranked before ten oracle calls
 SIBLINGS_PER_STATE = 2          # bounded alternative terminal branches per endpoint
+PORTFOLIO_POPULATIONS = 3       # independent task-local flow/search states
+POPULATION_MIN_POOL = 14        # every state contributes to the free candidate union
+SATURATION_SCORE = 0.90         # normalized-oracle ceiling proximity, task agnostic
+ADAPT_WINDOW = 6                # observed batches used for hazard/plateau inference
 GP_NOISE = 0.10                 # observation variance in standardized-score space
 GP_JITTER = 1e-6
 GP_FINGERPRINTS = ("ecfp", "fcfp", "rdk", "atom_pair", "torsion", "maccs")
@@ -1170,6 +1174,46 @@ class Observation:
         self.frag_keys: List[Tuple[str, int, int]] = []
 
 
+class FlowPopulation:
+    """One independently seeded, task-local generator and feedback archive.
+
+    The global oracle history remains available to the inherited GP acquisition
+    layer.  In contrast, a population sees labels only for molecules it
+    generated (plus the common ten initialization observations), so its flow
+    update and restart trajectory cannot be steered by another population's
+    successes.  This separation is the causal unit exercised by the portfolio.
+    """
+
+    def __init__(self, index: int, seed: int, model, optimizer):
+        self.index = int(index)
+        self.seed = int(seed)
+        self.rng = random.Random(seed)
+        self.np_rng = np.random.default_rng(seed)
+        self.model = model
+        self.opt = optimizer
+        self.observations: List[Observation] = []
+        self.by_smiles: Dict[str, Observation] = {}
+        self.mode = ("balanced", "explore", "refine")[index % 3]
+        self.degenerate_last = False
+        self.stagnation = 0
+        self.best_top10: List[float] = []
+        self.improvement_trace: List[int] = []
+        self.last_best = -math.inf
+        self.last_improvement_round = 0
+        self.last_reset_round = -1000
+        self.restart_count = 0
+        self.accepted_labels = 0
+        self.generated_batches = 0
+        self.selected_last = 0
+        self.dup_rate = 0.0
+        self.torch_counter = 0
+        self.protected = False
+        self.vault_state: Optional[Dict[str, Any]] = None
+        self.vault_archive: List[Observation] = []
+        self.vault_best = -math.inf
+        self.vault_restores = 0
+
+
 class Optimizer:
     def __init__(self, artifact_dir: str, device: str, seed: int):
         self.started = time.monotonic()
@@ -1190,6 +1234,8 @@ class Optimizer:
         self.dev = None
         self.opt = None
         self.anchor = None
+        self.base_model_state: Optional[Dict[str, Any]] = None
+        self.populations: List[FlowPopulation] = []
 
         cfg: Optional[Dict[str, Any]] = None
         try:
@@ -1230,22 +1276,50 @@ class Optimizer:
                     self.torch.cuda.manual_seed_all(seed)
                 else:
                     self.dev = self.torch.device("cpu")
-                model = FlowNet(self.vocab.size, int(cfg["dim"]), int(cfg["layers"]),
-                                int(cfg["heads"])).to(self.dev)
                 state = self.torch.load(os.path.join(artifact_dir, "model.pt"),
                                         map_location="cpu", weights_only=True)
-                model.load_state_dict(state)
-                model.eval()
-                self.model = model
-                self.opt = self.torch.optim.AdamW(model.parameters(), lr=1e-4,
-                                                  betas=(0.9, 0.98), weight_decay=0.0)
+                self.base_model_state = state
+                for population_index in range(PORTFOLIO_POPULATIONS):
+                    population_seed = ((seed + 1) * 1000003
+                                       + (population_index + 1) * 104729) & 0x7fffffff
+                    self.torch.manual_seed(population_seed)
+                    if self.dev.type == "cuda":
+                        self.torch.cuda.manual_seed_all(population_seed)
+                    population_model = FlowNet(
+                        self.vocab.size, int(cfg["dim"]), int(cfg["layers"]),
+                        int(cfg["heads"])
+                    ).to(self.dev)
+                    population_model.load_state_dict(state)
+                    population_model.eval()
+                    population_opt = self.torch.optim.AdamW(
+                        population_model.parameters(), lr=1e-4,
+                        betas=(0.9, 0.98), weight_decay=0.0
+                    )
+                    self.populations.append(FlowPopulation(
+                        population_index, population_seed,
+                        population_model, population_opt
+                    ))
+                # Compatibility aliases are read only by degraded-path messages;
+                # all normal generation/fine-tuning below names its population.
+                self.model = self.populations[0].model
+                self.opt = self.populations[0].opt
                 anchor = np.load(os.path.join(artifact_dir, "anchor.npy"))
                 self.anchor = self.torch.from_numpy(anchor.astype(np.int64))
             except Exception as exc:        # pragma: no cover - degraded path
                 self.model = None
                 self.opt = None
+                self.base_model_state = None
+                self.populations = []
                 self.anchor = None
                 log("run: flow model unavailable (%r); fragment recombination only" % (exc,))
+
+        if not self.populations:
+            for population_index in range(PORTFOLIO_POPULATIONS):
+                population_seed = ((seed + 1) * 1000003
+                                   + (population_index + 1) * 104729) & 0x7fffffff
+                self.populations.append(FlowPopulation(
+                    population_index, population_seed, None, None
+                ))
 
         self.observations: List[Observation] = []
         self.by_smiles: Dict[str, Observation] = {}
@@ -1255,6 +1329,16 @@ class Optimizer:
         self.degenerate_last = False
         self.stagnation = 0
         self.best_top10: List[float] = []
+        self.initial_observations: List[Observation] = []
+        self.initial_best = -math.inf
+        self.global_best_trace: List[float] = []
+        self.last_global_improvement_round = 0
+        self.pending_origins: Dict[str, int] = {}
+        self.pending_acquisition: Dict[str, float] = {}
+        self.prescreen_signal: Optional[np.ndarray] = None
+        self.landscape_signals: Dict[str, Any] = {}
+        self.champion_population: Optional[int] = None
+        self.portfolio_events: List[Dict[str, Any]] = []
         self.generic_cache: Dict[str, Optional[str]] = {}
         self.fp_cache: Dict[str, Any] = {}
         self.gp_fp_cache: Dict[Tuple[str, str], Optional[np.ndarray]] = {}
@@ -1320,11 +1404,35 @@ class Optimizer:
         self.seen.add(smiles)
         return obs
 
+    @staticmethod
+    def add_to_population(population: FlowPopulation,
+                          observation: Observation) -> None:
+        if observation.smiles in population.by_smiles:
+            return
+        population.observations.append(observation)
+        population.by_smiles[observation.smiles] = observation
+
+    def add_initial_observation(self, smiles: str, score: float) -> Observation:
+        """Seed every independent population with the protocol's common ten."""
+        observation = self.add_observation(smiles, score)
+        if observation not in self.initial_observations:
+            self.initial_observations.append(observation)
+        for population in self.populations:
+            self.add_to_population(population, observation)
+            population.last_best = max(population.last_best, observation.score)
+            population.best_top10 = sorted(
+                [item.score for item in population.observations], reverse=True
+            )[:10]
+        self.initial_best = max(self.initial_best, observation.score)
+        return observation
+
     def scores(self) -> List[float]:
         return [o.score for o in self.observations]
 
-    def modal(self) -> Tuple[float, float]:
-        scores = self.scores()
+    def modal(self, observations: Optional[Sequence[Observation]] = None
+              ) -> Tuple[float, float]:
+        scores = ([o.score for o in observations]
+                  if observations is not None else self.scores())
         if not scores:
             return 0.0, 1.0
         counts = collections.Counter(scores)
@@ -1333,10 +1441,12 @@ class Optimizer:
 
     # -- elite / regime logic ---------------------------------------------
 
-    def regime(self) -> Tuple[str, List[Observation]]:
+    def regime(self, observations: Optional[Sequence[Observation]] = None
+               ) -> Tuple[str, List[Observation]]:
         """Return (regime, elite pool).  Purely rank/tie based -- never an epsilon."""
-        modal_v, tie_frac = self.modal()
-        usable = [o for o in self.observations if o.encodings]
+        history = self.observations if observations is None else observations
+        modal_v, tie_frac = self.modal(history)
+        usable = [o for o in history if o.encodings]
         if not usable:
             return "blind", []
         if tie_frac >= 0.5:
@@ -1350,10 +1460,12 @@ class Optimizer:
             return "blind", ranked
         return "dense", ranked[:ELITE_K]
 
-    def pick_parent(self, elites: List[Observation]) -> Observation:
+    def pick_parent(self, elites: List[Observation],
+                    rng: Optional[random.Random] = None) -> Observation:
+        rng = self.rng if rng is None else rng
         weights = [1.0 / (i + 1.0) for i in range(len(elites))]
         total = sum(weights)
-        draw = self.rng.random() * total
+        draw = rng.random() * total
         acc = 0.0
         for obs, w in zip(elites, weights):
             acc += w
@@ -1374,6 +1486,316 @@ class Optimizer:
             if mol is not None else None
         self.fp_cache[smiles] = fp
         return fp
+
+    # -- score-stream adaptive population portfolio ----------------------
+
+    def seed_population_torch(self, population: FlowPopulation) -> None:
+        """Enter a deterministic RNG substream owned by one population."""
+        if self.torch is None:
+            return
+        population.torch_counter += 1
+        value = (population.seed
+                 + population.restart_count * 32452843
+                 + population.torch_counter * 49979687) & 0x7fffffff
+        self.torch.manual_seed(value)
+        if self.dev is not None and self.dev.type == "cuda":
+            self.torch.cuda.manual_seed_all(value)
+
+    @staticmethod
+    def average_ranks(values: Sequence[float]) -> np.ndarray:
+        """Stable average ranks, used only as an observed agreement signal."""
+        array = np.asarray(values, dtype=np.float64)
+        order = np.argsort(array, kind="mergesort")
+        ranks = np.empty(len(array), dtype=np.float64)
+        start = 0
+        while start < len(order):
+            end = start + 1
+            while end < len(order) and array[order[end]] == array[order[start]]:
+                end += 1
+            ranks[order[start:end]] = 0.5 * (start + end - 1)
+            start = end
+        return ranks
+
+    def observed_rank_agreement(self,
+                                labeled: Sequence[Tuple[str, float]]) -> Optional[float]:
+        predicted: List[float] = []
+        actual: List[float] = []
+        for smiles, score in labeled:
+            value = self.pending_acquisition.get(smiles)
+            if value is None or not math.isfinite(float(value)):
+                continue
+            predicted.append(float(value))
+            actual.append(float(score))
+        if len(predicted) < 3:
+            return None
+        left = self.average_ranks(predicted)
+        right = self.average_ranks(actual)
+        left -= float(left.mean())
+        right -= float(right.mean())
+        denominator = math.sqrt(float(left @ left) * float(right @ right))
+        if denominator <= 1e-12:
+            return 0.0
+        return float(np.clip(float(left @ right) / denominator, -1.0, 1.0))
+
+    def elite_similarity(self) -> float:
+        """Mean pairwise similarity of the observed top set (collapse signal)."""
+        ranked = sorted(self.observations, key=lambda item: item.score,
+                        reverse=True)[:20]
+        fps = [self.fingerprint(item.smiles) for item in ranked]
+        fps = [value for value in fps if value is not None]
+        similarities: List[float] = []
+        for index in range(1, len(fps)):
+            similarities.extend(DataStructs.BulkTanimotoSimilarity(
+                fps[index], fps[:index]
+            ))
+        return float(np.mean(similarities)) if similarities else 0.0
+
+    def infer_landscape(self, labeled: Sequence[Tuple[str, float]]) -> Dict[str, Any]:
+        """Infer the current reward regime from this run's score stream alone."""
+        scores = np.asarray(self.scores(), dtype=np.float64)
+        current_best = float(scores.max()) if scores.size else -math.inf
+        previous_best = (self.global_best_trace[-1]
+                         if self.global_best_trace else self.initial_best)
+        improved = bool(current_best > previous_best)
+        self.global_best_trace.append(current_best)
+        if improved:
+            self.last_global_improvement_round = self.round
+        transitions = [
+            int(self.global_best_trace[index] > self.global_best_trace[index - 1])
+            for index in range(1, len(self.global_best_trace))
+        ]
+        recent = transitions[-ADAPT_WINDOW:]
+        hazard = float(sum(recent) / len(recent)) if recent else float(improved)
+        rounds_since = max(0, self.round - self.last_global_improvement_round)
+        remaining = max(0, self.total_rounds - self.round)
+
+        modal_value, tie_fraction = self.modal()
+        if scores.size:
+            q10, q50, q90, q99 = np.quantile(scores, [0.10, 0.50, 0.90, 0.99])
+            span = max(1e-12, float(current_best - scores.min()))
+            centre = float(scores.mean())
+            scale = float(scores.std())
+            skew = (float(np.mean(((scores - centre) / scale) ** 3))
+                    if scale > 1e-12 else 0.0)
+            unique = np.unique(scores)
+            gaps = np.diff(unique)
+            bimodal_gap = float(gaps.max() / span) if gaps.size else 0.0
+            tail_compression = float((current_best - q90) / span)
+        else:
+            q10 = q50 = q90 = q99 = skew = bimodal_gap = tail_compression = 0.0
+        rank_agreement = self.observed_rank_agreement(labeled)
+        elite_similarity = self.elite_similarity()
+        plateau = bool(rounds_since >= 4
+                       or (len(recent) >= 4 and hazard <= 0.15))
+        secondary_votes = [
+            rank_agreement is not None and rank_agreement < 0.10,
+            tie_fraction >= 0.45,
+            elite_similarity >= 0.68,
+            tail_compression <= 0.035,
+            bimodal_gap >= 0.40,
+        ]
+        stagnating = bool(self.round >= 5 and plateau
+                          and sum(bool(value) for value in secondary_votes) >= 2)
+        return {
+            "best": current_best,
+            "improved": improved,
+            "improvement_hazard": hazard,
+            "expected_improvements_remaining": hazard * remaining,
+            "rounds_since_improvement": int(rounds_since),
+            "remaining_batches": int(remaining),
+            "surrogate_rank_agreement": rank_agreement,
+            "tie_fraction": float(tie_fraction),
+            "modal_score": float(modal_value),
+            "score_quantiles": [float(q10), float(q50), float(q90), float(q99)],
+            "score_skew": float(skew),
+            "score_bimodal_gap": float(bimodal_gap),
+            "score_tail_compression": float(tail_compression),
+            "elite_mean_similarity": float(elite_similarity),
+            "elite_diversity_collapsed": bool(elite_similarity >= 0.68),
+            "near_saturated": bool(current_best >= SATURATION_SCORE),
+            "stagnating": stagnating,
+        }
+
+    def population_best(self, population: FlowPopulation) -> float:
+        if not population.observations:
+            return -math.inf
+        return max(item.score for item in population.observations)
+
+    def population_utility(self, population: FlowPopulation) -> float:
+        best = self.population_best(population)
+        gain = max(0.0, best - self.initial_best) if math.isfinite(best) else 0.0
+        recent = population.improvement_trace[-4:]
+        hazard = float(sum(recent) / len(recent)) if recent else 0.0
+        return gain + 0.08 * hazard + 0.002 * min(20, population.accepted_labels)
+
+    def population_quotas(self) -> List[int]:
+        """Allocate the free generation union while retaining all populations."""
+        count = len(self.populations)
+        if count == 0:
+            return []
+        base = min(POPULATION_MIN_POOL, PRESCREEN_POOL // count)
+        quotas = [base] * count
+        remaining = PRESCREEN_POOL - sum(quotas)
+        weights: List[float] = []
+        for population in self.populations:
+            weight = 1.0 + 4.0 * self.population_utility(population)
+            if population.protected:
+                weight += 1.0
+            if population.mode == "restart":
+                weight += 0.5
+            weights.append(max(0.05, weight))
+        total = sum(weights)
+        fractional = [remaining * value / total for value in weights]
+        for index, value in enumerate(fractional):
+            quotas[index] += int(math.floor(value))
+        left = PRESCREEN_POOL - sum(quotas)
+        order = sorted(range(count),
+                       key=lambda index: (-(fractional[index] % 1.0), index))
+        for index in order[:left]:
+            quotas[index] += 1
+        return quotas
+
+    def vault_population(self, population: FlowPopulation, score: float) -> None:
+        """Preserve and continue the state that entered a saturated regime."""
+        population.protected = True
+        population.mode = "champion"
+        self.champion_population = population.index
+        if score <= population.vault_best:
+            return
+        if population.model is not None:
+            population.vault_state = {
+                key: value.detach().cpu().clone()
+                for key, value in population.model.state_dict().items()
+            }
+        population.vault_archive = list(population.observations)
+        population.vault_best = float(score)
+        self.portfolio_events.append({
+            "round": self.round, "event": "champion_vault",
+            "population": population.index, "score": float(score),
+        })
+
+    def restore_vault(self, population: FlowPopulation) -> bool:
+        if population.model is None or population.vault_state is None:
+            return False
+        population.model.load_state_dict(population.vault_state)
+        population.model.eval()
+        population.opt = self.torch.optim.AdamW(
+            population.model.parameters(), lr=1e-4,
+            betas=(0.9, 0.98), weight_decay=0.0
+        )
+        population.observations = list(population.vault_archive)
+        population.by_smiles = {
+            item.smiles: item for item in population.observations
+        }
+        population.best_top10 = sorted(
+            [item.score for item in population.observations], reverse=True
+        )[:10]
+        population.stagnation = 0
+        population.last_reset_round = self.round
+        population.vault_restores += 1
+        population.mode = "champion"
+        self.portfolio_events.append({
+            "round": self.round, "event": "champion_restore",
+            "population": population.index,
+            "score": float(population.vault_best),
+        })
+        return True
+
+    def reset_population(self, population: FlowPopulation, reason: str) -> bool:
+        """Broad prior-driven restart without deleting global oracle knowledge."""
+        if population.protected or population.model is None \
+                or self.base_model_state is None:
+            return False
+        population.model.load_state_dict(self.base_model_state)
+        population.model.eval()
+        population.opt = self.torch.optim.AdamW(
+            population.model.parameters(), lr=1e-4,
+            betas=(0.9, 0.98), weight_decay=0.0
+        )
+        population.restart_count += 1
+        restart_seed = (population.seed
+                        + population.restart_count * 67867967) & 0x7fffffff
+        population.rng = random.Random(restart_seed)
+        population.np_rng = np.random.default_rng(restart_seed)
+        population.torch_counter = 0
+        population.observations = list(self.initial_observations)
+        population.by_smiles = {
+            item.smiles: item for item in population.observations
+        }
+        population.mode = "restart"
+        population.degenerate_last = False
+        population.stagnation = 0
+        population.best_top10 = sorted(
+            [item.score for item in population.observations], reverse=True
+        )[:10]
+        population.improvement_trace = []
+        population.last_best = self.initial_best
+        population.last_improvement_round = self.round
+        population.last_reset_round = self.round
+        population.accepted_labels = 0
+        population.generated_batches = 0
+        population.selected_last = 0
+        population.dup_rate = 0.0
+        self.portfolio_events.append({
+            "round": self.round, "event": "population_restart",
+            "population": population.index, "reason": reason,
+        })
+        return True
+
+    def adapt_portfolio(self, signals: Dict[str, Any],
+                        best_origin: Optional[int]) -> None:
+        """Reconfigure whole search states from score-stream evidence only."""
+        if signals.get("near_saturated") and best_origin is not None \
+                and 0 <= best_origin < len(self.populations):
+            self.vault_population(self.populations[best_origin], signals["best"])
+
+        # A protected population is restored to its winning generator snapshot,
+        # rather than discarded, if later local feedback has steered it through a
+        # long plateau.  Its archived oracle incumbent always remains global too.
+        for population in self.populations:
+            if (population.protected and population.stagnation >= 4
+                    and self.round - population.last_reset_round >= 4):
+                self.restore_vault(population)
+
+        just_reset: Optional[int] = None
+        if signals.get("stagnating"):
+            eligible = [
+                population for population in self.populations
+                if not population.protected
+                and self.round - population.last_reset_round >= 4
+            ]
+            if eligible:
+                worst = min(eligible,
+                            key=lambda item: (self.population_utility(item), item.index))
+                if self.reset_population(worst, "multi_signal_stagnation"):
+                    just_reset = worst.index
+
+        unprotected = [item for item in self.populations if not item.protected]
+        best_unprotected = (max(unprotected,
+                                key=lambda item: (self.population_utility(item),
+                                                  -item.index))
+                            if unprotected else None)
+        agreement = signals.get("surrogate_rank_agreement")
+        for population in self.populations:
+            if population.protected:
+                population.mode = "champion"
+                continue
+            if population.index == just_reset \
+                    or self.round - population.last_reset_round <= 2:
+                population.mode = "restart"
+            elif signals.get("tie_fraction", 0.0) >= 0.45:
+                population.mode = ("refine" if population is best_unprotected
+                                   else "explore")
+            elif agreement is not None and agreement < 0.10:
+                population.mode = "explore"
+            elif signals.get("elite_diversity_collapsed"):
+                population.mode = ("balanced" if population is best_unprotected
+                                   else "explore")
+            elif population is best_unprotected:
+                population.mode = "refine"
+            else:
+                population.mode = "balanced" if population.index % 2 == 0 else "explore"
+        self.portfolio_events = self.portfolio_events[-12:]
 
     # -- complementary-fingerprint structured GPs -----------------------
 
@@ -1643,6 +2065,7 @@ class Optimizer:
 
     def prescreen(self, pool: Sequence[str]) -> List[int]:
         """Select ten jointly with a credible-set, quality-weighted k-DPP."""
+        self.prescreen_signal = None
         self.gp_selector_stats = {
             "gp_logei_range": [0.0, 0.0],
             "gp_logei_quantiles": [0.0, 0.0, 0.0, 0.0, 0.0],
@@ -1674,6 +2097,9 @@ class Optimizer:
         # if a damaged model reaches this bounded selector fallback.
         logei = np.where(np.isfinite(logei), logei, -1e300)
         logpi = np.where(np.isfinite(logpi), logpi, -1e300)
+        # Observation-only instrumentation for next-round adaptation.  It does
+        # not enter the inherited credible-set or k-DPP selection calculation.
+        self.prescreen_signal = logei.copy()
         indices = np.arange(len(pool), dtype=np.int64)
         quality_order = np.lexsort((indices, -logei))
         rank = np.empty(len(pool), dtype=np.int64)
@@ -1820,7 +2246,8 @@ class Optimizer:
             self._mcs_query = None
         return self._mcs_query
 
-    def core_constraint(self, elites: List[Observation]) -> Optional[Dict[str, Any]]:
+    def core_constraint(self, elites: List[Observation], rng: random.Random
+                        ) -> Optional[Dict[str, Any]]:
         """One topology-aware clamp: a connected core of a labeled top scorer.
 
         The core is the elites' maximum common substructure when several are
@@ -1832,20 +2259,21 @@ class Optimizer:
         if self.vocab is None or not elites:
             return None
         for _ in range(3):                  # a tiny donor carries no clampable core
-            spec = self._core_from_donor(elites, self.pick_parent(elites))
+            spec = self._core_from_donor(elites, self.pick_parent(elites, rng), rng)
             if spec is not None:
                 return spec
         return None
 
     def _core_from_donor(self, elites: List[Observation],
-                         parent: Observation) -> Optional[Dict[str, Any]]:
+                         parent: Observation,
+                         rng: random.Random) -> Optional[Dict[str, Any]]:
         mol = self.mol_for(parent.smiles)
         if mol is None or mol.GetNumAtoms() < 6:
             return None
         core: Optional[set] = None
         kind = "block"
         query = self.elite_mcs(elites)
-        if query is not None and self.rng.random() < 0.7:
+        if query is not None and rng.random() < 0.7:
             try:
                 match = mol.GetSubstructMatch(query)
             except Exception:
@@ -1858,11 +2286,11 @@ class Optimizer:
         if not bonds:
             return None
         if core is None:
-            core = block_core_atoms(mol, self.rng,
+            core = block_core_atoms(mol, rng,
                                     self.blocks_for(parent.smiles, mol, bonds))
         if not core:
             return None
-        pieces = fragment_with_core(mol, core, self.rng, bonds=bonds)
+        pieces = fragment_with_core(mol, core, rng, bonds=bonds)
         if pieces is None:
             return None
         core_frag, others = pieces
@@ -1907,32 +2335,56 @@ class Optimizer:
 
     # -- t schedule --------------------------------------------------------
 
-    def t_window(self) -> Tuple[float, float]:
+    def t_window(self, population: Optional[FlowPopulation] = None
+                 ) -> Tuple[float, float]:
         p = min(1.0, self.round / max(1.0, self.total_rounds))
-        lo = 0.35 + 0.15 * p
-        hi = 0.70 + 0.15 * p
-        widen = 0.12 * min(3, self.stagnation)
+        mode = population.mode if population is not None else "balanced"
+        if mode == "champion":
+            lo, hi = 0.58 + 0.12 * p, 0.84 + 0.08 * p
+        elif mode == "refine":
+            lo, hi = 0.48 + 0.14 * p, 0.80 + 0.10 * p
+        elif mode in ("explore", "restart"):
+            lo, hi = 0.18 + 0.10 * p, 0.53 + 0.08 * p
+        else:
+            lo, hi = 0.35 + 0.15 * p, 0.70 + 0.15 * p
+        local_stagnation = population.stagnation if population is not None else self.stagnation
+        widen = 0.10 * min(3, local_stagnation)
         lo = max(0.15, lo - widen)
         hi = max(lo + 0.10, hi - widen)
-        return lo, hi
+        return lo, min(0.94, hi)
 
-    def sample_length(self, n: int) -> np.ndarray:
-        return self.np_rng.choice(self.length_v, size=n, p=self.length_p)
+    def sample_length(self, n: int, population: FlowPopulation) -> np.ndarray:
+        if population.mode == "restart":
+            # A restart spans corpus-supported length quantiles rather than
+            # replaying the previous state's length concentration.
+            support = self.length_v[self.length_p > 0]
+            if support.size:
+                broad = population.np_rng.choice(support, size=n, replace=True)
+                corpus = population.np_rng.choice(
+                    self.length_v, size=n, p=self.length_p
+                )
+                choose_broad = population.np_rng.random(n) < 0.5
+                return np.where(choose_broad, broad, corpus)
+        return population.np_rng.choice(self.length_v, size=n, p=self.length_p)
 
     # -- flow sampling -----------------------------------------------------
 
-    def generate(self, specs: List[Dict[str, Any]], noise: float, temperature: float):
+    def generate(self, population: FlowPopulation,
+                 specs: List[Dict[str, Any]], noise: float, temperature: float):
         """Return baseline rows and aligned terminal siblings for one flow pass."""
-        if self.model is None or self.vocab is None or not specs:
+        if population.model is None or self.vocab is None or not specs:
             return np.zeros((0, 0), dtype=np.int64), []
         try:
-            return self._generate(specs, noise, temperature)
+            self.seed_population_torch(population)
+            return self._generate(population, specs, noise, temperature)
         except Exception as exc:            # pragma: no cover - degraded path
             log("run: flow sampling failed (%r); falling back to recombination" % (exc,))
-            self.model = None
+            population.model = None
+            population.opt = None
             return np.zeros((0, 0), dtype=np.int64), []
 
-    def _generate(self, specs: List[Dict[str, Any]], noise: float, temperature: float):
+    def _generate(self, population: FlowPopulation,
+                  specs: List[Dict[str, Any]], noise: float, temperature: float):
         torch = self.torch
         F = torch.nn.functional
         b = len(specs)
@@ -1941,8 +2393,9 @@ class Optimizer:
         dev = self.dev
         V = self.vocab.size
 
-        xn = self.np_rng.integers(self.vocab.first_content, V, size=(b, width),
-                                  dtype=np.int64)
+        xn = population.np_rng.integers(
+            self.vocab.first_content, V, size=(b, width), dtype=np.int64
+        )
         initn = np.zeros((b, width), dtype=np.int64)
         clampn = np.zeros((b, width), dtype=bool)
         maskn = np.zeros((b, width), dtype=bool)
@@ -1956,7 +2409,7 @@ class Optimizer:
             if data_ids:
                 arr = np.asarray(data_ids[:length], dtype=np.int64)
                 m = int(arr.shape[0])
-                keep = self.np_rng.random(m) < float(spec.get("keep_t", 0.0))
+                keep = population.np_rng.random(m) < float(spec.get("keep_t", 0.0))
                 xn[i, :m] = np.where(keep, arr, xn[i, :m])
                 n_data += int(keep.sum())
             prompt = spec.get("prompt")
@@ -1972,7 +2425,7 @@ class Optimizer:
                     seg = np.asarray(tail[: max(0, length - p)], dtype=np.int64)
                     m = int(seg.shape[0])
                     if m > 0:
-                        keep = self.np_rng.random(m) < float(spec.get("tail_keep", 0.5))
+                        keep = population.np_rng.random(m) < float(spec.get("tail_keep", 0.5))
                         xn[i, p:p + m] = np.where(keep, seg, xn[i, p:p + m])
                         n_data += int(keep.sum())
             tstartn[i] = min(0.92, n_data / float(length))
@@ -1997,7 +2450,7 @@ class Optimizer:
         with torch.no_grad():
             for step in range(steps):
                 with torch.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
-                    logits = self.model(x, t, token_mask)
+                    logits = population.model(x, t, token_mask)
                 logits = logits.float()
                 if step == steps - 1:
                     # These are the generator's probabilities for counterfactual
@@ -2113,10 +2566,19 @@ class Optimizer:
 
     # -- proposal construction --------------------------------------------
 
-    def mixture(self, regime: str, has_core: bool) -> Dict[str, float]:
+    def mixture(self, population: FlowPopulation, regime: str,
+                has_core: bool) -> Dict[str, float]:
         if regime == "blind":
             return {"prior": 1.0}
-        if self.degenerate_last:
+        if population.mode == "champion":
+            base = {"renoise": 0.68, "constrained": 0.27, "prior": 0.05}
+        elif population.mode == "refine":
+            base = {"renoise": 0.58, "constrained": 0.32, "prior": 0.10}
+        elif population.mode == "restart":
+            base = {"prior": 0.72, "renoise": 0.18, "constrained": 0.10}
+        elif population.mode == "explore":
+            base = {"prior": 0.48, "renoise": 0.32, "constrained": 0.20}
+        elif population.degenerate_last:
             base = {"prior": 0.6, "constrained": 0.25, "renoise": 0.15}
         elif regime == "gated":
             base = {"constrained": 0.55, "renoise": 0.35, "prior": 0.10}
@@ -2127,29 +2589,30 @@ class Optimizer:
         total = sum(base.values())
         return {k: v / total for k, v in base.items()}
 
-    def make_specs(self, n: int, regime: str, elites: List[Observation],
+    def make_specs(self, population: FlowPopulation, n: int,
+                   regime: str, elites: List[Observation],
                    has_core: bool, force_prior: bool) -> List[Dict[str, Any]]:
         specs: List[Dict[str, Any]] = []
-        lo, hi = self.t_window()
-        lengths = self.sample_length(n)
+        lo, hi = self.t_window(population)
+        lengths = self.sample_length(n, population)
         if force_prior or regime == "blind" or not elites:
             for i in range(n):
                 specs.append({"length": int(lengths[i]), "source": "prior"})
             return specs
-        weights = self.mixture(regime, has_core)
+        weights = self.mixture(population, regime, has_core)
         keys = list(weights.keys())
         probs = [weights[k] for k in keys]
         for i in range(n):
-            source = self.rng.choices(keys, weights=probs, k=1)[0]
+            source = population.rng.choices(keys, weights=probs, k=1)[0]
             if source == "prior":
                 specs.append({"length": int(lengths[i]), "source": "prior"})
                 continue
             if source == "constrained":
-                con = self.core_constraint(elites)
+                con = self.core_constraint(elites, population.rng)
                 if con is not None:
                     prompt = con["prompt"]
                     tail = con["tail"] or []
-                    room = len(prompt) + len(tail) + self.rng.randint(-2, 10)
+                    room = len(prompt) + len(tail) + population.rng.randint(-2, 10)
                     length = min(self.block, max(room, len(prompt) + 8))
                     spec: Dict[str, Any] = {"length": length, "prompt": prompt,
                                             "source": "constrained",
@@ -2157,20 +2620,21 @@ class Optimizer:
                                             "core_kind": con["kind"]}
                     if tail:
                         spec["tail_data"] = tail
-                        spec["tail_keep"] = lo + (hi - lo) * self.rng.random()
+                        spec["tail_keep"] = lo + (hi - lo) * population.rng.random()
                     specs.append(spec)
                     continue
-            parent = self.pick_parent(elites)
-            ids = self.rng.choice(parent.encodings)
-            t_keep = lo + (hi - lo) * self.rng.random()
-            jitter = self.rng.randint(-6, 6)
+            parent = self.pick_parent(elites, population.rng)
+            ids = population.rng.choice(parent.encodings)
+            t_keep = lo + (hi - lo) * population.rng.random()
+            jitter = population.rng.randint(-6, 6)
             length = max(12, min(self.block, len(ids) + jitter))
             specs.append({"length": length, "data": ids, "keep_t": t_keep,
                           "source": "renoise"})
         return specs
 
-    def prior_specs(self, n: int) -> List[Dict[str, Any]]:
-        lengths = self.sample_length(n)
+    def prior_specs(self, population: FlowPopulation,
+                    n: int) -> List[Dict[str, Any]]:
+        lengths = self.sample_length(n, population)
         return [{"length": int(lengths[i]), "source": "fallback"} for i in range(n)]
 
     # -- batch assembly ----------------------------------------------------
@@ -2178,42 +2642,55 @@ class Optimizer:
     def propose(self) -> List[str]:
         t_begin = time.monotonic()
         regime, elites = self.regime()
-        has_core = bool(elites) and regime in ("gated", "dense") and self.vocab is not None
-        force_prior = (regime == "blind")
+        quotas = self.population_quotas()
+        population_regimes: Dict[int, str] = {}
+        population_elites: Dict[int, int] = {}
+        population_passes: Dict[int, Dict[str, int]] = {}
+        population_windows: Dict[int, List[float]] = {}
 
         st: collections.Counter = collections.Counter()
         pool: List[str] = []
         pool_sources: List[str] = []
+        pool_population: List[int] = []
         pool_set: set = set()
         pool_fps: List[Any] = []
-        sibling_queue: List[Tuple[np.ndarray, Dict[str, Any], str]] = []
+        sibling_queue: List[Tuple[np.ndarray, Dict[str, Any], str, int]] = []
         kinds: collections.Counter = collections.Counter()
-        # candidates from the constrained channel that lost the clamped core are
-        # deferred, not thrown away: they enter the funnel only if the broad pool
-        # cannot be filled with core-preserving proposals.
-        deferred: List[Tuple[str, List[np.ndarray], Dict[str, Any]]] = []
+        population_counters: Dict[int, collections.Counter] = {
+            population.index: collections.Counter()
+            for population in self.populations
+        }
+        population_pool_counts: collections.Counter = collections.Counter()
         deferred_used = 0
 
-        def offer(smi: Optional[str], source: str, fallback: bool, cap: float,
+        def offer(population_index: int, smi: Optional[str], source: str,
+                  fallback: bool, cap: float,
                   allow_seen: bool = False, sibling: bool = False) -> bool:
             """Push one raw candidate through the local validation funnel."""
+            local = population_counters[population_index]
             st["raw"] += 1
+            local["raw"] += 1
             if fallback:
                 st["fb_raw"] += 1
+                local["fb_raw"] += 1
             if sibling:
                 st["sibling_raw"] += 1
+                local["sibling_raw"] += 1
             if smi is None:
                 st["invalid"] += 1
+                local["invalid"] += 1
                 if sibling:
                     st["sibling_invalid"] += 1
                 return False
             if smi in self.seen and not allow_seen:
                 st["previously_seen"] += 1
+                local["previously_seen"] += 1
                 if sibling:
                     st["sibling_seen"] += 1
                 return False
             if smi in pool_set:
                 st["within_batch"] += 1
+                local["within_batch"] += 1
                 if sibling:
                     st["sibling_duplicate"] += 1
                 return False
@@ -2222,6 +2699,7 @@ class Optimizer:
                 if fp is not None:
                     if max(DataStructs.BulkTanimotoSimilarity(fp, pool_fps)) > cap:
                         st["within_batch"] += 1
+                        local["within_batch"] += 1
                         st["near_duplicate"] += 1
                         if sibling:
                             st["sibling_duplicate"] += 1
@@ -2233,24 +2711,31 @@ class Optimizer:
                     pool_fps.append(fp)
             pool.append(smi)
             pool_sources.append(source)
+            pool_population.append(population_index)
+            population_pool_counts[population_index] += 1
             pool_set.add(smi)
             if sibling:
                 st["sibling_pool"] += 1
             return True
 
-        def queue_branches(branches: Sequence[np.ndarray], spec: Dict[str, Any],
+        def queue_branches(population_index: int,
+                           branches: Sequence[np.ndarray], spec: Dict[str, Any],
                            source: str) -> None:
             for branch in branches:
-                sibling_queue.append((branch, dict(spec), source))
+                sibling_queue.append((branch, dict(spec), source,
+                                      population_index))
 
         def screen_branches(count: int) -> None:
             st["screened_out"] += int(count)
             st["sibling_screened"] += int(count)
 
-        def consume(rows, terminal_siblings, specs, fallback: bool, cap: float) -> int:
+        def consume(population: FlowPopulation, rows, terminal_siblings, specs,
+                    fallback: bool, cap: float, limit: int,
+                    deferred: List[Tuple[str, List[np.ndarray], Dict[str, Any]]]
+                    ) -> int:
             examined = 0
             for row_index, (row, spec) in enumerate(zip(rows, specs)):
-                if len(pool) >= PRESCREEN_POOL:
+                if population_pool_counts[population.index] >= limit:
                     break
                 examined += 1
                 branches = terminal_siblings[row_index] \
@@ -2270,10 +2755,10 @@ class Optimizer:
                     st["core_kept"] += 1
                     kinds[spec.get("core_kind", "core")] += 1
                 source = "fallback" if fallback else spec["source"]
-                accepted = offer(smi, source, fallback,
+                accepted = offer(population.index, smi, source, fallback,
                                  CORE_SIM_CAP if query is not None else cap)
                 if accepted:
-                    queue_branches(branches, spec, source)
+                    queue_branches(population.index, branches, spec, source)
                 else:
                     screen_branches(len(branches))
             # Terminal alternatives belonging to an unexamined base row never
@@ -2283,64 +2768,121 @@ class Optimizer:
             ))
             return examined
 
-        noise = 0.3 + 0.5 * min(1.0, self.dup_rate)
         passes = 0
-        for _ in range(MAX_PRIMARY_PASSES):
-            if len(pool) >= PRESCREEN_POOL:
-                break
-            specs = self.make_specs(self.pool_size(), regime, elites, has_core,
-                                    force_prior)
-            st["core_specs"] += sum(1 for s in specs if s.get("core_query") is not None)
-            rows, terminal_siblings = self.generate(
-                specs, noise=1.0 if force_prior else noise, temperature=1.0
-            )
-            st["sibling_enumerated"] += sum(len(value) for value in terminal_siblings)
-            passes += 1
-            if len(rows) == 0:
-                break
-            examined = consume(rows, terminal_siblings, specs, False, SIM_CAP)
-            st["screened_out"] += max(0, len(rows) - examined)
-            if self.elapsed() > 3200:
-                break
+        fb_passes = 0
+        for population, quota in zip(self.populations, quotas):
+            local_regime, local_elites = self.regime(population.observations)
+            population_regimes[population.index] = local_regime
+            population_elites[population.index] = len(local_elites)
+            population_windows[population.index] = [
+                round(value, 3) for value in self.t_window(population)
+            ]
+            has_core = (bool(local_elites)
+                        and local_regime in ("gated", "dense")
+                        and self.vocab is not None)
+            force_prior = (local_regime == "blind" or population.mode == "restart")
+            noise = 0.3 + 0.5 * min(1.0, population.dup_rate)
+            deferred: List[Tuple[str, List[np.ndarray], Dict[str, Any]]] = []
+            local_deferred_used = 0
+            local_passes = 0
+            for _ in range(MAX_PRIMARY_PASSES):
+                if population_pool_counts[population.index] >= quota:
+                    break
+                specs = self.make_specs(
+                    population, self.pool_size(), local_regime, local_elites,
+                    has_core, force_prior
+                )
+                st["core_specs"] += sum(
+                    1 for spec in specs if spec.get("core_query") is not None
+                )
+                rows, terminal_siblings = self.generate(
+                    population, specs,
+                    noise=1.0 if force_prior else noise, temperature=1.0
+                )
+                st["sibling_enumerated"] += sum(
+                    len(value) for value in terminal_siblings
+                )
+                local_passes += 1
+                passes += 1
+                if len(rows) == 0:
+                    break
+                examined = consume(
+                    population, rows, terminal_siblings, specs, False,
+                    SIM_CAP, quota, deferred
+                )
+                st["screened_out"] += max(0, len(rows) - examined)
+                if self.elapsed() > 3200:
+                    break
 
-        # core-losing constrained candidates are still valid flow proposals: use
-        # them before falling back to the unconditional prior.
-        while len(pool) < PRESCREEN_POOL and deferred_used < len(deferred):
-            smi, branches, origin_spec = deferred[deferred_used]
-            deferred_used += 1
-            accepted = offer(smi, "constrained_offcore", False, SIM_CAP)
-            if accepted:
-                offcore_spec = dict(origin_spec)
-                offcore_spec.pop("core_query", None)
-                queue_branches(branches, offcore_spec, "constrained_offcore")
-            else:
+            # Core-losing outputs stay owned by their originating population and
+            # enter only if that population has not filled its portfolio share.
+            while (population_pool_counts[population.index] < quota
+                   and local_deferred_used < len(deferred)):
+                smi, branches, origin_spec = deferred[local_deferred_used]
+                local_deferred_used += 1
+                deferred_used += 1
+                accepted = offer(
+                    population.index, smi, "constrained_offcore", False, SIM_CAP
+                )
+                if accepted:
+                    offcore_spec = dict(origin_spec)
+                    offcore_spec.pop("core_query", None)
+                    queue_branches(population.index, branches, offcore_spec,
+                                   "constrained_offcore")
+                else:
+                    screen_branches(len(branches))
+
+            local_fb_passes = 0
+            while (population_pool_counts[population.index] < quota
+                   and local_fb_passes < MAX_FALLBACK_PASSES):
+                local_fb_passes += 1
+                fb_passes += 1
+                specs = self.prior_specs(population, self.pool_size())
+                rows, terminal_siblings = self.generate(
+                    population, specs, noise=1.0,
+                    temperature=1.0 + 0.1 * local_fb_passes
+                )
+                st["sibling_enumerated"] += sum(
+                    len(value) for value in terminal_siblings
+                )
+                if len(rows) == 0:
+                    break
+                examined = consume(
+                    population, rows, terminal_siblings, specs, True,
+                    1.0, quota, deferred
+                )
+                st["screened_out"] += max(0, len(rows) - examined)
+                if self.elapsed() > 3400:
+                    break
+
+            for _smi, branches, _spec in deferred[local_deferred_used:]:
+                st["screened_out"] += 1
                 screen_branches(len(branches))
 
-        fb_passes = 0
-        while len(pool) < PRESCREEN_POOL and fb_passes < MAX_FALLBACK_PASSES:
-            fb_passes += 1
-            specs = self.prior_specs(self.pool_size())
-            rows, terminal_siblings = self.generate(
-                specs, noise=1.0, temperature=1.0 + 0.1 * fb_passes
+            local = population_counters[population.index]
+            baseline_raw = local["raw"] - local["sibling_raw"]
+            baseline_duplicates = (
+                local["previously_seen"] + local["within_batch"]
             )
-            st["sibling_enumerated"] += sum(len(value) for value in terminal_siblings)
-            if len(rows) == 0:
-                break
-            examined = consume(rows, terminal_siblings, specs, True, 1.0)
-            st["screened_out"] += max(0, len(rows) - examined)
-            if self.elapsed() > 3400:
-                break
+            population.dup_rate = baseline_duplicates / max(1, baseline_raw)
+            population.generated_batches += 1
+            population_passes[population.index] = {
+                "primary": int(local_passes),
+                "fallback": int(local_fb_passes),
+            }
 
         # method-compatible last resort: attachment-typed recombination of the
         # fragments carried by the scored molecules (same fragment representation,
         # constructed, never a corpus row).
         recombinations = 0
+        fallback_owner = (self.champion_population
+                          if self.champion_population is not None else 0)
         if len(pool) < BATCH_SIZE:
             pool1, pool2 = self.recombination_pools()
             while len(pool) < BATCH_SIZE and recombinations < MAX_RECOMBINATIONS:
                 recombinations += 1
                 smi = recombine_fragments(pool1, pool2, self.rng) if pool1 else None
-                offer(smi, "recombination", True, 1.0)
+                offer(fallback_owner, smi, "recombination", True, 1.0)
                 if not pool1:
                     break
 
@@ -2355,7 +2897,7 @@ class Optimizer:
                 mol = Chem.MolFromSmiles(text)
                 smi = Chem.MolToSmiles(mol, canonical=True, isomericSmiles=True) \
                     if mol is not None else None
-                offer(smi, "last_resort", True, 1.0)
+                offer(fallback_owner, smi, "last_resort", True, 1.0)
 
         # absolute guarantee of a full 10-wide batch: resubmit already scored
         # molecules, which the evaluator rejects as duplicates without spending
@@ -2364,13 +2906,8 @@ class Optimizer:
             for obs in sorted(self.observations, key=lambda o: o.score, reverse=True):
                 if len(pool) >= BATCH_SIZE:
                     break
-                offer(obs.smiles, "repeat", True, 1.0, allow_seen=True)
-
-        # Deferred baselines and their already-enumerated branches that were never
-        # needed never entered the validation funnel.
-        for _smi, branches, _spec in deferred[deferred_used:]:
-            st["screened_out"] += 1
-            screen_branches(len(branches))
+                offer(fallback_owner, obs.smiles, "repeat", True, 1.0,
+                      allow_seen=True)
 
         # The complete parent pool is now protected.  Only after it has been
         # assembled do counterfactual terminal branches enter the same canonical
@@ -2378,7 +2915,7 @@ class Optimizer:
         # queued again or surrogate-steered during this proposal; any sibling that
         # is actually evaluated joins later feedback through the inherited path.
         protected_pool = len(pool)
-        for branch, origin_spec, base_source in sibling_queue:
+        for branch, origin_spec, base_source, population_index in sibling_queue:
             ids = [int(value) for value in branch if int(value) != PAD_ID]
             smi = decode_sequence(ids, self.vocab) if self.vocab is not None else None
             query = origin_spec.get("core_query")
@@ -2388,11 +2925,26 @@ class Optimizer:
                 continue
             sibling_source = "sibling_" + base_source
             fallback_sibling = base_source in FALLBACK_SOURCES
-            offer(smi, sibling_source, fallback_sibling, 1.0, sibling=True)
+            offer(population_index, smi, sibling_source, fallback_sibling,
+                  1.0, sibling=True)
 
         selected = self.prescreen(pool)
         emitted = [pool[index] for index in selected]
         selected_sources = [pool_sources[index] for index in selected]
+        selected_populations = [pool_population[index] for index in selected]
+        selected_population_counts = collections.Counter(selected_populations)
+        self.pending_origins = {
+            pool[index]: pool_population[index] for index in selected
+        }
+        self.pending_acquisition = {}
+        if self.prescreen_signal is not None:
+            self.pending_acquisition = {
+                pool[index]: float(self.prescreen_signal[index]) for index in selected
+            }
+        for population in self.populations:
+            population.selected_last = int(
+                selected_population_counts[population.index]
+            )
         sources = collections.Counter(selected_sources)
         all_sources = collections.Counter(pool_sources)
         st["prescreened_out"] = max(0, len(pool) - len(emitted))
@@ -2453,7 +3005,9 @@ class Optimizer:
             "core_kinds": {k: int(v) for k, v in sorted(kinds.items())},
             "mcs_available": bool(self._mcs_query is not None),
             "n_elites": len(elites),
-            "degenerate_previous": bool(self.degenerate_last),
+            "degenerate_previous": bool(
+                any(item.degenerate_last for item in self.populations)
+            ),
             "near_duplicate": int(st["near_duplicate"]),
             "emitted_fallback": int(fb_emitted),
             "protected_pool": int(protected_pool),
@@ -2482,6 +3036,38 @@ class Optimizer:
             "prescreen_pool": int(len(pool)),
             "pool_sources": {k: int(v) for k, v in sorted(all_sources.items())},
             "sources": {k: int(v) for k, v in sorted(sources.items())},
+            "portfolio": {
+                "quotas": {str(index): int(value)
+                           for index, value in enumerate(quotas)},
+                "pool": {str(index): int(population_pool_counts[index])
+                         for index in range(len(self.populations))},
+                "selected": {str(index): int(selected_population_counts[index])
+                             for index in range(len(self.populations))},
+                "regimes": {str(key): value
+                            for key, value in sorted(population_regimes.items())},
+                "elite_counts": {str(key): int(value)
+                                 for key, value in sorted(population_elites.items())},
+                "t_windows": {str(key): value
+                              for key, value in sorted(population_windows.items())},
+                "passes": {str(key): value
+                           for key, value in sorted(population_passes.items())},
+                "states": [
+                    {
+                        "population": item.index,
+                        "mode": item.mode,
+                        "archive": len(item.observations),
+                        "best": self.population_best(item),
+                        "stagnation": item.stagnation,
+                        "restarts": item.restart_count,
+                        "protected": item.protected,
+                        "vault_best": (item.vault_best
+                                       if math.isfinite(item.vault_best) else None),
+                    }
+                    for item in self.populations
+                ],
+                "landscape_previous": self.landscape_signals,
+                "recent_events": self.portfolio_events,
+            },
             "gp_models": sorted(self.gp_models),
             "gp_weights": {k: round(v, 6)
                            for k, v in sorted(self.gp_last_weights.items())},
@@ -2502,18 +3088,44 @@ class Optimizer:
         t_begin = time.monotonic()
         batch_scores = [float(a["score"]) for a in accepted]
         labeled: List[Tuple[str, float]] = []
+        labeled_by_population: Dict[int, List[Tuple[str, float]]] = {
+            population.index: [] for population in self.populations
+        }
+        previous_global_best = max(self.scores()) if self.observations else -math.inf
+        previous_population_best = {
+            population.index: self.population_best(population)
+            for population in self.populations
+        }
+        best_origin: Optional[int] = None
+        best_new_score = previous_global_best
         for entry in accepted:
             smi = entry.get("canonical_smiles") or entry["smiles"]
             canon = Chem.MolFromSmiles(smi)
             if canon is not None:
                 smi = Chem.MolToSmiles(canon, canonical=True, isomericSmiles=True)
-            labeled.append((smi, float(entry["score"])))
+            score = float(entry["score"])
+            labeled.append((smi, score))
+            origin = self.pending_origins.get(smi)
+            if origin is None:
+                origin = self.pending_origins.get(entry.get("smiles", ""))
+            if origin is not None and origin in labeled_by_population:
+                labeled_by_population[origin].append((smi, score))
+                if score > best_new_score:
+                    best_new_score = score
+                    best_origin = origin
 
         # The fitted models predate this batch, so this is honest predictive
         # evidence for choosing among complementary molecular representations.
         self.update_gp_likelihood(labeled)
+        observations_by_smiles: Dict[str, Observation] = {}
         for smi, score in labeled:
-            self.add_observation(smi, score)
+            observations_by_smiles[smi] = self.add_observation(smi, score)
+        for population_index, entries in labeled_by_population.items():
+            population = self.populations[population_index]
+            for smi, _score in entries:
+                observation = observations_by_smiles.get(smi)
+                if observation is not None:
+                    self.add_to_population(population, observation)
         self.gp_models = {}
 
         degenerate = False
@@ -2536,17 +3148,74 @@ class Optimizer:
         self.best_top10 = top10
         self.round += 1
 
-        if self.pressure() < 2:
-            self.finetune(degenerate, batch_modal)
+        for population in self.populations:
+            entries = labeled_by_population[population.index]
+            local_scores = [score for _smiles, score in entries]
+            population.accepted_labels += len(entries)
+            current_best = self.population_best(population)
+            improved = current_best > previous_population_best[population.index]
+            population.improvement_trace.append(int(improved))
+            population.improvement_trace = population.improvement_trace[-ADAPT_WINDOW:]
+            if improved:
+                population.last_improvement_round = self.round
+            population.last_best = current_best
+            local_top10 = sorted(
+                [item.score for item in population.observations], reverse=True
+            )[:10]
+            if population.best_top10 and local_top10 == population.best_top10:
+                population.stagnation += 1
+            else:
+                population.stagnation = 0
+            population.best_top10 = local_top10
+
+            local_degenerate = False
+            local_modal: Optional[float] = None
+            if len(local_scores) >= 3:
+                counts = collections.Counter(local_scores)
+                local_modal, local_modal_n = counts.most_common(1)[0]
+                local_degenerate = (local_modal_n / len(local_scores)) >= 0.6
+            local_regime, _ = self.regime(population.observations)
+            population.degenerate_last = bool(
+                local_degenerate and local_regime == "blind"
+            )
+            if entries and self.pressure() < 2:
+                self.finetune(population, local_degenerate, local_modal)
+
+        self.landscape_signals = self.infer_landscape(labeled)
+        self.adapt_portfolio(self.landscape_signals, best_origin)
+        jlog({
+            "event": "portfolio_adaptation",
+            "batch": self.batch_index,
+            "signals": self.landscape_signals,
+            "best_origin": best_origin,
+            "states": [
+                {
+                    "population": population.index,
+                    "mode": population.mode,
+                    "archive": len(population.observations),
+                    "best": self.population_best(population),
+                    "accepted_labels": population.accepted_labels,
+                    "stagnation": population.stagnation,
+                    "restarts": population.restart_count,
+                    "protected": population.protected,
+                    "vault_restores": population.vault_restores,
+                }
+                for population in self.populations
+            ],
+            "recent_events": self.portfolio_events,
+        })
+        self.pending_origins = {}
+        self.pending_acquisition = {}
         self.optimizer_seconds += time.monotonic() - t_begin
 
-    def advantages(self) -> List[Tuple[Observation, float]]:
+    def advantages(self, population: FlowPopulation
+                   ) -> List[Tuple[Observation, float]]:
         """Scale-free quantile-rank advantage; never a raw score or an epsilon."""
-        scores = self.scores()
+        scores = [item.score for item in population.observations]
         n = len(scores)
         if n < 2:
             return []
-        modal_v, tie_frac = self.modal()
+        modal_v, tie_frac = self.modal(population.observations)
         counts = collections.Counter(scores)
         below: Dict[float, int] = {}
         acc = 0
@@ -2554,7 +3223,7 @@ class Optimizer:
             below[value] = acc
             acc += counts[value]
         out = []
-        for obs in self.observations:
+        for obs in population.observations:
             if not obs.encodings:
                 continue
             quant = (below[obs.score] + 0.5 * counts[obs.score]) / n
@@ -2565,15 +3234,17 @@ class Optimizer:
                 out.append((obs, adv))
         return out
 
-    def finetune(self, degenerate: bool, batch_modal: Optional[float]) -> None:
-        if self.model is None or self.opt is None:
+    def finetune(self, population: FlowPopulation, degenerate: bool,
+                 batch_modal: Optional[float]) -> None:
+        if population.model is None or population.opt is None:
             return
         torch = self.torch
-        weighted = self.advantages()
+        weighted = self.advantages(population)
         if degenerate and batch_modal is not None:
             weighted = [(o, a) for o, a in weighted if o.score > batch_modal]
         if not weighted:
-            jlog({"event": "finetune", "batch": self.batch_index, "steps": 0,
+            jlog({"event": "finetune", "batch": self.batch_index,
+                  "population": population.index, "steps": 0,
                   "reason": "zero_advantage"})
             return
         weighted.sort(key=lambda pair: pair[1], reverse=True)
@@ -2589,7 +3260,8 @@ class Optimizer:
         dev = self.dev
         use_amp = dev.type == "cuda"
         amp_dtype = torch.bfloat16 if use_amp else torch.float32
-        self.model.train()
+        self.seed_population_torch(population)
+        population.model.train()
         losses = 0.0
         done = 0
         try:
@@ -2597,12 +3269,14 @@ class Optimizer:
                 rows: List[List[int]] = []
                 w: List[float] = []
                 for obs, adv in weighted:
-                    rows.append(self.rng.choice(obs.encodings))
+                    rows.append(population.rng.choice(obs.encodings))
                     w.append(adv)
                 width = max(len(r) for r in rows)
                 anchor_rows = None
                 if anchor_n:
-                    idx = self.np_rng.integers(0, self.anchor.shape[0], size=anchor_n)
+                    idx = population.np_rng.integers(
+                        0, self.anchor.shape[0], size=anchor_n
+                    )
                     anchor_rows = self.anchor[idx]
                     width = max(width, int((anchor_rows != PAD_ID).sum(dim=1).max().item()))
                 width = max(8, min(width, self.block))
@@ -2633,25 +3307,26 @@ class Optimizer:
                 xt, _ = sample_path(torch, t, x0, x1)
                 xt = torch.where(token_mask, xt, torch.full_like(xt, PAD_ID))
                 with torch.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
-                    logits = self.model(xt, t, token_mask)
+                    logits = population.model(xt, t, token_mask)
                 loss_tok = torch.nn.functional.cross_entropy(
                     logits.float().transpose(1, 2), x1, reduction="none")
                 tw = time_weight(torch, t)
                 per_seq = (loss_tok * token_mask.float()).sum(dim=1) / \
                     token_mask.float().sum(dim=1).clamp_min(1.0)
                 loss = (per_seq * weights * tw).sum() / weights.sum().clamp_min(1e-6)
-                self.opt.zero_grad(set_to_none=True)
+                population.opt.zero_grad(set_to_none=True)
                 loss.backward()
-                torch.nn.utils.clip_grad_norm_(self.model.parameters(), 1.0)
-                self.opt.step()
+                torch.nn.utils.clip_grad_norm_(population.model.parameters(), 1.0)
+                population.opt.step()
                 losses += float(loss.detach())
                 done += 1
         except Exception as exc:             # pragma: no cover - degraded path
             log("run: fine-tuning failed (%r); continuing with the frozen flow" % (exc,))
-        self.model.eval()
-        jlog({"event": "finetune", "batch": self.batch_index, "steps": done,
+        population.model.eval()
+        jlog({"event": "finetune", "batch": self.batch_index,
+              "population": population.index, "steps": done,
               "elites": len(weighted), "loss": round(losses / max(1, done), 4),
-              "stagnation": self.stagnation})
+              "stagnation": population.stagnation})
 
 
 # ---------------------------------------------------------------------------
@@ -2679,11 +3354,12 @@ def run_loop(args) -> int:
         mol = Chem.MolFromSmiles(smi)
         if mol is not None:
             smi = Chem.MolToSmiles(mol, canonical=True, isomericSmiles=True)
-        opt.add_observation(smi, float(entry["score"]))
+        opt.add_initial_observation(smi, float(entry["score"]))
     budget = int(init.get("budget_remaining", 290))
     opt.total_rounds = max(1, math.ceil(budget / BATCH_SIZE))
     log("run: device=%s budget=%d observations=%d flow=%s"
-        % (device, budget, len(opt.observations), opt.model is not None))
+        % (device, budget, len(opt.observations),
+           any(population.model is not None for population in opt.populations)))
 
     oracle_seconds = 0.0
     while True:
