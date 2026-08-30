@@ -46,6 +46,16 @@ Method (InVirtuoGen family, arXiv:2509.26405 / github.com/invirtuolabs/InVirtuoG
   that is bit-identical to the modal label of a tie-saturated batch and, when
   the history carries no above-modal molecule at all, reverts sampling to
   prior-plus-length-diversity.
+* Inner search ...... every real-score elite owns an equal-width independent
+  refinement frontier.  Between oracle batches, each frontier checkpoint emits
+  several partially re-noised siblings through the unchanged flow; the existing
+  six-GP posterior mean is queried for free and chooses a successor only among
+  siblings of that same checkpoint.  No surrogate score compares roots and no
+  pseudo label updates the generator.  Winners at every root and depth are
+  checkpointed rather than replaced by their descendants, and all checkpoints
+  join the ordinary flow pool before the unchanged oracle selector.  This turns
+  otherwise idle run time into deep multi-step search without allowing a global
+  surrogate ranking to extinguish a fragile real-label mode.
 * Acquisition ....... every accepted batch also updates predictive-likelihood
   weights over complementary Tanimoto-kernel Gaussian processes (ECFP, FCFP,
   path, atom-pair, torsion, and MACCS views).  The next round decodes a broad
@@ -81,6 +91,9 @@ Terminal branches obey the same ledger: every enumerated sibling is either
 ``sibling_raw`` (entered canonical validation) or ``sibling_screened`` (its
 protected baseline was unusable/unneeded or its inherited core was lost), and
 ``sibling_invariant_ok`` checks that partition on every batch.
+Refinement-forest trajectories are likewise partitioned between archived
+representatives that enter the validation funnel and ``forest_screened``
+endpoints that lost a within-checkpoint sibling tournament.
 """
 from __future__ import annotations
 
@@ -135,6 +148,12 @@ MAX_FALLBACK_PASSES = 4
 MAX_RECOMBINATIONS = 400
 PRESCREEN_POOL = 64             # broad flow pool ranked before ten oracle calls
 SIBLINGS_PER_STATE = 2          # bounded alternative terminal branches per endpoint
+# Root-stratified surrogate inner search.  These are structural capacities, not
+# task-tuned schedules: every currently distinguished real-label elite receives
+# exactly the same frontier width and number of flow trajectories at every depth.
+FOREST_DEPTHS = 4
+FOREST_FRONTIER_WIDTH = 2
+FOREST_SIBLINGS_PER_CHECKPOINT = 4
 GP_NOISE = 0.10                 # observation variance in standardized-score space
 GP_JITTER = 1e-6
 GP_FINGERPRINTS = ("ecfp", "fcfp", "rdk", "atom_pair", "torsion", "maccs")
@@ -1932,17 +1951,29 @@ class Optimizer:
             self.model = None
             return np.zeros((0, 0), dtype=np.int64), []
 
-    def _generate(self, specs: List[Dict[str, Any]], noise: float, temperature: float):
+    def _generate(self, specs: List[Dict[str, Any]], noise: float, temperature: float,
+                  sample_rng: Optional[np.random.Generator] = None,
+                  steps: Optional[int] = None,
+                  enumerate_siblings: bool = True):
+        """Sample one uniform-source trajectory batch.
+
+        The ordinary proposal path uses every default.  The refinement forest
+        supplies only an isolated NumPy stream and suppresses the parent's
+        one-hop terminal enumeration because its own repeated re-noising creates
+        the sibling tournaments.  The path equation, model, vocabulary, and
+        device are identical on both paths.
+        """
         torch = self.torch
         F = torch.nn.functional
+        rng = self.np_rng if sample_rng is None else sample_rng
         b = len(specs)
         width = max(int(s["length"]) for s in specs)
         width = max(12, min(self.block, width))
         dev = self.dev
         V = self.vocab.size
 
-        xn = self.np_rng.integers(self.vocab.first_content, V, size=(b, width),
-                                  dtype=np.int64)
+        xn = rng.integers(self.vocab.first_content, V, size=(b, width),
+                          dtype=np.int64)
         initn = np.zeros((b, width), dtype=np.int64)
         clampn = np.zeros((b, width), dtype=bool)
         maskn = np.zeros((b, width), dtype=bool)
@@ -1956,7 +1987,7 @@ class Optimizer:
             if data_ids:
                 arr = np.asarray(data_ids[:length], dtype=np.int64)
                 m = int(arr.shape[0])
-                keep = self.np_rng.random(m) < float(spec.get("keep_t", 0.0))
+                keep = rng.random(m) < float(spec.get("keep_t", 0.0))
                 xn[i, :m] = np.where(keep, arr, xn[i, :m])
                 n_data += int(keep.sum())
             prompt = spec.get("prompt")
@@ -1972,7 +2003,7 @@ class Optimizer:
                     seg = np.asarray(tail[: max(0, length - p)], dtype=np.int64)
                     m = int(seg.shape[0])
                     if m > 0:
-                        keep = self.np_rng.random(m) < float(spec.get("tail_keep", 0.5))
+                        keep = rng.random(m) < float(spec.get("tail_keep", 0.5))
                         xn[i, p:p + m] = np.where(keep, seg, xn[i, p:p + m])
                         n_data += int(keep.sum())
             tstartn[i] = min(0.92, n_data / float(length))
@@ -1985,8 +2016,8 @@ class Optimizer:
         clamp = torch.from_numpy(clampn).to(dev) if has_clamp else None
         init = torch.from_numpy(initn).to(dev) if has_clamp else None
 
-        steps = self.flow_steps()
-        dt = (1.0 - t_start) / steps
+        n_steps = self.flow_steps() if steps is None else max(1, int(steps))
+        dt = (1.0 - t_start) / n_steps
         t = t_start.clone()
         use_amp = dev.type == "cuda"
         amp_dtype = torch.bfloat16 if use_amp else torch.float32
@@ -1995,11 +2026,11 @@ class Optimizer:
         # reused by the fine-tuning forward, which needs ordinary autograd tensors.
         terminal_logits = None
         with torch.no_grad():
-            for step in range(steps):
+            for step in range(n_steps):
                 with torch.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
                     logits = self.model(x, t, token_mask)
                 logits = logits.float()
-                if step == steps - 1:
+                if step == n_steps - 1 and enumerate_siblings:
                     # These are the generator's probabilities for counterfactual
                     # outcomes of the same final categorical update.  Capture them
                     # before incidental Gumbel noise so sibling ordering reflects
@@ -2024,7 +2055,7 @@ class Optimizer:
                 t = t + dt
             x = torch.where(token_mask, x, torch.full_like(x, PAD_ID))
         rows = x.cpu().numpy()
-        if terminal_logits is None:
+        if terminal_logits is None or not enumerate_siblings:
             return rows, [[] for _ in range(len(rows))]
         try:
             logits_np = terminal_logits.cpu().numpy()
@@ -2172,6 +2203,290 @@ class Optimizer:
     def prior_specs(self, n: int) -> List[Dict[str, Any]]:
         lengths = self.sample_length(n)
         return [{"length": int(lengths[i]), "source": "fallback"} for i in range(n)]
+
+    # -- root-stratified checkpointed refinement forest ------------------
+
+    def _forest_surrogate_means(self, smiles: Sequence[str]) -> Optional[np.ndarray]:
+        """Posterior means from the inherited task-global six-GP surrogate.
+
+        This is deliberately not an acquisition function: it adds no model,
+        kernel, uncertainty bonus, ensemble weight, or selection rule.  The
+        caller uses these free point predictions only to compare siblings that
+        share one real-score root and one immediate checkpoint parent.
+        """
+        if not smiles or not self.gp_models or not self.gp_last_weights:
+            return None
+        total = np.zeros(len(smiles), dtype=np.float64)
+        used = 0.0
+        for kind in GP_FINGERPRINTS:
+            model = self.gp_models.get(kind)
+            weight = float(self.gp_last_weights.get(kind, 0.0))
+            if model is None or weight <= 0.0:
+                continue
+            prediction = self.gp_predict_model(model, smiles)
+            if prediction is None:
+                continue
+            mean, _variance = prediction
+            if mean.shape != total.shape or not np.all(np.isfinite(mean)):
+                continue
+            total += weight * mean
+            used += weight
+        if used <= 0.0:
+            return None
+        return total / used
+
+    def _refinement_forest_endpoints(
+        self, real_elites: Sequence[Observation]
+    ) -> Tuple[List[Tuple[str, str]], Dict[str, Any]]:
+        """Build independent deep flow-refinement lineages from real elites.
+
+        Every root has the same two checkpoint slots.  At each depth each slot
+        emits the same number of partially re-noised siblings, and the surrogate
+        chooses a successor *only* within that sibling group.  A root can neither
+        gain capacity from nor lose capacity to another root.  Chosen successors
+        are appended to ``archive`` immediately, so a later surrogate mistake
+        cannot erase a shallower checkpoint before the unchanged oracle selector
+        sees it.  The persistent flow is never updated from pseudo labels.
+        """
+        archive: List[Tuple[str, str]] = []
+        stats: collections.Counter = collections.Counter()
+        # ``regime`` already bounds distinguished dense/gated elites to ELITE_K;
+        # retain that inherited definition in the all-tied blind fallback too.
+        roots = [elite for elite in real_elites if elite.encodings][:ELITE_K]
+        if self.model is None or self.vocab is None or self.torch is None:
+            return archive, {"available": False, "reason": "flow_unavailable"}
+        if not roots:
+            return archive, {"available": False, "reason": "no_real_elite_roots"}
+
+        # Fit exactly the same six models and likelihood weights used later by
+        # ``prescreen``.  Only their posterior means are consumed here; prescreen
+        # refits from the unchanged real-label history before oracle selection.
+        self.fit_gp_models()
+        stats["surrogate_models"] = len(self.gp_models)
+        if not self.gp_models or not self.gp_last_weights:
+            return archive, {
+                "available": False,
+                "reason": "surrogate_unavailable",
+                "roots": len(roots),
+                "surrogate_models": int(stats["surrogate_models"]),
+            }
+
+        forest_seed = (
+            self.seed * 1000003 + (self.batch_index + 1) * 9176 + 0x4F3E57
+        ) & 0x7FFFFFFF
+        sample_rng = np.random.default_rng(forest_seed ^ 0x51A7D)
+        root_rngs = [
+            random.Random((forest_seed + (index + 1) * 104729) & 0x7FFFFFFF)
+            for index in range(len(roots))
+        ]
+        frontiers: List[List[Dict[str, Any]]] = []
+        lineage_seen: List[set] = []
+        for root in roots:
+            # Repeating an encoding when fewer augmentations are available still
+            # creates independent categorical paths; it never transfers capacity
+            # to a different real-score root.
+            frontiers.append([
+                {
+                    "smiles": root.smiles,
+                    "ids": list(root.encodings[slot % len(root.encodings)]),
+                }
+                for slot in range(FOREST_FRONTIER_WIDTH)
+            ])
+            lineage_seen.append(set(self.seen))
+
+        cuda_devices: List[int] = []
+        if self.dev.type == "cuda":
+            cuda_devices = [0 if self.dev.index is None else int(self.dev.index)]
+        try:
+            # Forest randomness is isolated so merely running free inner search
+            # does not perturb the parent's ordinary flow/fine-tuning RNG stream.
+            with self.torch.random.fork_rng(devices=cuda_devices, enabled=True):
+                self.torch.manual_seed(forest_seed)
+                if self.dev.type == "cuda":
+                    self.torch.cuda.manual_seed_all(forest_seed)
+
+                for depth in range(1, FOREST_DEPTHS + 1):
+                    if self.elapsed() > 3000.0:  # exceptional timeout guard only
+                        stats["deadline_depths_skipped"] += FOREST_DEPTHS - depth + 1
+                        break
+                    lo, hi = self.t_window()
+                    specs: List[Dict[str, Any]] = []
+                    owners: List[Tuple[int, int]] = []
+                    for root_index, frontier in enumerate(frontiers):
+                        rng = root_rngs[root_index]
+                        for slot, checkpoint in enumerate(frontier):
+                            ids = checkpoint["ids"]
+                            for _sibling in range(FOREST_SIBLINGS_PER_CHECKPOINT):
+                                keep_t = lo + (hi - lo) * rng.random()
+                                jitter = rng.randint(-6, 6)
+                                length = max(12, min(self.block, len(ids) + jitter))
+                                specs.append({
+                                    "length": length,
+                                    "data": ids,
+                                    "keep_t": keep_t,
+                                    "source": "forest_refine",
+                                })
+                                owners.append((root_index, slot))
+
+                    rows, _unused_siblings = self._generate(
+                        specs,
+                        noise=0.3,
+                        temperature=1.0,
+                        sample_rng=sample_rng,
+                        steps=self.flow_steps(),
+                        enumerate_siblings=False,
+                    )
+                    stats["depths_completed"] += 1
+                    stats["trajectories_requested"] += len(specs)
+                    stats["raw_endpoints"] += len(rows)
+                    stats["missing_endpoints"] += max(0, len(specs) - len(rows))
+
+                    groups: Dict[Tuple[int, int], List[Dict[str, Any]]] = {
+                        (root_index, slot): []
+                        for root_index in range(len(roots))
+                        for slot in range(FOREST_FRONTIER_WIDTH)
+                    }
+                    group_seen: Dict[Tuple[int, int], set] = {
+                        key: set() for key in groups
+                    }
+                    for row, owner in zip(rows, owners):
+                        ids = [int(value) for value in row if int(value) != PAD_ID]
+                        decoded = decode_sequence(ids, self.vocab)
+                        canonical: Optional[str] = None
+                        if decoded is not None:
+                            mol = Chem.MolFromSmiles(decoded)
+                            if mol is not None:
+                                canonical = Chem.MolToSmiles(
+                                    mol, canonical=True, isomericSmiles=True
+                                )
+                        if canonical is None:
+                            stats["invalid_endpoints"] += 1
+                            continue
+                        stats["valid_endpoints"] += 1
+                        root_index, _slot = owner
+                        if (canonical in lineage_seen[root_index]
+                                or canonical in group_seen[owner]):
+                            stats["duplicate_endpoints"] += 1
+                            continue
+                        group_seen[owner].add(canonical)
+                        groups[owner].append({
+                            "smiles": canonical,
+                            "ids": ids,
+                            "score": 0.0,
+                        })
+
+                    candidates = [candidate for group in groups.values()
+                                  for candidate in group]
+                    predictions = self._forest_surrogate_means(
+                        [candidate["smiles"] for candidate in candidates]
+                    ) if candidates else np.zeros(0, dtype=np.float64)
+                    if predictions is None:
+                        stats["surrogate_failures"] += 1
+                        break
+                    stats["pseudo_queries"] += len(candidates)
+                    for candidate, score in zip(candidates, predictions):
+                        candidate["score"] = float(score)
+
+                    next_frontiers: List[List[Dict[str, Any]]] = []
+                    for root_index, frontier in enumerate(frontiers):
+                        next_frontier: List[Dict[str, Any]] = []
+                        chosen_at_depth: set = set()
+                        root_filled = 0
+                        for slot, previous in enumerate(frontier):
+                            siblings = groups[(root_index, slot)]
+                            siblings.sort(key=lambda item: (
+                                -float(item["score"]), item["smiles"]
+                            ))
+                            chosen = next((candidate for candidate in siblings
+                                           if candidate["smiles"]
+                                           not in chosen_at_depth), None)
+                            if chosen is None:
+                                # A failed sibling family keeps its own checkpoint;
+                                # it never borrows a winner from a different slot
+                                # or root, so capacity and modes remain protected.
+                                next_frontier.append(previous)
+                                stats["carried_checkpoints"] += 1
+                                continue
+                            chosen_at_depth.add(chosen["smiles"])
+                            lineage_seen[root_index].add(chosen["smiles"])
+                            checkpoint = {
+                                "smiles": chosen["smiles"],
+                                "ids": list(chosen["ids"]),
+                            }
+                            next_frontier.append(checkpoint)
+                            archive.append((
+                                chosen["smiles"],
+                                "forest_r%d_d%d_f%d" % (root_index, depth, slot),
+                            ))
+                            stats["checkpoint_representatives"] += 1
+                            stats["root_depth_slots_filled"] += 1
+                            root_filled += 1
+                        next_frontiers.append(next_frontier)
+                        stats["root_depth_roots_covered"] += int(root_filled > 0)
+                    frontiers = next_frontiers
+                    stats["root_depth_slots_expected"] += (
+                        len(roots) * FOREST_FRONTIER_WIDTH
+                    )
+                    stats["root_depth_roots_expected"] += len(roots)
+        except Exception as exc:             # protected parent pool remains viable
+            stats["forest_failures"] += 1
+            log("run: refinement forest failed (%r); keeping completed checkpoints"
+                % (exc,))
+
+        requested = int(stats["trajectories_requested"])
+        endpoints = int(stats["raw_endpoints"])
+        slots_expected = int(stats["root_depth_slots_expected"])
+        roots_expected = int(stats["root_depth_roots_expected"])
+        return archive, {
+            "available": True,
+            "roots": len(roots),
+            "configured_depths": FOREST_DEPTHS,
+            "frontier_width_per_root": FOREST_FRONTIER_WIDTH,
+            "siblings_per_checkpoint": FOREST_SIBLINGS_PER_CHECKPOINT,
+            "trajectories_per_root_depth": (
+                FOREST_FRONTIER_WIDTH * FOREST_SIBLINGS_PER_CHECKPOINT
+            ),
+            "comparison_scope": "within_checkpoint_siblings_only",
+            "generator_updates_from_pseudo_labels": 0,
+            "surrogate_models": int(stats["surrogate_models"]),
+            "depths_completed": int(stats["depths_completed"]),
+            "trajectories_requested": requested,
+            "raw_endpoints": endpoints,
+            "valid_endpoints": int(stats["valid_endpoints"]),
+            "invalid_endpoints": int(stats["invalid_endpoints"]),
+            "duplicate_endpoints": int(stats["duplicate_endpoints"]),
+            "missing_endpoints": int(stats["missing_endpoints"]),
+            "pseudo_queries": int(stats["pseudo_queries"]),
+            "checkpoint_representatives": int(
+                stats["checkpoint_representatives"]
+            ),
+            "carried_checkpoints": int(stats["carried_checkpoints"]),
+            "root_depth_slots_filled": int(stats["root_depth_slots_filled"]),
+            "root_depth_slots_expected": slots_expected,
+            "root_depth_slot_coverage": (
+                stats["root_depth_slots_filled"] / slots_expected
+                if slots_expected else 0.0
+            ),
+            "root_depth_roots_covered": int(stats["root_depth_roots_covered"]),
+            "root_depth_roots_expected": roots_expected,
+            "root_depth_root_coverage": (
+                stats["root_depth_roots_covered"] / roots_expected
+                if roots_expected else 0.0
+            ),
+            "endpoint_invariant_ok": bool(
+                endpoints
+                == stats["valid_endpoints"] + stats["invalid_endpoints"]
+            ),
+            "capacity_invariant_ok": bool(
+                requested
+                == (stats["depths_completed"] * len(roots)
+                    * FOREST_FRONTIER_WIDTH
+                    * FOREST_SIBLINGS_PER_CHECKPOINT)
+            ),
+            "surrogate_failures": int(stats["surrogate_failures"]),
+            "forest_failures": int(stats["forest_failures"]),
+            "deadline_depths_skipped": int(stats["deadline_depths_skipped"]),
+        }
 
     # -- batch assembly ----------------------------------------------------
 
@@ -2390,6 +2705,42 @@ class Optimizer:
             fallback_sibling = base_source in FALLBACK_SOURCES
             offer(smi, sibling_source, fallback_sibling, 1.0, sibling=True)
 
+        # Run the free, root-stratified multi-step search only after the parent's
+        # endpoint and terminal-sibling pool is protected.  Every archived
+        # checkpoint then enters the same validation funnel and, below, the exact
+        # inherited LogEI/k-DPP selector.  Non-winning tournament endpoints never
+        # enter acquisition and are accounted as screened internal generation.
+        forest_checkpoints, forest_stats = self._refinement_forest_endpoints(elites)
+        forest_generated = int(forest_stats.get("raw_endpoints", 0))
+        forest_screened = max(0, forest_generated - len(forest_checkpoints))
+        st["screened_out"] += forest_screened
+        st["forest_generated"] = forest_generated
+        st["forest_screened"] = forest_screened
+        before_forest = {
+            "raw": int(st["raw"]),
+            "invalid": int(st["invalid"]),
+            "previously_seen": int(st["previously_seen"]),
+            "within_batch": int(st["within_batch"]),
+        }
+        forest_pool_added = 0
+        for smi, source in forest_checkpoints:
+            if offer(smi, source, False, 1.0):
+                forest_pool_added += 1
+        st["forest_raw"] = int(st["raw"]) - before_forest["raw"]
+        st["forest_invalid"] = int(st["invalid"]) - before_forest["invalid"]
+        st["forest_seen"] = (
+            int(st["previously_seen"]) - before_forest["previously_seen"]
+        )
+        st["forest_duplicate"] = (
+            int(st["within_batch"]) - before_forest["within_batch"]
+        )
+        st["forest_pool"] = int(forest_pool_added)
+        st["forest_depths"] = int(forest_stats.get("depths_completed", 0))
+        st["forest_pseudo_queries"] = int(forest_stats.get("pseudo_queries", 0))
+        st["forest_checkpoints"] = int(
+            forest_stats.get("checkpoint_representatives", 0)
+        )
+
         selected = self.prescreen(pool)
         emitted = [pool[index] for index in selected]
         selected_sources = [pool_sources[index] for index in selected]
@@ -2402,6 +2753,9 @@ class Optimizer:
         )
         sibling_selected = sum(
             count for src, count in sources.items() if src.startswith("sibling_")
+        )
+        forest_selected = sum(
+            count for src, count in sources.items() if src.startswith("forest_")
         )
         bucket_sum = (st["invalid"] + st["within_batch"] + st["previously_seen"]
                       + st["prescreened_out"] + len(emitted))
@@ -2426,14 +2780,23 @@ class Optimizer:
         for key in sibling_fields:
             self.cum[key] += int(st[key])
         self.cum["sibling_selected"] += int(sibling_selected)
+        forest_fields = (
+            "forest_generated", "forest_screened", "forest_raw",
+            "forest_invalid", "forest_seen", "forest_duplicate", "forest_pool",
+            "forest_depths", "forest_pseudo_queries", "forest_checkpoints",
+        )
+        for key in forest_fields:
+            self.cum[key] += int(st[key])
+        self.cum["forest_selected"] += int(forest_selected)
         self.batch_index += 1
         # Keep the parent's adaptive flow-noise signal protected as well.  Local
         # collisions among appended siblings should not silently retune the next
         # uniform-source pass; only their oracle labels may influence later flow.
-        baseline_raw = st["raw"] - st["sibling_raw"]
+        baseline_raw = st["raw"] - st["sibling_raw"] - st["forest_raw"]
         baseline_duplicates = (
-            st["previously_seen"] - st["sibling_seen"]
+            st["previously_seen"] - st["sibling_seen"] - st["forest_seen"]
             + st["within_batch"] - st["sibling_duplicate"]
+            - st["forest_duplicate"]
         )
         self.dup_rate = baseline_duplicates / max(1, baseline_raw)
         self.optimizer_seconds += time.monotonic() - t_begin
@@ -2478,6 +2841,31 @@ class Optimizer:
                 st["sibling_enumerated"]
                 == st["sibling_raw"] + st["sibling_screened"]
             ),
+            "refinement_forest": forest_stats,
+            "forest_generated": int(st["forest_generated"]),
+            "forest_screened": int(st["forest_screened"]),
+            "forest_raw": int(st["forest_raw"]),
+            "forest_invalid": int(st["forest_invalid"]),
+            "forest_seen": int(st["forest_seen"]),
+            "forest_duplicate": int(st["forest_duplicate"]),
+            "forest_pool": int(st["forest_pool"]),
+            "forest_selected": int(forest_selected),
+            "forest_sources": {
+                key: int(value) for key, value in sorted(sources.items())
+                if key.startswith("forest_")
+            },
+            "forest_generation_invariant_ok": bool(
+                st["forest_generated"]
+                == st["forest_screened"] + st["forest_raw"]
+            ),
+            "forest_funnel_invariant_ok": bool(
+                st["forest_raw"]
+                == st["forest_invalid"] + st["forest_seen"]
+                + st["forest_duplicate"] + st["forest_pool"]
+            ),
+            "cumulative_forest": {
+                key: int(self.cum[key]) for key in forest_fields
+            } | {"forest_selected": int(self.cum["forest_selected"])},
             "invariant_ok": bool(bucket_sum == st["raw"]),
             "prescreen_pool": int(len(pool)),
             "pool_sources": {k: int(v) for k, v in sorted(all_sources.items())},
