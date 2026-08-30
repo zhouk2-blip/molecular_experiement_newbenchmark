@@ -26,19 +26,18 @@ Method (InVirtuoGen family, arXiv:2509.26405 / github.com/invirtuolabs/InVirtuoG
   already-scored elite back to flow time ``t`` and then re-refining ALL token
   positions simultaneously.  ``t`` is the continuous, scale-free
   exploration-radius dial (small ``t`` -> de novo, large ``t`` -> tight analog);
-  it replaces every absolute score threshold.  A second proposal channel is
-  TOPOLOGY-AWARE core-constrained conditioning: the clamp is a *connected*
-  subgraph of the labeled top scorers -- the maximum common substructure of the
-  distinguished elites when at least two of them exist, otherwise a random
-  connected block of the single distinguished molecule's BRICS fragment graph --
-  and the donor is re-fragmented so that NO bond internal to that core is ever
-  broken, so the whole core (including the small connector fragments that a
-  size-filtered fragment selection would discard) is clamped as one unit while
-  the decorations around it are partially re-noised and re-refined.  Each such
-  candidate is verified against the core substructure derived from the same
-  labeled observations before it enters the batch, and candidates that lost the
-  core are deferred rather than discarded.  A third channel draws
-  unconditionally from the prior with corpus length diversity.
+  it replaces every absolute score threshold.  Labeled molecules are also
+  decomposed at each single BRICS cut.  Pairs with the same retained scaffold
+  define directed, oracle-ranked fragment transitions from the lower-ranked to
+  the higher-ranked attachment neighbourhood.  The resulting task-local graph
+  is replayed on every context-compatible labeled donor and composes matching
+  edges into multi-step edit paths.  During replay the donor's exact retained
+  scaffold and attachment token are clamped, while the uniform-source flow uses
+  the credited terminal neighbourhood only as a revisable endpoint and
+  regenerates every other token in that neighbourhood.  Before the graph has
+  evidence, the original topology-aware common-substructure/connected-block
+  clamp supplies the constrained channel.  A third channel draws unconditionally
+  from the prior with corpus length diversity.
 * Feedback .......... after every accepted batch the flow denoiser is fine-tuned
   with scale-free quantile-rank advantages (no raw score magnitude, no absolute
   epsilon) plus an unlabeled-corpus anchor term that keeps the generator on the
@@ -129,6 +128,12 @@ MCS_MIN_ATOMS = 3
 CORE_FRAC_LO = 0.40             # connected-block clamp: heavy-atom fraction held
 CORE_FRAC_HI = 0.85
 CORE_MAX_FRAC = 0.85            # never clamp (almost) the whole donor
+MMP_MIN_CORE_ATOMS = 6          # retained side of a one-BRICS-bond matched pair
+MMP_MAX_NEIGHBOR_ATOMS = 18     # local edit rather than a scaffold replacement
+MMP_MAX_CUTS = 16               # bounded deterministic decompositions per molecule
+MMP_MAX_PATH_DEPTH = 3          # compose compatible learned edits before replay
+MMP_OUTGOING_BRANCHES = 2       # retain competing beneficial transitions per state
+MMP_PLAN_POOL = 72              # bounded ranked replay portfolio per oracle round
 MAX_DEFERRED = 64
 MAX_PRIMARY_PASSES = 6
 MAX_FALLBACK_PASSES = 4
@@ -754,6 +759,133 @@ def label_dummies(generic: str, labels: Sequence[int]) -> Optional[str]:
     return out
 
 
+class MatchedCut:
+    """One oriented single-BRICS-cut view of a labeled molecule.
+
+    The larger side is the retained scaffold and the smaller side is the edit
+    neighbourhood.  ``core_key`` includes the attachment position, whereas the
+    two local contexts retain BRICS/atom typing needed to transfer an edit to a
+    different but chemically compatible scaffold.
+    """
+
+    __slots__ = (
+        "core_key", "neighborhood_key", "core_fragment",
+        "neighborhood_fragment", "core_context", "tail_context", "query",
+        "core_atoms", "neighborhood_atoms",
+    )
+
+    def __init__(self, core_key: str, neighborhood_key: str,
+                 core_fragment: str, neighborhood_fragment: str,
+                 core_context: Tuple[Any, ...], tail_context: Tuple[Any, ...],
+                 query, core_atoms: int, neighborhood_atoms: int):
+        self.core_key = core_key
+        self.neighborhood_key = neighborhood_key
+        self.core_fragment = core_fragment
+        self.neighborhood_fragment = neighborhood_fragment
+        self.core_context = core_context
+        self.tail_context = tail_context
+        self.query = query
+        self.core_atoms = int(core_atoms)
+        self.neighborhood_atoms = int(neighborhood_atoms)
+
+    def state(self) -> Tuple[Any, ...]:
+        return (self.core_context, self.tail_context, self.neighborhood_key)
+
+
+def _attachment_context(mol, atom_index: int, brics_type: Any, bond
+                        ) -> Tuple[Any, ...]:
+    """Task-independent local compatibility signature at one broken bond end."""
+    atom = mol.GetAtomWithIdx(int(atom_index))
+    return (
+        str(brics_type),
+        int(atom.GetAtomicNum()),
+        int(atom.GetIsAromatic()),
+        int(atom.GetFormalCharge()),
+        str(atom.GetHybridization()),
+        str(bond.GetBondType()),
+    )
+
+
+def matched_fragment_cuts(smiles: str) -> List[MatchedCut]:
+    """Enumerate deterministic local edit views for matched-pair discovery.
+
+    Every view cuts exactly one BRICS bond.  This makes equality of
+    ``core_key`` a strong statement: two oracle-labeled molecules retain the
+    same scaffold and differ only in the attachment neighbourhood represented
+    by the other side.  No corpus row or oracle information enters here.
+    """
+    mol = Chem.MolFromSmiles(smiles)
+    if mol is None:
+        return []
+    n_orig = mol.GetNumAtoms()
+    output: List[MatchedCut] = []
+    used: set = set()
+    for spec in brics_bonds(mol)[:MMP_MAX_CUTS]:
+        try:
+            broken = _break_bonds(mol, [spec])
+            groups = Chem.GetMolFrags(broken)
+            pieces = Chem.GetMolFrags(broken, asMols=True, sanitizeFrags=True)
+        except Exception:
+            continue
+        if len(groups) != 2 or len(pieces) != 2:
+            continue
+        sides: List[Tuple[int, str, set, Any]] = []
+        try:
+            for group, piece in zip(groups, pieces):
+                own = {int(index) for index in group if int(index) < n_orig}
+                fragment = Chem.MolToSmiles(piece, canonical=True,
+                                            isomericSmiles=True)
+                sides.append((len(own), fragment, own, piece))
+        except Exception:
+            continue
+        # The lexicographic tiebreak makes symmetric cuts seed-stable.
+        sides.sort(key=lambda value: (-value[0], value[1]))
+        core_side, tail_side = sides[0], sides[1]
+        core_n, core_fragment, core_atoms, _core_piece = core_side
+        tail_n, tail_fragment, tail_atoms, _tail_piece = tail_side
+        if core_n < MMP_MIN_CORE_ATOMS or tail_n < 1 \
+                or tail_n > MMP_MAX_NEIGHBOR_ATOMS:
+            continue
+        if len(DUMMY_RE.findall(core_fragment)) != 1 \
+                or len(DUMMY_RE.findall(tail_fragment)) != 1:
+            continue
+        core_key = strip_labels(core_fragment)
+        tail_key = strip_labels(tail_fragment)
+        if core_key is None or tail_key is None:
+            continue
+        try:
+            (left, right), labels = spec
+            bond = mol.GetBondBetweenAtoms(int(left), int(right))
+            if bond is None:
+                continue
+            if int(left) in core_atoms:
+                core_index, tail_index = int(left), int(right)
+                core_type, tail_type = labels[0], labels[1]
+            else:
+                core_index, tail_index = int(right), int(left)
+                core_type, tail_type = labels[1], labels[0]
+            core_context = _attachment_context(mol, core_index, core_type, bond)
+            tail_context = _attachment_context(mol, tail_index, tail_type, bond)
+            query = core_query(mol, core_atoms)
+        except Exception:
+            continue
+        if query is None:
+            continue
+        identity = (core_key, tail_key, core_context, tail_context)
+        if identity in used:
+            continue
+        used.add(identity)
+        output.append(MatchedCut(
+            core_key, tail_key, core_fragment, tail_fragment,
+            core_context, tail_context, query, core_n, tail_n,
+        ))
+    output.sort(key=lambda cut: (
+        -cut.core_atoms, cut.core_key, cut.neighborhood_key,
+        cut.core_context, cut.tail_context,
+    ))
+    return output
+
+
 def recombine_fragments(pool1: Sequence[str], pool2: Sequence[str],
                         rng: random.Random) -> Optional[str]:
     """Attachment-typed recombination of two/three observed generic fragments."""
@@ -1161,13 +1293,14 @@ def run_prepare(args) -> int:
 
 
 class Observation:
-    __slots__ = ("smiles", "score", "encodings", "frag_keys")
+    __slots__ = ("smiles", "score", "encodings", "frag_keys", "matched_cuts")
 
     def __init__(self, smiles: str, score: float):
         self.smiles = smiles
         self.score = score
         self.encodings: List[List[int]] = []
         self.frag_keys: List[Tuple[str, int, int]] = []
+        self.matched_cuts: List[MatchedCut] = []
 
 
 class Optimizer:
@@ -1273,6 +1406,19 @@ class Optimizer:
         self.block_cache: Dict[str, Any] = {}
         self._mcs_key: Tuple[str, ...] = ()
         self._mcs_query = None
+        # Oracle-ranked matched-fragment transition graph.  The core index joins
+        # only task-local labeled pairs with an exactly shared one-cut scaffold;
+        # edges aggregate the transferable lower-rank -> higher-rank edit.
+        self.mmp_core_index: Dict[str, List[Tuple[Observation, MatchedCut]]] = {}
+        self.transition_edges: Dict[Tuple[Any, ...], Dict[str, Any]] = {}
+        self.transition_revision = 0
+        self.transition_usage: collections.Counter = collections.Counter()
+        self._transition_plan_cache_key: Optional[Tuple[Any, ...]] = None
+        self._transition_plan_cache: List[Dict[str, Any]] = []
+        self.transition_last_stats: Dict[str, Any] = {
+            "nodes": 0, "edges": 0, "evidence": 0,
+            "plans": 0, "max_path_depth": 0,
+        }
         self.cum: collections.Counter = collections.Counter()
         self.batch_index = 0
         self.dup_rate = 0.0
@@ -1309,6 +1455,7 @@ class Optimizer:
         frags = fragment_smiles(smiles, det)
         if frags:
             obs.frag_keys = frags
+        obs.matched_cuts = matched_fragment_cuts(smiles)
         if self.vocab is not None:
             for k in range(N_AUG):
                 aug = random.Random(self.seed * 7919 + k * 104729 + stable)
@@ -1318,6 +1465,7 @@ class Optimizer:
         self.observations.append(obs)
         self.by_smiles[smiles] = obs
         self.seen.add(smiles)
+        self._register_matched_observation(obs)
         return obs
 
     def scores(self) -> List[float]:
@@ -1365,6 +1513,258 @@ class Optimizer:
         if frag not in self.generic_cache:
             self.generic_cache[frag] = strip_labels(frag)
         return self.generic_cache[frag]
+
+    # -- oracle-ranked matched-fragment transition graph -----------------
+
+    def _register_matched_observation(self, obs: Observation) -> None:
+        """Join a new label to exact-core matched pairs and orient useful edits.
+
+        Edges are directed only by observed score order.  Their eventual
+        priority is recomputed from task-local score ranks, so score scale and
+        task identity never enter the planner.
+        """
+        changed = False
+        for cut in obs.matched_cuts:
+            prior = self.mmp_core_index.get(cut.core_key, [])
+            for other, other_cut in prior:
+                if other.smiles == obs.smiles or other.score == obs.score:
+                    continue
+                if other_cut.neighborhood_key == cut.neighborhood_key:
+                    continue
+                # The dummy position is already part of core_key.  Matching the
+                # typed core end makes the learned edit safely transferable to a
+                # different retained scaffold with the same local chemistry.
+                if other_cut.core_context != cut.core_context:
+                    continue
+                if obs.score > other.score:
+                    low_obs, low_cut = other, other_cut
+                    high_obs, high_cut = obs, cut
+                else:
+                    low_obs, low_cut = obs, cut
+                    high_obs, high_cut = other, other_cut
+                source_state = low_cut.state()
+                target_state = high_cut.state()
+                if source_state == target_state:
+                    continue
+                edge_key = (source_state, target_state)
+                edge = self.transition_edges.get(edge_key)
+                if edge is None:
+                    edge = {
+                        "key": edge_key,
+                        "source_state": source_state,
+                        "target_state": target_state,
+                        "target_fragment": high_cut.neighborhood_fragment,
+                        "evidence": {},
+                    }
+                    self.transition_edges[edge_key] = edge
+                evidence_key = (low_obs.smiles, high_obs.smiles, cut.core_key)
+                if evidence_key not in edge["evidence"]:
+                    edge["evidence"][evidence_key] = {
+                        "low_score": float(low_obs.score),
+                        "high_score": float(high_obs.score),
+                        "low_smiles": low_obs.smiles,
+                        "high_smiles": high_obs.smiles,
+                        "core_key": cut.core_key,
+                    }
+                    changed = True
+            self.mmp_core_index.setdefault(cut.core_key, []).append((obs, cut))
+
+        # A cut with no partner today can acquire one after the next batch, so
+        # adding any decomposable observation invalidates the replay cache.
+        if obs.matched_cuts:
+            self.transition_revision += 1
+            self._transition_plan_cache_key = None
+        if changed:
+            self.cum["transition_evidence_discovered"] = sum(
+                len(edge["evidence"]) for edge in self.transition_edges.values()
+            )
+
+    def _ranked_transition_edges(self) -> List[Dict[str, Any]]:
+        """Return directed edits ordered by oracle rank, gain, then support."""
+        if not self.transition_edges or not self.observations:
+            return []
+        counts = collections.Counter(self.scores())
+        quantile: Dict[float, float] = {}
+        below = 0
+        total = max(1, len(self.observations))
+        for score in sorted(counts):
+            quantile[score] = (below + 0.5 * counts[score]) / total
+            below += counts[score]
+
+        ranked: List[Dict[str, Any]] = []
+        for edge in self.transition_edges.values():
+            gains: List[float] = []
+            targets: List[float] = []
+            for evidence in edge["evidence"].values():
+                low = quantile.get(evidence["low_score"], 0.0)
+                high = quantile.get(evidence["high_score"], 0.0)
+                if high > low:
+                    gains.append(high - low)
+                    targets.append(high)
+            if not gains:
+                continue
+            item = dict(edge)
+            item["max_target_rank"] = max(targets)
+            item["max_rank_gain"] = max(gains)
+            item["mean_rank_gain"] = sum(gains) / len(gains)
+            item["support"] = len(gains)
+            ranked.append(item)
+        ranked.sort(key=lambda edge: (
+            -edge["max_target_rank"],
+            -edge["max_rank_gain"],
+            -edge["mean_rank_gain"],
+            -edge["support"],
+            repr(edge["key"]),
+        ))
+        for position, edge in enumerate(ranked, 1):
+            edge["oracle_rank"] = position
+        return ranked
+
+    def transition_plans(self) -> List[Dict[str, Any]]:
+        """Compose ranked compatible edges and bind them to retained scaffolds."""
+        if self.vocab is None:
+            return []
+        cache_key = (self.transition_revision, len(self.observations))
+        if cache_key == self._transition_plan_cache_key:
+            return self._transition_plan_cache
+
+        edges = self._ranked_transition_edges()
+        outgoing: Dict[Tuple[Any, ...], List[Dict[str, Any]]] = {}
+        nodes: set = set()
+        for edge in edges:
+            outgoing.setdefault(edge["source_state"], []).append(edge)
+            nodes.add(edge["source_state"])
+            nodes.add(edge["target_state"])
+        for values in outgoing.values():
+            values.sort(key=lambda edge: edge["oracle_rank"])
+
+        raw_plans: List[Dict[str, Any]] = []
+        donors = sorted(self.observations,
+                        key=lambda observation: (-observation.score,
+                                                 observation.smiles))
+        for donor_rank, donor in enumerate(donors, 1):
+            for cut in donor.matched_cuts:
+                start = cut.state()
+                if start not in outgoing:
+                    continue
+                prompt_tokens = TOKEN_RE.findall(cut.core_fragment) + [SEP]
+                prompt = self.vocab.encode(prompt_tokens)
+                if prompt is None:
+                    continue
+                frontier: List[Tuple[Tuple[Any, ...], List[Dict[str, Any]], set]] = [
+                    (start, [], {start})
+                ]
+                for _depth in range(MMP_MAX_PATH_DEPTH):
+                    next_frontier = []
+                    for state, path, visited in frontier:
+                        for edge in outgoing.get(state, [])[:MMP_OUTGOING_BRANCHES]:
+                            target_state = edge["target_state"]
+                            if target_state in visited:
+                                continue
+                            next_path = path + [edge]
+                            tail_tokens = TOKEN_RE.findall(edge["target_fragment"])
+                            tail = self.vocab.encode(tail_tokens)
+                            if tail is not None and len(prompt) + len(tail) <= self.block:
+                                ranks = tuple(value["oracle_rank"] for value in next_path)
+                                plan_key = (
+                                    donor.smiles, cut.core_key,
+                                    tuple(value["key"] for value in next_path),
+                                )
+                                raw_plans.append({
+                                    "plan_key": plan_key,
+                                    "prompt": prompt,
+                                    "tail": tail,
+                                    "query": cut.query,
+                                    "donor": donor.smiles,
+                                    "core_key": cut.core_key,
+                                    "donor_rank": donor_rank,
+                                    "depth": len(next_path),
+                                    "edge_ranks": ranks,
+                                    "terminal_state": target_state,
+                                })
+                            next_frontier.append((
+                                target_state, next_path, visited | {target_state}
+                            ))
+                    frontier = next_frontier
+                    if not frontier:
+                        break
+
+        # Multiple paths can reach the same terminal edit on one donor.  Keep the
+        # strongest oracle-ranked explanation so repeated generation is spent on
+        # distinct retained-scaffold/edit outcomes.
+        best: Dict[Tuple[Any, ...], Dict[str, Any]] = {}
+        for plan in raw_plans:
+            identity = (plan["donor"], plan["core_key"],
+                        plan["terminal_state"])
+            ordering = (
+                max(plan["edge_ranks"]), sum(plan["edge_ranks"]),
+                plan["donor_rank"], -plan["depth"], repr(plan["plan_key"]),
+            )
+            current = best.get(identity)
+            if current is None or ordering < current["ordering"]:
+                plan["ordering"] = ordering
+                best[identity] = plan
+        by_depth: Dict[int, List[Dict[str, Any]]] = {}
+        for plan in best.values():
+            by_depth.setdefault(plan["depth"], []).append(plan)
+        for values in by_depth.values():
+            values.sort(key=lambda plan: plan["ordering"])
+
+        # Interleave path depths so composed edits remain an active causal route
+        # instead of being crowded out by the much more numerous one-edge plans.
+        plans: List[Dict[str, Any]] = []
+        depth_order = list(range(1, MMP_MAX_PATH_DEPTH + 1))
+        while len(plans) < MMP_PLAN_POOL:
+            appended = False
+            for depth in depth_order:
+                bucket = by_depth.get(depth, [])
+                if bucket:
+                    plan = bucket.pop(0)
+                    plan["portfolio_rank"] = len(plans) + 1
+                    plan.pop("ordering", None)
+                    plans.append(plan)
+                    appended = True
+                    if len(plans) >= MMP_PLAN_POOL:
+                        break
+            if not appended:
+                break
+
+        self._transition_plan_cache_key = cache_key
+        self._transition_plan_cache = plans
+        self.transition_last_stats = {
+            "nodes": int(len(nodes)),
+            "edges": int(len(edges)),
+            "evidence": int(sum(len(edge["evidence"]) for edge in edges)),
+            "plans": int(len(plans)),
+            "max_path_depth": int(max((plan["depth"] for plan in plans), default=0)),
+        }
+        return plans
+
+    def next_transition_spec(self, plans: List[Dict[str, Any]],
+                             lo: float, hi: float) -> Optional[Dict[str, Any]]:
+        """Replay the least-used highest-ranked plan as a revisable flow path."""
+        if not plans:
+            return None
+        plan = min(plans, key=lambda value: (
+            self.transition_usage[value["plan_key"]], value["portfolio_rank"]
+        ))
+        self.transition_usage[plan["plan_key"]] += 1
+        prompt = plan["prompt"]
+        tail = plan["tail"]
+        room = len(prompt) + len(tail) + self.rng.randint(-2, 8)
+        length = min(self.block, max(room, len(prompt) + len(tail)))
+        return {
+            "length": length,
+            "prompt": prompt,
+            "tail_data": tail,
+            "tail_keep": lo + (hi - lo) * self.rng.random(),
+            "lock_tail_connectors": True,
+            "source": "transition",
+            "core_query": plan["query"],
+            "core_kind": "matched_transition",
+            "transition_depth": int(plan["depth"]),
+            "transition_edge_rank": int(min(plan["edge_ranks"])),
+        }
 
     def fingerprint(self, smiles: str):
         if smiles in self.fp_cache:
@@ -1975,6 +2375,28 @@ class Optimizer:
                         keep = self.np_rng.random(m) < float(spec.get("tail_keep", 0.5))
                         xn[i, p:p + m] = np.where(keep, seg, xn[i, p:p + m])
                         n_data += int(keep.sum())
+                        if spec.get("lock_tail_connectors"):
+                            # The credited neighbourhood remains fully revisable
+                            # except for its attachment grammar.  Locking dummy
+                            # labels/separators preserves compatibility with the
+                            # retained scaffold without turning replay into a
+                            # deterministic fragment graft.
+                            structural = np.asarray([
+                                self.vocab.itos[int(token)] == SEP
+                                or DUMMY_RE.fullmatch(
+                                    self.vocab.itos[int(token)]
+                                ) is not None
+                                for token in seg
+                            ], dtype=bool)
+                            if structural.any():
+                                xn[i, p:p + m] = np.where(
+                                    structural, seg, xn[i, p:p + m]
+                                )
+                                initn[i, p:p + m] = np.where(
+                                    structural, seg, initn[i, p:p + m]
+                                )
+                                clampn[i, p:p + m] |= structural
+                                n_data += int(np.logical_and(structural, ~keep).sum())
             tstartn[i] = min(0.92, n_data / float(length))
 
         xn = np.where(maskn, xn, PAD_ID)
@@ -2113,10 +2535,17 @@ class Optimizer:
 
     # -- proposal construction --------------------------------------------
 
-    def mixture(self, regime: str, has_core: bool) -> Dict[str, float]:
+    def mixture(self, regime: str, has_core: bool,
+                has_transition: bool) -> Dict[str, float]:
         if regime == "blind":
             return {"prior": 1.0}
-        if self.degenerate_last:
+        if has_transition and self.degenerate_last:
+            base = {"prior": 0.50, "transition": 0.35, "renoise": 0.15}
+        elif has_transition and regime == "gated":
+            base = {"transition": 0.60, "renoise": 0.30, "prior": 0.10}
+        elif has_transition:
+            base = {"transition": 0.50, "renoise": 0.35, "prior": 0.15}
+        elif self.degenerate_last:
             base = {"prior": 0.6, "constrained": 0.25, "renoise": 0.15}
         elif regime == "gated":
             base = {"constrained": 0.55, "renoise": 0.35, "prior": 0.10}
@@ -2136,7 +2565,8 @@ class Optimizer:
             for i in range(n):
                 specs.append({"length": int(lengths[i]), "source": "prior"})
             return specs
-        weights = self.mixture(regime, has_core)
+        transition_plans = self.transition_plans()
+        weights = self.mixture(regime, has_core, bool(transition_plans))
         keys = list(weights.keys())
         probs = [weights[k] for k in keys]
         for i in range(n):
@@ -2144,6 +2574,14 @@ class Optimizer:
             if source == "prior":
                 specs.append({"length": int(lengths[i]), "source": "prior"})
                 continue
+            if source == "transition":
+                transition_spec = self.next_transition_spec(
+                    transition_plans, lo, hi
+                )
+                if transition_spec is not None:
+                    specs.append(transition_spec)
+                    continue
+                source = "constrained"
             if source == "constrained":
                 con = self.core_constraint(elites)
                 if con is not None:
@@ -2260,6 +2698,8 @@ class Optimizer:
                 query = None if fallback else spec.get("core_query")
                 if query is not None and smi is not None and not self.core_ok(smi, query):
                     st["core_rejected"] += 1
+                    if spec.get("source") == "transition":
+                        st["transition_rejected"] += 1
                     if len(deferred) < MAX_DEFERRED:
                         deferred.append((smi, list(branches), dict(spec)))
                     else:
@@ -2269,6 +2709,8 @@ class Optimizer:
                 if query is not None and smi is not None:
                     st["core_kept"] += 1
                     kinds[spec.get("core_kind", "core")] += 1
+                    if spec.get("source") == "transition":
+                        st["transition_kept"] += 1
                 source = "fallback" if fallback else spec["source"]
                 accepted = offer(smi, source, fallback,
                                  CORE_SIM_CAP if query is not None else cap)
@@ -2291,6 +2733,10 @@ class Optimizer:
             specs = self.make_specs(self.pool_size(), regime, elites, has_core,
                                     force_prior)
             st["core_specs"] += sum(1 for s in specs if s.get("core_query") is not None)
+            transition_specs = [s for s in specs if s.get("source") == "transition"]
+            st["transition_specs"] += len(transition_specs)
+            for spec in transition_specs:
+                st["transition_depth_%d" % int(spec.get("transition_depth", 1))] += 1
             rows, terminal_siblings = self.generate(
                 specs, noise=1.0 if force_prior else noise, temperature=1.0
             )
@@ -2403,6 +2849,13 @@ class Optimizer:
         sibling_selected = sum(
             count for src, count in sources.items() if src.startswith("sibling_")
         )
+        transition_selected = int(
+            sources.get("transition", 0) + sources.get("sibling_transition", 0)
+        )
+        transition_pool = int(
+            all_sources.get("transition", 0)
+            + all_sources.get("sibling_transition", 0)
+        )
         bucket_sum = (st["invalid"] + st["within_batch"] + st["previously_seen"]
                       + st["prescreened_out"] + len(emitted))
         record = {
@@ -2426,6 +2879,13 @@ class Optimizer:
         for key in sibling_fields:
             self.cum[key] += int(st[key])
         self.cum["sibling_selected"] += int(sibling_selected)
+        transition_fields = (
+            "transition_specs", "transition_kept", "transition_rejected",
+        )
+        for key in transition_fields:
+            self.cum[key] += int(st[key])
+        self.cum["transition_pool"] += transition_pool
+        self.cum["transition_selected"] += transition_selected
         self.batch_index += 1
         # Keep the parent's adaptive flow-noise signal protected as well.  Local
         # collisions among appended siblings should not silently retune the next
@@ -2451,6 +2911,25 @@ class Optimizer:
             "core_rejected": int(st["core_rejected"]),
             "core_deferred_used": int(deferred_used),
             "core_kinds": {k: int(v) for k, v in sorted(kinds.items())},
+            "transition_graph": dict(self.transition_last_stats),
+            "transition_specs": int(st["transition_specs"]),
+            "transition_kept": int(st["transition_kept"]),
+            "transition_rejected": int(st["transition_rejected"]),
+            "transition_pool": transition_pool,
+            "transition_selected": transition_selected,
+            "transition_path_depths": {
+                str(depth): int(st["transition_depth_%d" % depth])
+                for depth in range(1, MMP_MAX_PATH_DEPTH + 1)
+            },
+            "cumulative_transitions": {
+                key: int(self.cum[key]) for key in transition_fields
+            } | {
+                "transition_pool": int(self.cum["transition_pool"]),
+                "transition_selected": int(self.cum["transition_selected"]),
+                "evidence_discovered": int(
+                    self.cum["transition_evidence_discovered"]
+                ),
+            },
             "mcs_available": bool(self._mcs_query is not None),
             "n_elites": len(elites),
             "degenerate_previous": bool(self.degenerate_last),
