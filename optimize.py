@@ -39,13 +39,16 @@ Method (InVirtuoGen family, arXiv:2509.26405 / github.com/invirtuolabs/InVirtuoG
   labeled observations before it enters the batch, and candidates that lost the
   core are deferred rather than discarded.  A third channel draws
   unconditionally from the prior with corpus length diversity.
-* Feedback .......... after every accepted batch the flow denoiser is fine-tuned
-  with scale-free quantile-rank advantages (no raw score magnitude, no absolute
-  epsilon) plus an unlabeled-corpus anchor term that keeps the generator on the
-  drug-like manifold.  A tie-fraction guard zeroes the advantage of every label
-  that is bit-identical to the modal label of a tie-saturated batch and, when
-  the history carries no above-modal molecule at all, reverts sampling to
-  prior-plus-length-diversity.
+* Feedback .......... every emitted flow endpoint retains the sampled
+  uniform-flow states, actions, old-policy probabilities, and refinement parent.
+  After its oracle label arrives, the denoiser receives a clipped policy update
+  from the candidate's scale-free rank change relative to that parent.  Both
+  positive and negative advantages are retained, so improving edits are
+  reinforced while harmful edits are suppressed.  A KL term on noised unlabeled
+  corpus sequences anchors the updated policy to a frozen copy of the pretrained
+  flow rather than imitating whole elite endpoints.  A tie-fraction guard zeroes
+  bit-identical modal labels and, when the history carries no above-modal molecule
+  at all, reverts sampling to prior-plus-length-diversity.
 * Acquisition ....... every accepted batch also updates predictive-likelihood
   weights over complementary Tanimoto-kernel Gaussian processes (ECFP, FCFP,
   path, atom-pair, torsion, and MACCS views).  The next round decodes a broad
@@ -86,6 +89,7 @@ from __future__ import annotations
 
 import argparse
 import collections
+import copy
 import hashlib
 import json
 import math
@@ -135,6 +139,11 @@ MAX_FALLBACK_PASSES = 4
 MAX_RECOMBINATIONS = 400
 PRESCREEN_POOL = 64             # broad flow pool ranked before ten oracle calls
 SIBLINGS_PER_STATE = 2          # bounded alternative terminal branches per endpoint
+PPO_CLIP = 0.20                 # clipped parent-relative trajectory likelihood ratio
+PPO_EPOCHS = 6                  # repeated passes over the newly labeled trajectories
+PPO_TRANSITIONS = 6             # sampled flow transitions per emitted trajectory/epoch
+PPO_ANCHOR_ROWS = 16            # free corpus states used by the frozen-policy anchor
+PPO_ANCHOR_KL = 0.35            # preserve the pretrained drug-like flow manifold
 GP_NOISE = 0.10                 # observation variance in standardized-score space
 GP_JITTER = 1e-6
 GP_FINGERPRINTS = ("ecfp", "fcfp", "rdk", "atom_pair", "torsion", "maccs")
@@ -1190,6 +1199,7 @@ class Optimizer:
         self.dev = None
         self.opt = None
         self.anchor = None
+        self.reference_model = None
 
         cfg: Optional[Dict[str, Any]] = None
         try:
@@ -1237,6 +1247,15 @@ class Optimizer:
                 model.load_state_dict(state)
                 model.eval()
                 self.model = model
+                # The corpus anchor is a policy-space constraint, not another
+                # positive-label reconstruction target.  deepcopy preserves the
+                # exact pretrained distribution without consuming a second RNG
+                # initialization stream; this reference is never optimized.
+                reference_model = copy.deepcopy(model)
+                reference_model.eval()
+                for parameter in reference_model.parameters():
+                    parameter.requires_grad_(False)
+                self.reference_model = reference_model
                 self.opt = self.torch.optim.AdamW(model.parameters(), lr=1e-4,
                                                   betas=(0.9, 0.98), weight_decay=0.0)
                 anchor = np.load(os.path.join(artifact_dir, "anchor.npy"))
@@ -1245,6 +1264,7 @@ class Optimizer:
                 self.model = None
                 self.opt = None
                 self.anchor = None
+                self.reference_model = None
                 log("run: flow model unavailable (%r); fragment recombination only" % (exc,))
 
         self.observations: List[Observation] = []
@@ -1277,6 +1297,9 @@ class Optimizer:
         self.batch_index = 0
         self.dup_rate = 0.0
         self.optimizer_seconds = 0.0
+        # Populated only for the ten molecules actually sent to the oracle.  The
+        # broad prescreen pool and rejected local candidates release their traces.
+        self.pending_trajectories: Dict[str, Dict[str, Any]] = {}
 
     # -- budget helpers ----------------------------------------------------
 
@@ -1875,7 +1898,8 @@ class Optimizer:
         tail_tokens = fragments_to_tokens(others) if others else []
         tail = self.vocab.encode(tail_tokens) if tail_tokens else None
         return {"prompt": prompt, "tail": tail, "kind": kind,
-                "query": core_query(mol, core), "core_atoms": len(core)}
+                "query": core_query(mol, core), "core_atoms": len(core),
+                "parent_smiles": parent.smiles, "parent_score": parent.score}
 
     def core_ok(self, smiles: str, query) -> bool:
         """Does a candidate still carry the clamped core?"""
@@ -1922,15 +1946,15 @@ class Optimizer:
     # -- flow sampling -----------------------------------------------------
 
     def generate(self, specs: List[Dict[str, Any]], noise: float, temperature: float):
-        """Return baseline rows and aligned terminal siblings for one flow pass."""
+        """Return rows, terminal siblings, and their behavior-policy traces."""
         if self.model is None or self.vocab is None or not specs:
-            return np.zeros((0, 0), dtype=np.int64), []
+            return np.zeros((0, 0), dtype=np.int64), [], []
         try:
             return self._generate(specs, noise, temperature)
         except Exception as exc:            # pragma: no cover - degraded path
             log("run: flow sampling failed (%r); falling back to recombination" % (exc,))
             self.model = None
-            return np.zeros((0, 0), dtype=np.int64), []
+            return np.zeros((0, 0), dtype=np.int64), [], []
 
     def _generate(self, specs: List[Dict[str, Any]], noise: float, temperature: float):
         torch = self.torch
@@ -1991,52 +2015,111 @@ class Optimizer:
         use_amp = dev.type == "cuda"
         amp_dtype = torch.bfloat16 if use_amp else torch.float32
 
+        # Keep the actual categorical transition path.  Traces are transferred
+        # once per pass (rather than synchronizing CUDA on every step), and only
+        # traces belonging to the ten emitted molecules survive proposal assembly.
+        trajectory_states = []
+        trajectory_actions = []
+        trajectory_old_logp = []
+        trajectory_times = []
+        trajectory_coefs = []
+
         # no_grad (not inference_mode): the rotary cache is populated here and is
-        # reused by the fine-tuning forward, which needs ordinary autograd tensors.
+        # reused by the policy-update forward, which needs autograd tensors.
         terminal_logits = None
+        terminal_policy_mixed = None
         with torch.no_grad():
             for step in range(steps):
+                trajectory_states.append(x.detach().clone())
+                trajectory_times.append(t.detach().clone())
                 with torch.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
                     logits = self.model(x, t, token_mask)
-                logits = logits.float()
+                base_logits = logits.float()
                 if step == steps - 1:
                     # These are the generator's probabilities for counterfactual
                     # outcomes of the same final categorical update.  Capture them
                     # before incidental Gumbel noise so sibling ordering reflects
                     # the learned flow rather than a second source of randomness.
-                    terminal_logits = logits.detach()
-                if noise > 0:
-                    u = torch.rand(logits.shape, device=dev).clamp_(1e-9, 1.0 - 1e-7)
-                    gum = -torch.log(-torch.log(u))
-                    logits = logits + gum * noise * (1.0 - t)[:, None, None]
+                    terminal_logits = base_logits.detach()
+                policy_logits = base_logits
                 if temperature != 1.0:
-                    logits = logits / temperature
-                probs = torch.softmax(logits, dim=-1)
+                    policy_logits = policy_logits / temperature
+                policy_probs = torch.softmax(policy_logits, dim=-1)
+
+                # Gumbel perturbations provide exploration, while PPO likelihoods
+                # are measured under the underlying model policy.  Consequently
+                # the old/current likelihood ratio is exactly one before the first
+                # update and does not mistake incidental noise for a learned edit.
+                sample_logits = base_logits
+                if noise > 0:
+                    u = torch.rand(sample_logits.shape, device=dev).clamp_(1e-9, 1.0 - 1e-7)
+                    gum = -torch.log(-torch.log(u))
+                    sample_logits = (sample_logits
+                                     + gum * noise * (1.0 - t)[:, None, None])
+                if temperature != 1.0:
+                    sample_logits = sample_logits / temperature
+                probs = torch.softmax(sample_logits, dim=-1)
                 remain = (1.0 - t).clamp_min(1e-6)
                 h = torch.minimum(ETA * dt, remain)
                 coef = (h / remain).clamp(0.0, 1.0)[:, None, None]
                 onehot = F.one_hot(x, V).float()
                 mixed = (onehot + coef * (probs - onehot)).clamp_min(0.0)
+                policy_mixed = (onehot + coef * (policy_probs - onehot)).clamp_min(0.0)
                 new = torch.multinomial(mixed.view(-1, V), 1).view(b, width)
+                old_logp = torch.log(
+                    policy_mixed.gather(-1, new.unsqueeze(-1)).squeeze(-1)
+                    .clamp_min(1e-12)
+                )
                 x = torch.where(token_mask, new, x)
                 if clamp is not None:
                     x = torch.where(clamp, init, x)
+                trajectory_actions.append(x.detach().clone())
+                trajectory_old_logp.append(old_logp.detach())
+                trajectory_coefs.append(coef[:, 0, 0].detach().clone())
+                if step == steps - 1:
+                    terminal_policy_mixed = policy_mixed.detach()
                 t = t + dt
             x = torch.where(token_mask, x, torch.full_like(x, PAD_ID))
         rows = x.cpu().numpy()
+
+        state_rows = torch.stack(trajectory_states, dim=1).to(torch.uint8).cpu().numpy()
+        action_rows = torch.stack(trajectory_actions, dim=1).to(torch.uint8).cpu().numpy()
+        old_logp_rows = torch.stack(trajectory_old_logp, dim=1).float().cpu().numpy()
+        time_rows = torch.stack(trajectory_times, dim=1).float().cpu().numpy()
+        coef_rows = torch.stack(trajectory_coefs, dim=1).float().cpu().numpy()
+        traces: List[Dict[str, Any]] = []
+        for row_index, spec in enumerate(specs):
+            traces.append({
+                "states": state_rows[row_index],
+                "actions": action_rows[row_index],
+                "old_logp": old_logp_rows[row_index],
+                "times": time_rows[row_index],
+                "coefs": coef_rows[row_index],
+                "token_mask": maskn[row_index],
+                "mutable_mask": (maskn[row_index] & ~clampn[row_index]),
+                "temperature": float(temperature),
+                "source": spec.get("source", "flow"),
+                "parent_smiles": spec.get("parent_smiles"),
+                "parent_score": spec.get("parent_score"),
+            })
         if terminal_logits is None:
-            return rows, [[] for _ in range(len(rows))]
+            return rows, [[] for _ in range(len(rows))], traces
         try:
             logits_np = terminal_logits.cpu().numpy()
-            siblings = self._terminal_sibling_rows(rows, logits_np, clampn)
+            transition_np = terminal_policy_mixed.cpu().numpy() \
+                if terminal_policy_mixed is not None else None
+            siblings = self._terminal_sibling_rows(
+                rows, logits_np, clampn, transition_np
+            )
         except Exception as exc:             # baseline flow output stays protected
             log("run: terminal sibling enumeration failed (%r); using baseline pool" % (exc,))
             siblings = [[] for _ in range(len(rows))]
-        return rows, siblings
+        return rows, siblings, traces
 
     def _terminal_sibling_rows(self, rows: np.ndarray, logits: np.ndarray,
-                               immutable: Optional[np.ndarray] = None
-                               ) -> List[List[np.ndarray]]:
+                               immutable: Optional[np.ndarray] = None,
+                               transition_probs: Optional[np.ndarray] = None
+                               ) -> List[List[Tuple[np.ndarray, int, int, float]]]:
         """Enumerate bounded high-probability branches of final flow states.
 
         Each output differs from its protected baseline at one atom token.  The
@@ -2047,7 +2130,7 @@ class Optimizer:
         counterfactual terminal outcome of the existing uniform-source path; no
         oracle surrogate participates in this expansion.
         """
-        output: List[List[np.ndarray]] = []
+        output: List[List[Tuple[np.ndarray, int, int, float]]] = []
         if self.vocab is None or not self.sibling_ids_by_class:
             return [[] for _ in range(len(rows))]
         for row_index, row in enumerate(rows):
@@ -2103,11 +2186,17 @@ class Optimizer:
                     if len(selected) >= SIBLINGS_PER_STATE:
                         break
 
-            siblings: List[np.ndarray] = []
+            siblings: List[Tuple[np.ndarray, int, int, float]] = []
             for _score, _fragment, position, alternative in selected:
                 sibling = row.copy()
                 sibling[position] = alternative
-                siblings.append(sibling)
+                branch_logp = _score
+                if transition_probs is not None:
+                    branch_logp = math.log(max(
+                        1e-12,
+                        float(transition_probs[row_index, position, alternative]),
+                    ))
+                siblings.append((sibling, position, alternative, branch_logp))
             output.append(siblings)
         return output
 
@@ -2154,7 +2243,9 @@ class Optimizer:
                     spec: Dict[str, Any] = {"length": length, "prompt": prompt,
                                             "source": "constrained",
                                             "core_query": con["query"],
-                                            "core_kind": con["kind"]}
+                                            "core_kind": con["kind"],
+                                            "parent_smiles": con["parent_smiles"],
+                                            "parent_score": con["parent_score"]}
                     if tail:
                         spec["tail_data"] = tail
                         spec["tail_keep"] = lo + (hi - lo) * self.rng.random()
@@ -2166,7 +2257,8 @@ class Optimizer:
             jitter = self.rng.randint(-6, 6)
             length = max(12, min(self.block, len(ids) + jitter))
             specs.append({"length": length, "data": ids, "keep_t": t_keep,
-                          "source": "renoise"})
+                          "source": "renoise", "parent_smiles": parent.smiles,
+                          "parent_score": parent.score})
         return specs
 
     def prior_specs(self, n: int) -> List[Dict[str, Any]]:
@@ -2184,18 +2276,22 @@ class Optimizer:
         st: collections.Counter = collections.Counter()
         pool: List[str] = []
         pool_sources: List[str] = []
+        pool_traces: List[Optional[Dict[str, Any]]] = []
         pool_set: set = set()
         pool_fps: List[Any] = []
-        sibling_queue: List[Tuple[np.ndarray, Dict[str, Any], str]] = []
+        sibling_queue: List[Tuple[np.ndarray, Dict[str, Any], str,
+                                  Optional[Dict[str, Any]]]] = []
         kinds: collections.Counter = collections.Counter()
         # candidates from the constrained channel that lost the clamped core are
         # deferred, not thrown away: they enter the funnel only if the broad pool
         # cannot be filled with core-preserving proposals.
-        deferred: List[Tuple[str, List[np.ndarray], Dict[str, Any]]] = []
+        deferred: List[Tuple[str, List[Any], Dict[str, Any],
+                             Optional[Dict[str, Any]]]] = []
         deferred_used = 0
 
         def offer(smi: Optional[str], source: str, fallback: bool, cap: float,
-                  allow_seen: bool = False, sibling: bool = False) -> bool:
+                  allow_seen: bool = False, sibling: bool = False,
+                  trace: Optional[Dict[str, Any]] = None) -> bool:
             """Push one raw candidate through the local validation funnel."""
             st["raw"] += 1
             if fallback:
@@ -2233,21 +2329,32 @@ class Optimizer:
                     pool_fps.append(fp)
             pool.append(smi)
             pool_sources.append(source)
+            pool_traces.append(trace)
             pool_set.add(smi)
             if sibling:
                 st["sibling_pool"] += 1
             return True
 
-        def queue_branches(branches: Sequence[np.ndarray], spec: Dict[str, Any],
-                           source: str) -> None:
-            for branch in branches:
-                sibling_queue.append((branch, dict(spec), source))
+        def queue_branches(branches: Sequence[Any], spec: Dict[str, Any],
+                           source: str,
+                           trace: Optional[Dict[str, Any]]) -> None:
+            for branch, position, alternative, branch_logp in branches:
+                branch_trace = None
+                if trace is not None:
+                    # Arrays are deliberately shared with the protected endpoint;
+                    # the sibling differs only in its final categorical action.
+                    branch_trace = dict(trace)
+                    branch_trace["terminal_override"] = (
+                        int(position), int(alternative), float(branch_logp)
+                    )
+                sibling_queue.append((branch, dict(spec), source, branch_trace))
 
         def screen_branches(count: int) -> None:
             st["screened_out"] += int(count)
             st["sibling_screened"] += int(count)
 
-        def consume(rows, terminal_siblings, specs, fallback: bool, cap: float) -> int:
+        def consume(rows, terminal_siblings, traces, specs,
+                    fallback: bool, cap: float) -> int:
             examined = 0
             for row_index, (row, spec) in enumerate(zip(rows, specs)):
                 if len(pool) >= PRESCREEN_POOL:
@@ -2255,13 +2362,14 @@ class Optimizer:
                 examined += 1
                 branches = terminal_siblings[row_index] \
                     if row_index < len(terminal_siblings) else []
+                trace = traces[row_index] if row_index < len(traces) else None
                 ids = [int(v) for v in row if int(v) != PAD_ID]
                 smi = decode_sequence(ids, self.vocab) if self.vocab is not None else None
                 query = None if fallback else spec.get("core_query")
                 if query is not None and smi is not None and not self.core_ok(smi, query):
                     st["core_rejected"] += 1
                     if len(deferred) < MAX_DEFERRED:
-                        deferred.append((smi, list(branches), dict(spec)))
+                        deferred.append((smi, list(branches), dict(spec), trace))
                     else:
                         st["screened_out"] += 1
                         screen_branches(len(branches))
@@ -2271,9 +2379,10 @@ class Optimizer:
                     kinds[spec.get("core_kind", "core")] += 1
                 source = "fallback" if fallback else spec["source"]
                 accepted = offer(smi, source, fallback,
-                                 CORE_SIM_CAP if query is not None else cap)
+                                 CORE_SIM_CAP if query is not None else cap,
+                                 trace=trace)
                 if accepted:
-                    queue_branches(branches, spec, source)
+                    queue_branches(branches, spec, source, trace)
                 else:
                     screen_branches(len(branches))
             # Terminal alternatives belonging to an unexamined base row never
@@ -2291,14 +2400,15 @@ class Optimizer:
             specs = self.make_specs(self.pool_size(), regime, elites, has_core,
                                     force_prior)
             st["core_specs"] += sum(1 for s in specs if s.get("core_query") is not None)
-            rows, terminal_siblings = self.generate(
+            rows, terminal_siblings, traces = self.generate(
                 specs, noise=1.0 if force_prior else noise, temperature=1.0
             )
             st["sibling_enumerated"] += sum(len(value) for value in terminal_siblings)
             passes += 1
             if len(rows) == 0:
                 break
-            examined = consume(rows, terminal_siblings, specs, False, SIM_CAP)
+            examined = consume(rows, terminal_siblings, traces,
+                               specs, False, SIM_CAP)
             st["screened_out"] += max(0, len(rows) - examined)
             if self.elapsed() > 3200:
                 break
@@ -2306,13 +2416,14 @@ class Optimizer:
         # core-losing constrained candidates are still valid flow proposals: use
         # them before falling back to the unconditional prior.
         while len(pool) < PRESCREEN_POOL and deferred_used < len(deferred):
-            smi, branches, origin_spec = deferred[deferred_used]
+            smi, branches, origin_spec, trace = deferred[deferred_used]
             deferred_used += 1
-            accepted = offer(smi, "constrained_offcore", False, SIM_CAP)
+            accepted = offer(smi, "constrained_offcore", False, SIM_CAP,
+                             trace=trace)
             if accepted:
                 offcore_spec = dict(origin_spec)
                 offcore_spec.pop("core_query", None)
-                queue_branches(branches, offcore_spec, "constrained_offcore")
+                queue_branches(branches, offcore_spec, "constrained_offcore", trace)
             else:
                 screen_branches(len(branches))
 
@@ -2320,13 +2431,14 @@ class Optimizer:
         while len(pool) < PRESCREEN_POOL and fb_passes < MAX_FALLBACK_PASSES:
             fb_passes += 1
             specs = self.prior_specs(self.pool_size())
-            rows, terminal_siblings = self.generate(
+            rows, terminal_siblings, traces = self.generate(
                 specs, noise=1.0, temperature=1.0 + 0.1 * fb_passes
             )
             st["sibling_enumerated"] += sum(len(value) for value in terminal_siblings)
             if len(rows) == 0:
                 break
-            examined = consume(rows, terminal_siblings, specs, True, 1.0)
+            examined = consume(rows, terminal_siblings, traces,
+                               specs, True, 1.0)
             st["screened_out"] += max(0, len(rows) - examined)
             if self.elapsed() > 3400:
                 break
@@ -2368,7 +2480,7 @@ class Optimizer:
 
         # Deferred baselines and their already-enumerated branches that were never
         # needed never entered the validation funnel.
-        for _smi, branches, _spec in deferred[deferred_used:]:
+        for _smi, branches, _spec, _trace in deferred[deferred_used:]:
             st["screened_out"] += 1
             screen_branches(len(branches))
 
@@ -2378,7 +2490,7 @@ class Optimizer:
         # queued again or surrogate-steered during this proposal; any sibling that
         # is actually evaluated joins later feedback through the inherited path.
         protected_pool = len(pool)
-        for branch, origin_spec, base_source in sibling_queue:
+        for branch, origin_spec, base_source, branch_trace in sibling_queue:
             ids = [int(value) for value in branch if int(value) != PAD_ID]
             smi = decode_sequence(ids, self.vocab) if self.vocab is not None else None
             query = origin_spec.get("core_query")
@@ -2388,11 +2500,20 @@ class Optimizer:
                 continue
             sibling_source = "sibling_" + base_source
             fallback_sibling = base_source in FALLBACK_SOURCES
-            offer(smi, sibling_source, fallback_sibling, 1.0, sibling=True)
+            offer(smi, sibling_source, fallback_sibling, 1.0, sibling=True,
+                  trace=branch_trace)
 
         selected = self.prescreen(pool)
         emitted = [pool[index] for index in selected]
         selected_sources = [pool_sources[index] for index in selected]
+        self.pending_trajectories = {
+            pool[index]: pool_traces[index]
+            for index in selected if pool_traces[index] is not None
+        }
+        trajectory_parented = sum(
+            1 for trace in self.pending_trajectories.values()
+            if trace.get("parent_score") is not None
+        )
         sources = collections.Counter(selected_sources)
         all_sources = collections.Counter(pool_sources)
         st["prescreened_out"] = max(0, len(pool) - len(emitted))
@@ -2482,6 +2603,8 @@ class Optimizer:
             "prescreen_pool": int(len(pool)),
             "pool_sources": {k: int(v) for k, v in sorted(all_sources.items())},
             "sources": {k: int(v) for k, v in sorted(sources.items())},
+            "trajectory_recorded": int(len(self.pending_trajectories)),
+            "trajectory_parented": int(trajectory_parented),
             "gp_models": sorted(self.gp_models),
             "gp_weights": {k: round(v, 6)
                            for k, v in sorted(self.gp_last_weights.items())},
@@ -2502,12 +2625,20 @@ class Optimizer:
         t_begin = time.monotonic()
         batch_scores = [float(a["score"]) for a in accepted]
         labeled: List[Tuple[str, float]] = []
+        credited: List[Tuple[Dict[str, Any], float]] = []
         for entry in accepted:
             smi = entry.get("canonical_smiles") or entry["smiles"]
             canon = Chem.MolFromSmiles(smi)
             if canon is not None:
                 smi = Chem.MolToSmiles(canon, canonical=True, isomericSmiles=True)
-            labeled.append((smi, float(entry["score"])))
+            score = float(entry["score"])
+            labeled.append((smi, score))
+            trace = self.pending_trajectories.get(smi)
+            if trace is None:
+                trace = self.pending_trajectories.get(entry.get("smiles", ""))
+            if trace is not None:
+                credited.append((trace, score))
+        self.pending_trajectories = {}
 
         # The fitted models predate this batch, so this is honest predictive
         # evidence for choosing among complementary molecular representations.
@@ -2537,14 +2668,26 @@ class Optimizer:
         self.round += 1
 
         if self.pressure() < 2:
-            self.finetune(degenerate, batch_modal)
+            self.finetune(credited, degenerate, batch_modal)
         self.optimizer_seconds += time.monotonic() - t_begin
 
-    def advantages(self) -> List[Tuple[Observation, float]]:
-        """Scale-free quantile-rank advantage; never a raw score or an epsilon."""
+    def trajectory_advantages(
+        self,
+        credited: List[Tuple[Dict[str, Any], float]],
+        degenerate: bool,
+        batch_modal: Optional[float],
+    ) -> List[Tuple[Dict[str, Any], float]]:
+        """Signed scale-free rank change from each trajectory's own parent.
+
+        Score magnitudes never enter the update.  The oracle values are used only
+        to locate candidate and parent midranks in the task-local label stream;
+        batch normalization then makes the signed credit scale-free.  Exact ties
+        carry zero credit, while regressions remain negative instead of silently
+        disappearing as they did in positive-only elite imitation.
+        """
         scores = self.scores()
         n = len(scores)
-        if n < 2:
+        if n < 2 or not credited:
             return []
         modal_v, tie_frac = self.modal()
         counts = collections.Counter(scores)
@@ -2553,104 +2696,227 @@ class Optimizer:
         for value in sorted(counts.keys()):
             below[value] = acc
             acc += counts[value]
-        out = []
-        for obs in self.observations:
-            if not obs.encodings:
-                continue
-            quant = (below[obs.score] + 0.5 * counts[obs.score]) / n
-            adv = max(0.0, 2.0 * quant - 1.0)
-            if tie_frac >= 0.6 and obs.score == modal_v:
-                adv = 0.0                      # guard: bit-identical modal labels
-            if adv > 0.0:
-                out.append((obs, adv))
-        return out
+        def midrank(value: float) -> float:
+            if value in below:
+                return (below[value] + 0.5 * counts[value]) / n
+            lesser = sum(count for score, count in counts.items() if score < value)
+            return lesser / n
 
-    def finetune(self, degenerate: bool, batch_modal: Optional[float]) -> None:
+        ranked: List[Tuple[Dict[str, Any], float]] = []
+        nonzero: List[float] = []
+        for trace, score in credited:
+            parent_score = trace.get("parent_score")
+            if parent_score is None:
+                continue
+            gap = midrank(score) - midrank(float(parent_score))
+            if ((degenerate and batch_modal is not None and score == batch_modal)
+                    or (tie_frac >= 0.6 and score == modal_v)):
+                gap = 0.0                       # bit-identical modal labels teach nothing
+            ranked.append((trace, gap))
+            if gap != 0.0:
+                nonzero.append(abs(gap))
+        if not nonzero:
+            return []
+        scale = sum(nonzero) / len(nonzero)
+        return [
+            (trace, max(-2.0, min(2.0, gap / scale)))
+            for trace, gap in ranked if gap != 0.0
+        ]
+
+    def finetune(
+        self,
+        credited: List[Tuple[Dict[str, Any], float]],
+        degenerate: bool,
+        batch_modal: Optional[float],
+    ) -> None:
         if self.model is None or self.opt is None:
             return
         torch = self.torch
-        weighted = self.advantages()
-        if degenerate and batch_modal is not None:
-            weighted = [(o, a) for o, a in weighted if o.score > batch_modal]
+        F = torch.nn.functional
+        weighted = self.trajectory_advantages(credited, degenerate, batch_modal)
         if not weighted:
             jlog({"event": "finetune", "batch": self.batch_index, "steps": 0,
-                  "reason": "zero_advantage"})
+                  "reason": "zero_parent_relative_advantage",
+                  "trajectories_recorded": len(credited)})
             return
-        weighted.sort(key=lambda pair: pair[1], reverse=True)
-        weighted = weighted[:ELITE_K]
-        mean_w = sum(a for _, a in weighted) / len(weighted)
-        if mean_w <= 0:
-            return
-        weighted = [(o, a / mean_w) for o, a in weighted]
 
-        steps = 8 if self.pressure() == 0 else 3
-        anchor_n = 24 if self.anchor is not None else 0
-        lam = 0.5
+        steps = (PPO_EPOCHS, 3, 1)[self.pressure()]
+        anchor_n = PPO_ANCHOR_ROWS \
+            if self.anchor is not None and self.reference_model is not None else 0
         dev = self.dev
         use_amp = dev.type == "cuda"
         amp_dtype = torch.bfloat16 if use_amp else torch.float32
-        self.model.train()
+        # Eval mode keeps the likelihood ratio tied to the exact policy that
+        # generated the stored actions; gradients still flow with dropout off.
+        self.model.eval()
         losses = 0.0
+        policy_losses = 0.0
+        anchor_kls = 0.0
+        clipped = 0.0
         done = 0
         try:
             for _ in range(steps):
-                rows: List[List[int]] = []
-                w: List[float] = []
-                for obs, adv in weighted:
-                    rows.append(self.rng.choice(obs.encodings))
-                    w.append(adv)
-                width = max(len(r) for r in rows)
+                transitions: List[Tuple[Dict[str, Any], int, float]] = []
+                for trace, advantage in weighted:
+                    n_steps = int(trace["states"].shape[0])
+                    if n_steps <= PPO_TRANSITIONS:
+                        chosen = np.arange(n_steps, dtype=np.int64)
+                    else:
+                        # Always credit the emitted terminal decision (essential
+                        # for one-hop siblings), while rotating through earlier
+                        # refinement decisions across clipped-policy epochs.
+                        earlier = self.np_rng.choice(
+                            n_steps - 1, size=PPO_TRANSITIONS - 1, replace=False
+                        )
+                        chosen = np.sort(np.append(earlier, n_steps - 1))
+                    transitions.extend(
+                        (trace, int(step_index), advantage)
+                        for step_index in chosen
+                    )
+                if not transitions:
+                    break
+
+                width = max(int(trace["states"].shape[1])
+                            for trace, _, _ in transitions)
                 anchor_rows = None
                 if anchor_n:
                     idx = self.np_rng.integers(0, self.anchor.shape[0], size=anchor_n)
                     anchor_rows = self.anchor[idx]
                     width = max(width, int((anchor_rows != PAD_ID).sum(dim=1).max().item()))
                 width = max(8, min(width, self.block))
-                b = len(rows) + anchor_n
-                x1 = torch.zeros((b, width), dtype=torch.long)
-                for i, row in enumerate(rows):
-                    seg = row[:width]
-                    x1[i, : len(seg)] = torch.tensor(seg, dtype=torch.long)
-                if anchor_n:
-                    x1[len(rows):] = anchor_rows[:, :width]
-                weights = torch.tensor(w + [lam] * anchor_n, dtype=torch.float32)
-                x1 = x1.to(dev)
-                weights = weights.to(dev)
-                token_mask = x1 != PAD_ID
-                keep_any = token_mask.any(dim=1)
-                if not bool(keep_any.all()):
-                    x1 = x1[keep_any]
-                    weights = weights[keep_any]
-                    token_mask = token_mask[keep_any]
-                bb = int(x1.shape[0])
-                if bb == 0:
-                    break
-                u0 = torch.rand(1, device=dev)
-                offs = torch.arange(1, bb + 1, device=dev, dtype=torch.float32) / bb
-                t = ((u0 + offs) % 1.0) * 0.98
-                x0 = torch.randint(self.vocab.first_content, self.vocab.size,
-                                   x1.shape, device=dev)
-                xt, _ = sample_path(torch, t, x0, x1)
-                xt = torch.where(token_mask, xt, torch.full_like(xt, PAD_ID))
+
+                b = len(transitions)
+                states = np.full((b, width), PAD_ID, dtype=np.int64)
+                actions = np.full((b, width), PAD_ID, dtype=np.int64)
+                old_logp = np.zeros((b, width), dtype=np.float32)
+                token_masks = np.zeros((b, width), dtype=bool)
+                mutable = np.zeros((b, width), dtype=bool)
+                times = np.zeros(b, dtype=np.float32)
+                coefs = np.zeros(b, dtype=np.float32)
+                temperatures = np.ones(b, dtype=np.float32)
+                advantages = np.zeros(b, dtype=np.float32)
+                for row_index, (trace, step_index, advantage) in enumerate(transitions):
+                    local_width = min(width, int(trace["states"].shape[1]))
+                    states[row_index, :local_width] = \
+                        trace["states"][step_index, :local_width]
+                    actions[row_index, :local_width] = \
+                        trace["actions"][step_index, :local_width]
+                    old_logp[row_index, :local_width] = \
+                        trace["old_logp"][step_index, :local_width]
+                    token_masks[row_index, :local_width] = \
+                        trace["token_mask"][:local_width]
+                    mutable[row_index, :local_width] = \
+                        trace["mutable_mask"][:local_width]
+                    times[row_index] = trace["times"][step_index]
+                    coefs[row_index] = trace["coefs"][step_index]
+                    temperatures[row_index] = trace["temperature"]
+                    advantages[row_index] = advantage
+                    override = trace.get("terminal_override")
+                    if override is not None and step_index == trace["states"].shape[0] - 1:
+                        position, alternative, branch_logp = override
+                        if 0 <= position < local_width:
+                            actions[row_index, position] = alternative
+                            old_logp[row_index, position] = branch_logp
+
+                state_t = torch.from_numpy(states).to(dev)
+                action_t = torch.from_numpy(actions).to(dev)
+                old_logp_t = torch.from_numpy(old_logp).to(dev)
+                token_mask_t = torch.from_numpy(token_masks).to(dev)
+                mutable_t = torch.from_numpy(mutable).to(dev)
+                time_t = torch.from_numpy(times).to(dev)
+                coef_t = torch.from_numpy(coefs).to(dev)
+                temperature_t = torch.from_numpy(temperatures).to(dev)
+                advantage_t = torch.from_numpy(advantages).to(dev)
+
+                anchor_x = None
+                anchor_mask = None
+                anchor_t = None
+                if anchor_rows is not None:
+                    x1 = anchor_rows[:, :width].long().to(dev)
+                    anchor_mask = x1 != PAD_ID
+                    u0 = torch.rand(1, device=dev)
+                    offsets = (torch.arange(1, anchor_n + 1, device=dev,
+                                            dtype=torch.float32) / anchor_n)
+                    anchor_t = ((u0 + offsets) % 1.0) * 0.98
+                    x0 = torch.randint(self.vocab.first_content, self.vocab.size,
+                                       x1.shape, device=dev)
+                    anchor_x, _ = sample_path(torch, anchor_t, x0, x1)
+                    anchor_x = torch.where(
+                        anchor_mask, anchor_x, torch.full_like(anchor_x, PAD_ID)
+                    )
+                    all_x = torch.cat([state_t, anchor_x], dim=0)
+                    all_t = torch.cat([time_t, anchor_t], dim=0)
+                    all_mask = torch.cat([token_mask_t, anchor_mask], dim=0)
+                else:
+                    all_x, all_t, all_mask = state_t, time_t, token_mask_t
+
                 with torch.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
-                    logits = self.model(xt, t, token_mask)
-                loss_tok = torch.nn.functional.cross_entropy(
-                    logits.float().transpose(1, 2), x1, reduction="none")
-                tw = time_weight(torch, t)
-                per_seq = (loss_tok * token_mask.float()).sum(dim=1) / \
-                    token_mask.float().sum(dim=1).clamp_min(1.0)
-                loss = (per_seq * weights * tw).sum() / weights.sum().clamp_min(1e-6)
+                    all_logits = self.model(all_x, all_t, all_mask)
+                policy_logits = (all_logits[:b].float()
+                                 / temperature_t[:, None, None])
+                policy_probs = torch.softmax(policy_logits, dim=-1)
+                onehot = F.one_hot(state_t, self.vocab.size).float()
+                current_mixed = (
+                    onehot + coef_t[:, None, None] * (policy_probs - onehot)
+                ).clamp_min(0.0)
+                current_logp = torch.log(
+                    current_mixed.gather(-1, action_t.unsqueeze(-1)).squeeze(-1)
+                    .clamp_min(1e-12)
+                )
+                log_ratio = (current_logp - old_logp_t).clamp(-5.0, 5.0)
+                ratio = torch.exp(log_ratio)
+                advantage_matrix = advantage_t[:, None]
+                unclipped = ratio * advantage_matrix
+                clipped_objective = ratio.clamp(
+                    1.0 - PPO_CLIP, 1.0 + PPO_CLIP
+                ) * advantage_matrix
+                mask_float = mutable_t.float()
+                per_transition = (
+                    torch.minimum(unclipped, clipped_objective) * mask_float
+                ).sum(dim=1) / mask_float.sum(dim=1).clamp_min(1.0)
+                policy_loss = -per_transition.mean()
+
+                anchor_kl = policy_loss.new_zeros(())
+                if anchor_x is not None and self.reference_model is not None:
+                    with torch.no_grad():
+                        with torch.autocast("cuda", dtype=amp_dtype,
+                                            enabled=use_amp):
+                            reference_logits = self.reference_model(
+                                anchor_x, anchor_t, anchor_mask
+                            )
+                    reference_logp = F.log_softmax(reference_logits.float(), dim=-1)
+                    current_anchor_logp = F.log_softmax(all_logits[b:].float(), dim=-1)
+                    token_kl = (
+                        reference_logp.exp() * (reference_logp - current_anchor_logp)
+                    ).sum(dim=-1)
+                    anchor_kl = (token_kl * anchor_mask.float()).sum() / \
+                        anchor_mask.float().sum().clamp_min(1.0)
+
+                loss = policy_loss + PPO_ANCHOR_KL * anchor_kl
                 self.opt.zero_grad(set_to_none=True)
                 loss.backward()
                 torch.nn.utils.clip_grad_norm_(self.model.parameters(), 1.0)
                 self.opt.step()
                 losses += float(loss.detach())
+                policy_losses += float(policy_loss.detach())
+                anchor_kls += float(anchor_kl.detach())
+                clipped += float(
+                    (((ratio - 1.0).abs() > PPO_CLIP) & mutable_t).float().sum()
+                    / mutable_t.float().sum().clamp_min(1.0)
+                )
                 done += 1
         except Exception as exc:             # pragma: no cover - degraded path
             log("run: fine-tuning failed (%r); continuing with the frozen flow" % (exc,))
         self.model.eval()
         jlog({"event": "finetune", "batch": self.batch_index, "steps": done,
-              "elites": len(weighted), "loss": round(losses / max(1, done), 4),
+              "trajectories": len(weighted),
+              "positive_advantages": sum(1 for _, value in weighted if value > 0),
+              "negative_advantages": sum(1 for _, value in weighted if value < 0),
+              "transitions_per_epoch": len(transitions) if done else 0,
+              "loss": round(losses / max(1, done), 4),
+              "policy_loss": round(policy_losses / max(1, done), 4),
+              "anchor_kl": round(anchor_kls / max(1, done), 6),
+              "clip_fraction": round(clipped / max(1, done), 4),
               "stagnation": self.stagnation})
 
 
