@@ -46,6 +46,13 @@ Method (InVirtuoGen family, arXiv:2509.26405 / github.com/invirtuolabs/InVirtuoG
   that is bit-identical to the modal label of a tie-saturated batch and, when
   the history carries no above-modal molecule at all, reverts sampling to
   prior-plus-length-diversity.
+* Inner search ...... between oracle batches, three independent copies of the
+  real-label-updated flow each run three full generate/score/refine generations.
+  The unchanged six-GP surrogate pseudo-labels every valid de novo population;
+  ordinal pseudo-ranks fine-tune only that island copy, whose next generation
+  partially re-noises its pseudo-elites while retaining unconditional restarts.
+  Every endpoint from every island is pooled for the inherited oracle selector,
+  while pseudo-label gradients never enter the persistent base generator.
 * Acquisition ....... every accepted batch also updates predictive-likelihood
   weights over complementary Tanimoto-kernel Gaussian processes (ECFP, FCFP,
   path, atom-pair, torsion, and MACCS views).  The next round decodes a broad
@@ -86,6 +93,7 @@ from __future__ import annotations
 
 import argparse
 import collections
+import copy
 import hashlib
 import json
 import math
@@ -135,6 +143,16 @@ MAX_FALLBACK_PASSES = 4
 MAX_RECOMBINATIONS = 400
 PRESCREEN_POOL = 64             # broad flow pool ranked before ten oracle calls
 SIBLINGS_PER_STATE = 2          # bounded alternative terminal branches per endpoint
+# Surrogate-distilled inner search.  Each island starts from an independent copy
+# of the real-label-updated flow, so pseudo labels can reshape its search without
+# contaminating either the task-global surrogate or the generator carried into
+# the next oracle round.  Three generations make pseudo-elite re-noising a
+# repeated optimization loop rather than a one-shot prescreen expansion.
+FLOW_ISLANDS = 3
+ISLAND_GENERATIONS = 3
+ISLAND_POPULATION = 96
+ISLAND_ELITES = 48
+ISLAND_UPDATE_STEPS = 4
 GP_NOISE = 0.10                 # observation variance in standardized-score space
 GP_JITTER = 1e-6
 GP_FINGERPRINTS = ("ecfp", "fcfp", "rdk", "atom_pair", "torsion", "maccs")
@@ -1932,17 +1950,27 @@ class Optimizer:
             self.model = None
             return np.zeros((0, 0), dtype=np.int64), []
 
-    def _generate(self, specs: List[Dict[str, Any]], noise: float, temperature: float):
+    def _generate(self, specs: List[Dict[str, Any]], noise: float, temperature: float,
+                  model=None, sample_rng: Optional[np.random.Generator] = None,
+                  steps: Optional[int] = None, enumerate_siblings: bool = True):
+        """Sample one uniform-source trajectory batch.
+
+        The ordinary proposal path relies on every default here.  Flow islands
+        supply only an isolated model and RNG; the path equation, denoiser,
+        vocabulary, sequence constraints, and CUDA device remain identical.
+        """
         torch = self.torch
         F = torch.nn.functional
+        flow_model = self.model if model is None else model
+        rng = self.np_rng if sample_rng is None else sample_rng
         b = len(specs)
         width = max(int(s["length"]) for s in specs)
         width = max(12, min(self.block, width))
         dev = self.dev
         V = self.vocab.size
 
-        xn = self.np_rng.integers(self.vocab.first_content, V, size=(b, width),
-                                  dtype=np.int64)
+        xn = rng.integers(self.vocab.first_content, V, size=(b, width),
+                          dtype=np.int64)
         initn = np.zeros((b, width), dtype=np.int64)
         clampn = np.zeros((b, width), dtype=bool)
         maskn = np.zeros((b, width), dtype=bool)
@@ -1956,7 +1984,7 @@ class Optimizer:
             if data_ids:
                 arr = np.asarray(data_ids[:length], dtype=np.int64)
                 m = int(arr.shape[0])
-                keep = self.np_rng.random(m) < float(spec.get("keep_t", 0.0))
+                keep = rng.random(m) < float(spec.get("keep_t", 0.0))
                 xn[i, :m] = np.where(keep, arr, xn[i, :m])
                 n_data += int(keep.sum())
             prompt = spec.get("prompt")
@@ -1972,7 +2000,7 @@ class Optimizer:
                     seg = np.asarray(tail[: max(0, length - p)], dtype=np.int64)
                     m = int(seg.shape[0])
                     if m > 0:
-                        keep = self.np_rng.random(m) < float(spec.get("tail_keep", 0.5))
+                        keep = rng.random(m) < float(spec.get("tail_keep", 0.5))
                         xn[i, p:p + m] = np.where(keep, seg, xn[i, p:p + m])
                         n_data += int(keep.sum())
             tstartn[i] = min(0.92, n_data / float(length))
@@ -1985,8 +2013,8 @@ class Optimizer:
         clamp = torch.from_numpy(clampn).to(dev) if has_clamp else None
         init = torch.from_numpy(initn).to(dev) if has_clamp else None
 
-        steps = self.flow_steps()
-        dt = (1.0 - t_start) / steps
+        n_steps = self.flow_steps() if steps is None else max(1, int(steps))
+        dt = (1.0 - t_start) / n_steps
         t = t_start.clone()
         use_amp = dev.type == "cuda"
         amp_dtype = torch.bfloat16 if use_amp else torch.float32
@@ -1995,11 +2023,11 @@ class Optimizer:
         # reused by the fine-tuning forward, which needs ordinary autograd tensors.
         terminal_logits = None
         with torch.no_grad():
-            for step in range(steps):
+            for step in range(n_steps):
                 with torch.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
-                    logits = self.model(x, t, token_mask)
+                    logits = flow_model(x, t, token_mask)
                 logits = logits.float()
-                if step == steps - 1:
+                if step == n_steps - 1 and enumerate_siblings:
                     # These are the generator's probabilities for counterfactual
                     # outcomes of the same final categorical update.  Capture them
                     # before incidental Gumbel noise so sibling ordering reflects
@@ -2024,7 +2052,7 @@ class Optimizer:
                 t = t + dt
             x = torch.where(token_mask, x, torch.full_like(x, PAD_ID))
         rows = x.cpu().numpy()
-        if terminal_logits is None:
+        if terminal_logits is None or not enumerate_siblings:
             return rows, [[] for _ in range(len(rows))]
         try:
             logits_np = terminal_logits.cpu().numpy()
@@ -2172,6 +2200,331 @@ class Optimizer:
     def prior_specs(self, n: int) -> List[Dict[str, Any]]:
         lengths = self.sample_length(n)
         return [{"length": int(lengths[i]), "source": "fallback"} for i in range(n)]
+
+    # -- surrogate-distilled inner flow islands ---------------------------
+
+    def _pseudo_scores(self, smiles: Sequence[str]) -> Optional[np.ndarray]:
+        """Likelihood-weighted posterior means from the inherited six GPs.
+
+        This deliberately adds no model, kernel, acquisition term, uncertainty
+        bonus, or learned weight.  It simply turns the already-fitted surrogate's
+        mean predictions into free pseudo labels for generator distillation.
+        """
+        if not smiles or not self.gp_models or not self.gp_last_weights:
+            return None
+        total = np.zeros(len(smiles), dtype=np.float64)
+        used = 0.0
+        for kind in GP_FINGERPRINTS:
+            model = self.gp_models.get(kind)
+            weight = float(self.gp_last_weights.get(kind, 0.0))
+            if model is None or weight <= 0.0:
+                continue
+            predicted = self.gp_predict_model(model, smiles)
+            if predicted is None:
+                continue
+            mean, _variance = predicted
+            if mean.shape != total.shape or not np.all(np.isfinite(mean)):
+                continue
+            total += weight * mean
+            used += weight
+        if used <= 0.0:
+            return None
+        return total / used
+
+    def _island_specs(self, n: int, generation: int,
+                      pseudo_elites: Sequence[Tuple[str, List[int], float]],
+                      real_elites: Sequence[Observation], rng: random.Random,
+                      np_rng: np.random.Generator) -> List[Dict[str, Any]]:
+        """Build a restart-plus-re-noise population for one independent island."""
+        lengths = np_rng.choice(self.length_v, size=n, p=self.length_p)
+        lo, hi = self.t_window()
+        specs: List[Dict[str, Any]] = []
+        pseudo_weights = [1.0 / (index + 1.0)
+                          for index in range(len(pseudo_elites))]
+        real_weights = [1.0 / (index + 1.0)
+                        for index in range(len(real_elites))]
+        for index in range(n):
+            # Every generation retains independent unconditional restarts.  The
+            # first population is half de novo; later populations spend three
+            # quarters of their trajectories revising the current pseudo-elites.
+            restart = (index % (2 if generation == 0 else 4)) == 0
+            candidates: Sequence[Any]
+            weights: Sequence[float]
+            if generation > 0 and pseudo_elites and not restart:
+                candidates = pseudo_elites
+                weights = pseudo_weights
+                chosen = rng.choices(candidates, weights=weights, k=1)[0]
+                ids = chosen[1]
+                source = "pseudo_renoise"
+            elif generation == 0 and real_elites and not restart:
+                candidates = real_elites
+                weights = real_weights
+                parent = rng.choices(candidates, weights=weights, k=1)[0]
+                ids = rng.choice(parent.encodings)
+                source = "real_renoise"
+            else:
+                specs.append({"length": int(lengths[index]),
+                              "source": "prior_restart"})
+                continue
+            keep_t = lo + (hi - lo) * rng.random()
+            jitter = rng.randint(-6, 6)
+            length = max(12, min(self.block, len(ids) + jitter))
+            specs.append({"length": length, "data": ids,
+                          "keep_t": keep_t, "source": source})
+        return specs
+
+    def _island_finetune(self, model, optimizer,
+                         ranked: Sequence[Tuple[str, List[int], float]],
+                         np_rng: np.random.Generator) -> Tuple[int, float]:
+        """Rank-weighted uniform-flow training on free surrogate pseudo labels."""
+        selected = list(ranked[:ISLAND_ELITES])
+        if not selected:
+            return 0, 0.0
+        torch = self.torch
+        dev = self.dev
+        anchor_n = 16 if self.anchor is not None else 0
+        # Only ordinal surrogate information reaches the generator.  The worst
+        # retained pseudo-elite still receives support, while the best controls
+        # the independent island's direction.
+        if len(selected) == 1:
+            rank_weights = [1.0]
+        else:
+            rank_weights = [1.0 - 0.8 * index / (len(selected) - 1.0)
+                            for index in range(len(selected))]
+        mean_weight = sum(rank_weights) / len(rank_weights)
+        rank_weights = [value / mean_weight for value in rank_weights]
+        use_amp = dev.type == "cuda"
+        amp_dtype = torch.bfloat16 if use_amp else torch.float32
+        model.train()
+        losses = 0.0
+        done = 0
+        try:
+            for _ in range(ISLAND_UPDATE_STEPS):
+                rows = [entry[1] for entry in selected]
+                width = max(len(row) for row in rows)
+                anchor_rows = None
+                if anchor_n:
+                    indices = np_rng.integers(0, self.anchor.shape[0], size=anchor_n)
+                    anchor_rows = self.anchor[indices]
+                    width = max(
+                        width,
+                        int((anchor_rows != PAD_ID).sum(dim=1).max().item()),
+                    )
+                width = max(8, min(width, self.block))
+                x1 = torch.zeros((len(rows) + anchor_n, width), dtype=torch.long)
+                for row_index, row in enumerate(rows):
+                    segment = row[:width]
+                    x1[row_index, :len(segment)] = torch.tensor(
+                        segment, dtype=torch.long
+                    )
+                if anchor_n:
+                    x1[len(rows):] = anchor_rows[:, :width]
+                weights = torch.tensor(
+                    rank_weights + [0.5] * anchor_n, dtype=torch.float32
+                )
+                x1 = x1.to(dev)
+                weights = weights.to(dev)
+                token_mask = x1 != PAD_ID
+                keep_any = token_mask.any(dim=1)
+                if not bool(keep_any.all()):
+                    x1 = x1[keep_any]
+                    weights = weights[keep_any]
+                    token_mask = token_mask[keep_any]
+                batch = int(x1.shape[0])
+                if batch == 0:
+                    break
+                offset = torch.rand(1, device=dev)
+                strata = torch.arange(
+                    1, batch + 1, device=dev, dtype=torch.float32
+                ) / batch
+                t = ((offset + strata) % 1.0) * 0.98
+                x0 = torch.randint(
+                    self.vocab.first_content, self.vocab.size, x1.shape, device=dev
+                )
+                xt, _ = sample_path(torch, t, x0, x1)
+                xt = torch.where(token_mask, xt, torch.full_like(xt, PAD_ID))
+                with torch.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
+                    logits = model(xt, t, token_mask)
+                token_loss = torch.nn.functional.cross_entropy(
+                    logits.float().transpose(1, 2), x1, reduction="none"
+                )
+                sequence_loss = (
+                    (token_loss * token_mask.float()).sum(dim=1)
+                    / token_mask.float().sum(dim=1).clamp_min(1.0)
+                )
+                loss = (
+                    sequence_loss * weights * time_weight(torch, t)
+                ).sum() / weights.sum().clamp_min(1e-6)
+                optimizer.zero_grad(set_to_none=True)
+                loss.backward()
+                torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+                optimizer.step()
+                losses += float(loss.detach())
+                done += 1
+        finally:
+            model.eval()
+        return done, losses / max(1, done)
+
+    def _flow_island_endpoints(self, real_elites: Sequence[Observation]
+                               ) -> Tuple[List[Tuple[Optional[str], str]], Dict[str, Any]]:
+        """Run independent surrogate-distilled generate/score/refine loops.
+
+        All decoded endpoints are returned to ``propose`` for the same canonical
+        validation and the same final LogEI/k-DPP selection as the protected
+        parent pool.  Pseudo-label updates live only on copied models.
+        """
+        stats: collections.Counter = collections.Counter()
+        endpoints: List[Tuple[Optional[str], str]] = []
+        if self.model is None or self.vocab is None or self.torch is None:
+            return endpoints, {"available": False, "reason": "flow_unavailable"}
+
+        # This is the exact six-model fit that the inherited selector will fit
+        # again on the final, larger pool.  The island loop only consumes its
+        # posterior means as pseudo labels.
+        self.fit_gp_models()
+        stats["surrogate_models"] = len(self.gp_models)
+        cuda_devices: List[int] = []
+        if self.dev.type == "cuda":
+            cuda_devices = [0 if self.dev.index is None else int(self.dev.index)]
+
+        for island_index in range(FLOW_ISLANDS):
+            if self.elapsed() > 3000.0:       # exceptional timeout safety only
+                stats["deadline_islands_skipped"] += FLOW_ISLANDS - island_index
+                break
+            island_seed = (
+                self.seed * 1000003
+                + (self.batch_index + 1) * 9176
+                + (island_index + 1) * 104729
+            ) & 0x7FFFFFFF
+            rng = random.Random(island_seed)
+            np_rng = np.random.default_rng(island_seed ^ 0x51A7D)
+            island_model = None
+            island_optimizer = None
+            try:
+                island_model = copy.deepcopy(self.model)
+                island_model.eval()
+                island_optimizer = self.torch.optim.AdamW(
+                    island_model.parameters(), lr=1e-4,
+                    betas=(0.9, 0.98), weight_decay=0.0,
+                )
+                pseudo_elites: List[Tuple[str, List[int], float]] = []
+                island_seen = set(self.seen)
+                with self.torch.random.fork_rng(devices=cuda_devices, enabled=True):
+                    self.torch.manual_seed(island_seed)
+                    if self.dev.type == "cuda":
+                        self.torch.cuda.manual_seed_all(island_seed)
+                    for generation in range(ISLAND_GENERATIONS):
+                        if self.elapsed() > 3150.0:
+                            stats["deadline_generations_skipped"] += (
+                                ISLAND_GENERATIONS - generation
+                            )
+                            break
+                        specs = self._island_specs(
+                            ISLAND_POPULATION, generation, pseudo_elites,
+                            real_elites, rng, np_rng,
+                        )
+                        rows, _unused_siblings = self._generate(
+                            specs, noise=0.3, temperature=1.0,
+                            model=island_model, sample_rng=np_rng,
+                            steps=self.flow_steps(), enumerate_siblings=False,
+                        )
+                        stats["generations"] += 1
+                        stats["raw_endpoints"] += len(rows)
+                        generation_candidates: List[Tuple[str, List[int]]] = []
+                        generation_set: set = set()
+                        for row, spec in zip(rows, specs):
+                            ids = [int(value) for value in row
+                                   if int(value) != PAD_ID]
+                            decoded = decode_sequence(ids, self.vocab)
+                            canonical: Optional[str] = None
+                            if decoded is not None:
+                                mol = Chem.MolFromSmiles(decoded)
+                                if mol is not None:
+                                    canonical = Chem.MolToSmiles(
+                                        mol, canonical=True, isomericSmiles=True
+                                    )
+                            source = "island_%d_g%d_%s" % (
+                                island_index, generation,
+                                spec.get("source", "flow"),
+                            )
+                            endpoints.append((canonical, source))
+                            if canonical is None:
+                                stats["invalid_endpoints"] += 1
+                                continue
+                            stats["valid_endpoints"] += 1
+                            if canonical in island_seen or canonical in generation_set:
+                                stats["duplicate_endpoints"] += 1
+                                continue
+                            encoding = encode_molecule(canonical, self.vocab, rng)
+                            if encoding is None:
+                                stats["unencodable_endpoints"] += 1
+                                continue
+                            generation_set.add(canonical)
+                            island_seen.add(canonical)
+                            generation_candidates.append((canonical, encoding))
+
+                        pseudo_elites = []
+                        if generation_candidates:
+                            candidate_smiles = [entry[0]
+                                                for entry in generation_candidates]
+                            predictions = self._pseudo_scores(candidate_smiles)
+                            if predictions is not None:
+                                ranked = [
+                                    (smiles, encoding, float(score))
+                                    for (smiles, encoding), score
+                                    in zip(generation_candidates, predictions)
+                                ]
+                                ranked.sort(key=lambda entry: (-entry[2], entry[0]))
+                                pseudo_elites = ranked[:ISLAND_ELITES]
+                                stats["pseudo_scored"] += len(ranked)
+                        if generation + 1 < ISLAND_GENERATIONS and pseudo_elites:
+                            steps_done, loss = self._island_finetune(
+                                island_model, island_optimizer, pseudo_elites, np_rng
+                            )
+                            stats["update_steps"] += steps_done
+                            stats["update_events"] += int(steps_done > 0)
+                            if steps_done:
+                                stats["loss_milli_sum"] += int(round(loss * 1000.0))
+                stats["islands_completed"] += 1
+            except Exception as exc:         # keep the protected parent pool viable
+                stats["island_failures"] += 1
+                log("run: flow island %d failed (%r); keeping completed endpoints"
+                    % (island_index, exc))
+            finally:
+                del island_optimizer
+                del island_model
+                if self.dev.type == "cuda":
+                    self.torch.cuda.empty_cache()
+
+        completed_updates = int(stats["update_events"])
+        return endpoints, {
+            "available": True,
+            "configured_islands": FLOW_ISLANDS,
+            "configured_generations": ISLAND_GENERATIONS,
+            "population_per_generation": ISLAND_POPULATION,
+            "islands_completed": int(stats["islands_completed"]),
+            "generations_completed": int(stats["generations"]),
+            "raw_endpoints": int(stats["raw_endpoints"]),
+            "valid_endpoints": int(stats["valid_endpoints"]),
+            "invalid_endpoints": int(stats["invalid_endpoints"]),
+            "duplicate_endpoints": int(stats["duplicate_endpoints"]),
+            "unencodable_endpoints": int(stats["unencodable_endpoints"]),
+            "pseudo_scored": int(stats["pseudo_scored"]),
+            "surrogate_models": int(stats["surrogate_models"]),
+            "update_events": completed_updates,
+            "update_steps": int(stats["update_steps"]),
+            "mean_update_loss": (
+                stats["loss_milli_sum"] / (1000.0 * completed_updates)
+                if completed_updates else None
+            ),
+            "endpoint_invariant_ok": bool(
+                stats["raw_endpoints"]
+                == stats["valid_endpoints"] + stats["invalid_endpoints"]
+            ),
+            "island_failures": int(stats["island_failures"]),
+            "deadline_islands_skipped": int(stats["deadline_islands_skipped"]),
+            "deadline_generations_skipped": int(stats["deadline_generations_skipped"]),
+        }
 
     # -- batch assembly ----------------------------------------------------
 
@@ -2390,6 +2743,36 @@ class Optimizer:
             fallback_sibling = base_source in FALLBACK_SOURCES
             offer(smi, sibling_source, fallback_sibling, 1.0, sibling=True)
 
+        # Convert the otherwise-idle run budget into task-local inner search.
+        # Every endpoint from every independent copied flow enters the same
+        # validation funnel; no pseudo label is ever submitted to or learned by
+        # the oracle-facing base model.
+        island_endpoints, island_stats = self._flow_island_endpoints(elites)
+        before_island = {
+            "raw": int(st["raw"]),
+            "invalid": int(st["invalid"]),
+            "previously_seen": int(st["previously_seen"]),
+            "within_batch": int(st["within_batch"]),
+        }
+        island_pool_added = 0
+        for smi, source in island_endpoints:
+            if offer(smi, source, False, 1.0):
+                island_pool_added += 1
+        st["island_raw"] = int(st["raw"]) - before_island["raw"]
+        st["island_invalid"] = int(st["invalid"]) - before_island["invalid"]
+        st["island_seen"] = (
+            int(st["previously_seen"]) - before_island["previously_seen"]
+        )
+        st["island_duplicate"] = (
+            int(st["within_batch"]) - before_island["within_batch"]
+        )
+        st["island_pool"] = int(island_pool_added)
+        st["island_generations"] = int(
+            island_stats.get("generations_completed", 0)
+        )
+        st["island_pseudo_scored"] = int(island_stats.get("pseudo_scored", 0))
+        st["island_update_steps"] = int(island_stats.get("update_steps", 0))
+
         selected = self.prescreen(pool)
         emitted = [pool[index] for index in selected]
         selected_sources = [pool_sources[index] for index in selected]
@@ -2426,14 +2809,22 @@ class Optimizer:
         for key in sibling_fields:
             self.cum[key] += int(st[key])
         self.cum["sibling_selected"] += int(sibling_selected)
+        island_fields = (
+            "island_raw", "island_invalid", "island_seen",
+            "island_duplicate", "island_pool", "island_generations",
+            "island_pseudo_scored", "island_update_steps",
+        )
+        for key in island_fields:
+            self.cum[key] += int(st[key])
         self.batch_index += 1
         # Keep the parent's adaptive flow-noise signal protected as well.  Local
         # collisions among appended siblings should not silently retune the next
         # uniform-source pass; only their oracle labels may influence later flow.
-        baseline_raw = st["raw"] - st["sibling_raw"]
+        baseline_raw = st["raw"] - st["sibling_raw"] - st["island_raw"]
         baseline_duplicates = (
             st["previously_seen"] - st["sibling_seen"]
             + st["within_batch"] - st["sibling_duplicate"]
+            - st["island_seen"] - st["island_duplicate"]
         )
         self.dup_rate = baseline_duplicates / max(1, baseline_raw)
         self.optimizer_seconds += time.monotonic() - t_begin
@@ -2478,6 +2869,20 @@ class Optimizer:
                 st["sibling_enumerated"]
                 == st["sibling_raw"] + st["sibling_screened"]
             ),
+            "flow_islands": island_stats,
+            "island_raw": int(st["island_raw"]),
+            "island_invalid": int(st["island_invalid"]),
+            "island_seen": int(st["island_seen"]),
+            "island_duplicate": int(st["island_duplicate"]),
+            "island_pool": int(st["island_pool"]),
+            "island_funnel_invariant_ok": bool(
+                st["island_raw"]
+                == st["island_invalid"] + st["island_seen"]
+                + st["island_duplicate"] + st["island_pool"]
+            ),
+            "cumulative_islands": {
+                key: int(self.cum[key]) for key in island_fields
+            },
             "invariant_ok": bool(bucket_sum == st["raw"]),
             "prescreen_pool": int(len(pool)),
             "pool_sources": {k: int(v) for k, v in sorted(all_sources.items())},
