@@ -86,6 +86,7 @@ from __future__ import annotations
 
 import argparse
 import collections
+import copy
 import hashlib
 import json
 import math
@@ -2659,6 +2660,237 @@ class Optimizer:
 # ---------------------------------------------------------------------------
 
 
+def canonical_smiles(smiles: str) -> str:
+    mol = Chem.MolFromSmiles(smiles)
+    if mol is None:
+        return smiles
+    return Chem.MolToSmiles(mol, canonical=True, isomericSmiles=True)
+
+
+class FrozenPriorOptimizer(Optimizer):
+    """A pristine flow generator whose proposal distribution stays unconditional."""
+
+    def regime(self) -> Tuple[str, List[Observation]]:
+        return "blind", []
+
+    def observe(self, accepted: List[Dict[str, Any]]) -> None:
+        # Retain real labels for duplicate avoidance and honest GP bookkeeping,
+        # but make it impossible for feedback to update the frozen flow weights.
+        model, optimizer = self.model, self.opt
+        self.model, self.opt = None, None
+        try:
+            super().observe(accepted)
+        finally:
+            self.model, self.opt = model, optimizer
+
+
+class IsolatedPopulation:
+    """An optimizer with private Python, NumPy, CPU, and CUDA RNG streams."""
+
+    def __init__(self, name: str, optimizer: Optimizer):
+        self.name = str(name)
+        self.optimizer = optimizer
+        self.feedback_batches = 0
+        self.feedback_labels = 0
+        self.process_rng = self.snapshot_process_rng(optimizer.torch)
+
+    @staticmethod
+    def snapshot_process_rng(torch_module) -> Dict[str, Any]:
+        numpy_state = np.random.get_state()
+        snapshot: Dict[str, Any] = {
+            "python": copy.deepcopy(random.getstate()),
+            "numpy": (numpy_state[0], numpy_state[1].copy(), numpy_state[2],
+                      numpy_state[3], numpy_state[4]),
+            "torch_cpu": None,
+            "torch_cuda": [],
+        }
+        if torch_module is not None:
+            snapshot["torch_cpu"] = torch_module.get_rng_state().clone()
+            if torch_module.cuda.is_available():
+                snapshot["torch_cuda"] = [state.clone() for state in
+                                           torch_module.cuda.get_rng_state_all()]
+        return snapshot
+
+    @staticmethod
+    def restore_process_rng(snapshot: Dict[str, Any], torch_module) -> None:
+        random.setstate(copy.deepcopy(snapshot["python"]))
+        state = snapshot["numpy"]
+        np.random.set_state((state[0], state[1].copy(), state[2], state[3], state[4]))
+        if torch_module is not None and snapshot.get("torch_cpu") is not None:
+            torch_module.set_rng_state(snapshot["torch_cpu"].clone())
+            cuda_states = snapshot.get("torch_cuda", [])
+            if cuda_states and torch_module.cuda.is_available():
+                torch_module.cuda.set_rng_state_all(
+                    [value.clone() for value in cuda_states]
+                )
+
+    def call(self, fn):
+        torch_module = self.optimizer.torch
+        outer = self.snapshot_process_rng(torch_module)
+        self.restore_process_rng(self.process_rng, torch_module)
+        try:
+            return fn()
+        finally:
+            self.process_rng = self.snapshot_process_rng(torch_module)
+            self.restore_process_rng(outer, torch_module)
+
+
+class FrozenInsuranceController:
+    """Union an unchanged live proposal with a frozen unconditional insurance lane."""
+
+    def __init__(self, artifact_dir: str, device: str, seed: int,
+                 initial_observations: Sequence[Dict[str, Any]],
+                 total_rounds: int):
+        self.started = time.monotonic()
+        self.physical_round = 0
+        self.pending_sent: set = set()
+        self.selected_by_lane: collections.Counter = collections.Counter()
+        self.cardinality_ok = True
+        self.uniqueness_ok = True
+
+        live_optimizer = Optimizer(artifact_dir, device, seed)
+        self._add_initial(live_optimizer, initial_observations)
+        live_optimizer.total_rounds = max(1, int(total_rounds))
+        self.live = IsolatedPopulation("live", live_optimizer)
+        torch_module = live_optimizer.torch
+        outer = IsolatedPopulation.snapshot_process_rng(torch_module)
+        paused = time.monotonic()
+
+        frozen_seed = seed ^ 0x6C8E9CF5
+        random.seed(frozen_seed)
+        np.random.seed(frozen_seed & 0xffffffff)
+        frozen_optimizer = FrozenPriorOptimizer(artifact_dir, device, frozen_seed)
+        self._add_initial(frozen_optimizer, initial_observations)
+        frozen_optimizer.total_rounds = max(1, int(total_rounds))
+        self.frozen = IsolatedPopulation("frozen_prior", frozen_optimizer)
+        IsolatedPopulation.restore_process_rng(outer, torch_module)
+        self.live.optimizer.started += time.monotonic() - paused
+        self.populations = [self.live, self.frozen]
+        self.global_seen = {
+            canonical_smiles(entry["smiles"]) for entry in initial_observations
+        }
+        self.frozen_model_digest = self._model_digest(self.frozen.optimizer)
+
+    @staticmethod
+    def _add_initial(optimizer: Optimizer,
+                     initial_observations: Sequence[Dict[str, Any]]) -> None:
+        for entry in initial_observations:
+            optimizer.add_observation(
+                canonical_smiles(entry["smiles"]), float(entry["score"])
+            )
+
+    @staticmethod
+    def _model_digest(optimizer: Optimizer) -> Optional[str]:
+        if optimizer.model is None:
+            return None
+        digest = hashlib.sha256()
+        for key, value in sorted(optimizer.model.state_dict().items()):
+            digest.update(key.encode("utf-8"))
+            digest.update(value.detach().cpu().numpy().tobytes())
+        return digest.hexdigest()
+
+    def propose(self) -> List[str]:
+        live_batch = self.live.call(self.live.optimizer.propose)
+        paused = time.monotonic()
+        frozen_batch = self.frozen.call(self.frozen.optimizer.propose)
+        self.live.optimizer.started += time.monotonic() - paused
+
+        union: List[str] = []
+        origin: Dict[str, str] = {}
+        repeats: List[Tuple[str, str]] = []
+        present: set = set()
+        for lane, batch in (("live", live_batch), ("frozen_prior", frozen_batch)):
+            for raw in batch:
+                smiles = canonical_smiles(raw)
+                if smiles in present:
+                    continue
+                if smiles in self.global_seen:
+                    repeats.append((smiles, lane))
+                    continue
+                present.add(smiles)
+                union.append(smiles)
+                origin[smiles] = lane
+        for smiles, lane in repeats:
+            if len(union) >= BATCH_SIZE or smiles in present:
+                continue
+            present.add(smiles)
+            union.append(smiles)
+            origin[smiles] = lane
+
+        indices = self.live.call(lambda: self.live.optimizer.prescreen(union))
+        selected = [union[index] for index in indices[:BATCH_SIZE]]
+        self.cardinality_ok = bool(
+            self.cardinality_ok and len(selected) == BATCH_SIZE
+        )
+        self.uniqueness_ok = bool(
+            self.uniqueness_ok and len(selected) == len(set(selected))
+        )
+        batch_origins = collections.Counter(origin[smiles] for smiles in selected)
+        self.selected_by_lane.update(batch_origins)
+        self.pending_sent = set(selected)
+        self.global_seen.update(selected)
+        for population in self.populations:
+            population.optimizer.seen.update(selected)
+        jlog({
+            "event": "frozen_insurance_union",
+            "physical_batch": self.physical_round + 1,
+            "live_offered": len(live_batch),
+            "frozen_offered": len(frozen_batch),
+            "union_size": len(union),
+            "selected_by_lane": dict(batch_origins),
+            "live_selector_only": True,
+            "frozen_generator_unchanged": (
+                self._model_digest(self.frozen.optimizer)
+                == self.frozen_model_digest
+            ),
+            "cardinality_ok": self.cardinality_ok,
+            "uniqueness_ok": self.uniqueness_ok,
+        })
+        return selected
+
+    def observe(self, accepted: List[Dict[str, Any]]) -> None:
+        self.live.call(lambda: self.live.optimizer.observe(accepted))
+        self.live.feedback_batches += 1
+        self.live.feedback_labels += len(accepted)
+        paused = time.monotonic()
+        self.frozen.call(lambda: self.frozen.optimizer.observe(accepted))
+        self.live.optimizer.started += time.monotonic() - paused
+        self.frozen.feedback_batches += 1
+        self.frozen.feedback_labels += len(accepted)
+        self.physical_round += 1
+        jlog({
+            "event": "frozen_insurance_feedback",
+            "physical_batch": self.physical_round,
+            "accepted": len(accepted),
+            "both_lanes_receive_real_ledger": True,
+            "only_live_finetuned": True,
+            "frozen_generator_unchanged": (
+                self._model_digest(self.frozen.optimizer)
+                == self.frozen_model_digest
+            ),
+        })
+        self.pending_sent = set()
+
+    @property
+    def optimizer_seconds(self) -> float:
+        return float(sum(pop.optimizer.optimizer_seconds for pop in self.populations))
+
+    def final_diagnostics(self) -> Dict[str, Any]:
+        return {
+            "event": "frozen_insurance_final",
+            "physical_rounds": self.physical_round,
+            "selected_by_lane": dict(self.selected_by_lane),
+            "frozen_generator_unchanged": (
+                self._model_digest(self.frozen.optimizer)
+                == self.frozen_model_digest
+            ),
+            "live_selector_only": True,
+            "only_live_finetuned": True,
+            "cardinality_ok": self.cardinality_ok,
+            "uniqueness_ok": self.uniqueness_ok,
+        }
+
+
 def run_loop(args) -> int:
     reader = sys.stdin
     line = reader.readline()
@@ -2673,22 +2905,19 @@ def run_loop(args) -> int:
     device = init.get("device", args.device) or args.device
     artifact = init.get("artifact_dir") or args.artifact_dir
 
-    opt = Optimizer(artifact, device, seed)
-    for entry in init.get("initial_observations", []):
-        smi = entry["smiles"]
-        mol = Chem.MolFromSmiles(smi)
-        if mol is not None:
-            smi = Chem.MolToSmiles(mol, canonical=True, isomericSmiles=True)
-        opt.add_observation(smi, float(entry["score"]))
     budget = int(init.get("budget_remaining", 290))
-    opt.total_rounds = max(1, math.ceil(budget / BATCH_SIZE))
-    log("run: device=%s budget=%d observations=%d flow=%s"
-        % (device, budget, len(opt.observations), opt.model is not None))
+    controller = FrozenInsuranceController(
+        artifact, device, seed, init.get("initial_observations", []),
+        max(1, math.ceil(budget / BATCH_SIZE))
+    )
+    log("run: device=%s budget=%d observations=%d flow=%s lanes=2"
+        % (device, budget, len(controller.live.optimizer.observations),
+           controller.live.optimizer.model is not None))
 
     oracle_seconds = 0.0
     while True:
         if budget > 0:
-            batch = opt.propose()
+            batch = controller.propose()
             if not batch:
                 break
             sys.stdout.write(json.dumps({"type": "suggest", "smiles": batch},
@@ -2705,15 +2934,16 @@ def run_loop(args) -> int:
             break
         kind = message.get("type")
         if kind == "stop":
-            jlog({"event": "final", "rounds": opt.round,
-                  "optimizer_seconds": round(opt.optimizer_seconds, 1),
+            jlog(controller.final_diagnostics())
+            jlog({"event": "final", "rounds": controller.physical_round,
+                  "optimizer_seconds": round(controller.optimizer_seconds, 1),
                   "oracle_seconds": round(oracle_seconds, 1),
-                  "wall_seconds": round(opt.elapsed(), 1),
+                  "wall_seconds": round(time.monotonic() - controller.started, 1),
                   "evaluations_used": message.get("evaluations_used"),
                   "final_best": message.get("final_best")})
             break
         if kind == "observe":
-            opt.observe(message.get("accepted", []))
+            controller.observe(message.get("accepted", []))
             budget = int(message.get("budget_remaining", 0))
         else:
             break
