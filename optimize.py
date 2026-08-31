@@ -86,6 +86,7 @@ from __future__ import annotations
 
 import argparse
 import collections
+import copy
 import hashlib
 import json
 import math
@@ -1061,11 +1062,9 @@ def run_prepare(args) -> int:
         dev = torch.device("cuda:0")
         torch.cuda.manual_seed_all(seed)
         dim, layers, heads, batch = 384, 12, 6, 192
-        train_deadline = started + 3050.0
     else:
         dev = torch.device("cpu")
         dim, layers, heads, batch = 192, 4, 4, 64
-        train_deadline = started + 1500.0
 
     model = FlowNet(vocab.size, dim, layers, heads).to(dev)
     n_params = sum(p.numel() for p in model.parameters())
@@ -1074,7 +1073,9 @@ def run_prepare(args) -> int:
     base_lr = 3e-4
     opt = torch.optim.AdamW(model.parameters(), lr=base_lr, betas=(0.9, 0.98),
                             weight_decay=0.01)
-    max_steps = 40000
+    # Hold the inherited prior at its observed 15,800-step training state so
+    # this run-phase experiment is not confounded by filesystem timing.
+    max_steps = 15800
     warmup = 400
     use_amp = dev.type == "cuda"
     amp_dtype = torch.bfloat16 if use_amp else torch.float32
@@ -1083,15 +1084,11 @@ def run_prepare(args) -> int:
     n_rows = data_t.shape[0]
     gen = torch.Generator().manual_seed(seed + 11)
     train_start = time.time()
-    span = max(60.0, train_deadline - train_start)
 
     model.train()
     step = 0
     running = 0.0
     while step < max_steps:
-        now = time.time()
-        if step % 25 == 0 and now > train_deadline:
-            break
         idx = torch.randint(0, n_rows, (batch,), generator=gen)
         x1 = data_t[idx].long().to(dev)
         token_mask = x1 != PAD_ID
@@ -1106,7 +1103,7 @@ def run_prepare(args) -> int:
         xt, _ = sample_path(torch, t, x0, x1)
         xt = torch.where(token_mask, xt, torch.full_like(xt, PAD_ID))
 
-        progress = min(1.0, (now - train_start) / span)
+        progress = min(1.0, step / max(1, max_steps - 1))
         cosine = 0.1 + 0.9 * 0.5 * (1.0 + math.cos(math.pi * progress))
         lr = base_lr * min(1.0, (step + 1) / warmup) * cosine
         for group in opt.param_groups:
@@ -2659,6 +2656,253 @@ class Optimizer:
 # ---------------------------------------------------------------------------
 
 
+def canonical_smiles(smiles: str) -> str:
+    mol = Chem.MolFromSmiles(smiles)
+    if mol is None:
+        return smiles
+    return Chem.MolToSmiles(mol, canonical=True, isomericSmiles=True)
+
+
+class RecordPolicyReplayController:
+    """Replay every immutable real-record policy after the first record."""
+
+    def __init__(self, artifact_dir: str, device: str, seed: int,
+                 initial_observations: Sequence[Dict[str, Any]],
+                 total_rounds: int):
+        self.started = time.monotonic()
+        self.seed = int(seed)
+        self.physical_round = 0
+        self.optimizer = Optimizer(artifact_dir, device, seed)
+        for entry in initial_observations:
+            self.optimizer.add_observation(
+                canonical_smiles(entry.get("canonical_smiles")
+                                 or entry["smiles"]),
+                float(entry["score"]),
+            )
+        self.optimizer.total_rounds = max(1, int(total_rounds))
+        scores = [float(entry["score"]) for entry in initial_observations]
+        self.best_score = max(scores) if scores else -math.inf
+        self.max_bank = max(1, int(math.ceil(math.sqrt(
+            self.optimizer.total_rounds
+        ))))
+        self.bank: List[Dict[str, Any]] = []
+        self.records_seen = 0
+        self.replay_batches = 0
+        self.replayed_proposals = 0
+        self.cardinality_ok = True
+        self.uniqueness_ok = True
+
+    @staticmethod
+    def _model_digest(optimizer: Optimizer) -> Optional[str]:
+        if optimizer.model is None:
+            return None
+        digest = hashlib.sha256()
+        for key, value in sorted(optimizer.model.state_dict().items()):
+            digest.update(key.encode("utf-8"))
+            digest.update(value.detach().cpu().numpy().tobytes())
+        return digest.hexdigest()
+
+    def _rng_snapshot(self) -> Dict[str, Any]:
+        optimizer = self.optimizer
+        torch = optimizer.torch
+        numpy_state = np.random.get_state()
+        return {
+            "python_global": copy.deepcopy(random.getstate()),
+            "numpy_global": (numpy_state[0], numpy_state[1].copy(),
+                             numpy_state[2], numpy_state[3], numpy_state[4]),
+            "python_local": copy.deepcopy(optimizer.rng.getstate()),
+            "numpy_local": copy.deepcopy(optimizer.np_rng.bit_generator.state),
+            "dpp_local": copy.deepcopy(optimizer.dpp_rng.bit_generator.state),
+            "torch_cpu": (torch.get_rng_state().clone()
+                          if torch is not None else None),
+            "torch_cuda": ([state.clone() for state in
+                            torch.cuda.get_rng_state_all()]
+                           if torch is not None and torch.cuda.is_available()
+                           else []),
+        }
+
+    def _restore_rng(self, snapshot: Dict[str, Any]) -> None:
+        optimizer = self.optimizer
+        random.setstate(copy.deepcopy(snapshot["python_global"]))
+        state = snapshot["numpy_global"]
+        np.random.set_state((state[0], state[1].copy(), state[2],
+                             state[3], state[4]))
+        optimizer.rng.setstate(copy.deepcopy(snapshot["python_local"]))
+        optimizer.np_rng.bit_generator.state = copy.deepcopy(
+            snapshot["numpy_local"]
+        )
+        optimizer.dpp_rng.bit_generator.state = copy.deepcopy(
+            snapshot["dpp_local"]
+        )
+        torch = optimizer.torch
+        if torch is not None and snapshot["torch_cpu"] is not None:
+            torch.set_rng_state(snapshot["torch_cpu"].clone())
+            if snapshot["torch_cuda"] and torch.cuda.is_available():
+                torch.cuda.set_rng_state_all(
+                    [value.clone() for value in snapshot["torch_cuda"]]
+                )
+
+    def _save_record_checkpoint(self, smiles: str, score: float) -> None:
+        optimizer = self.optimizer
+        state = None
+        if optimizer.model is not None:
+            state = {
+                key: value.detach().cpu().clone()
+                for key, value in optimizer.model.state_dict().items()
+            }
+        checkpoint = {
+            "record_smiles": str(smiles),
+            "record_score": float(score),
+            "record_round": int(self.physical_round + 1),
+            "model_state": state,
+            "model_digest": self._model_digest(optimizer),
+            "rng": self._rng_snapshot(),
+        }
+        self.records_seen += 1
+        # Distinct real-label updates are diverse in policy space.  Preserve
+        # the first basin, the newest record, and a time-spread interior bank.
+        if checkpoint["model_digest"] not in {
+                entry["model_digest"] for entry in self.bank}:
+            if len(self.bank) >= self.max_bank:
+                del self.bank[1 if len(self.bank) > 1 else 0]
+            self.bank.append(checkpoint)
+
+    def _prepare_checkpoint_rng(self, checkpoint: Dict[str, Any],
+                                bank_index: int) -> None:
+        self._restore_rng(checkpoint["rng"])
+        # The checkpoint itself stays immutable.  A deterministic offset makes
+        # later replays explore fresh trajectories without a mutable replay RNG.
+        offset = self.physical_round + bank_index + 1
+        for _ in range(offset):
+            self.optimizer.rng.random()
+            self.optimizer.np_rng.random()
+        stream_seed = (
+            self.seed ^ ((self.physical_round + 1) * 0x9E3779B1)
+            ^ ((bank_index + 1) * 0x85EBCA6B)
+        ) & 0x7fffffff
+        torch = self.optimizer.torch
+        if torch is not None:
+            torch.manual_seed(stream_seed)
+            if torch.cuda.is_available():
+                torch.cuda.manual_seed_all(stream_seed)
+
+    def _stagnant(self) -> bool:
+        threshold = max(2, int(math.ceil(math.sqrt(
+            self.optimizer.round + 1
+        ))))
+        return bool(self.optimizer.stagnation >= threshold)
+
+    def propose(self) -> List[str]:
+        live_batch = [canonical_smiles(value)
+                      for value in self.optimizer.propose()]
+        stagnant = self._stagnant()
+        replay_sets: List[List[str]] = []
+        # Round 32 built six valid record policies per task but replayed none:
+        # Top-10 turnover kept the auxiliary stagnation counter at zero.  A real
+        # record is itself sufficient evidence that a frozen policy owns a useful
+        # basin, so every later round spends free compute proposing from all such
+        # states; only the live policy receives returned oracle feedback.
+        if self.bank and self.optimizer.model is not None:
+            replay_started = time.monotonic()
+            live_model = {
+                key: value.detach().cpu().clone()
+                for key, value in self.optimizer.model.state_dict().items()
+            }
+            outer_rng = self._rng_snapshot()
+            for bank_index, checkpoint in enumerate(self.bank):
+                state = checkpoint.get("model_state")
+                if state is None:
+                    continue
+                self.optimizer.model.load_state_dict(state)
+                self.optimizer.model.eval()
+                self._prepare_checkpoint_rng(checkpoint, bank_index)
+                replay_sets.append([
+                    canonical_smiles(value)
+                    for value in self.optimizer.propose()
+                ])
+            self.optimizer.model.load_state_dict(live_model)
+            self.optimizer.model.eval()
+            self._restore_rng(outer_rng)
+            # Replay consumes the campaign's unused compute without making the
+            # inherited live lane falsely believe its pressure ladder fired.
+            self.optimizer.started += time.monotonic() - replay_started
+
+        union: List[str] = []
+        present: set = set()
+        for proposal_set in [live_batch] + replay_sets:
+            for smiles in proposal_set:
+                if smiles in present:
+                    continue
+                present.add(smiles)
+                union.append(smiles)
+        if replay_sets:
+            selected = [union[index] for index in
+                        self.optimizer.prescreen(union)[:BATCH_SIZE]]
+            self.replay_batches += 1
+            self.replayed_proposals += sum(len(value) for value in replay_sets)
+        else:
+            selected = live_batch
+        self.optimizer.seen.update(union)
+        self.cardinality_ok = bool(
+            self.cardinality_ok and len(selected) == BATCH_SIZE
+        )
+        self.uniqueness_ok = bool(
+            self.uniqueness_ok and len(selected) == len(set(selected))
+        )
+        jlog({
+            "event": "record_policy_replay",
+            "physical_batch": self.physical_round + 1,
+            "stagnant": stagnant,
+            "always_on_after_first_record": True,
+            "replay_gate": "nonempty_real_record_bank",
+            "checkpoint_bank": len(self.bank),
+            "max_checkpoint_bank": self.max_bank,
+            "live_offered": len(live_batch),
+            "replay_sets": len(replay_sets),
+            "replay_offered": sum(len(value) for value in replay_sets),
+            "union_size": len(union),
+            "live_selector_calls_after_union": int(bool(replay_sets)),
+            "whole_batch_probe": False,
+            "cardinality_ok": self.cardinality_ok,
+            "uniqueness_ok": self.uniqueness_ok,
+        })
+        return selected
+
+    def observe(self, accepted: List[Dict[str, Any]]) -> None:
+        running_best = self.best_score
+        record_smiles = ""
+        record_score = running_best
+        for entry in accepted:
+            score = float(entry["score"])
+            if score > record_score:
+                record_score = score
+                record_smiles = canonical_smiles(
+                    entry.get("canonical_smiles") or entry["smiles"]
+                )
+        self.optimizer.observe(accepted)
+        if record_score > running_best:
+            self._save_record_checkpoint(record_smiles, record_score)
+            self.best_score = record_score
+        self.physical_round += 1
+
+    def final_diagnostics(self) -> Dict[str, Any]:
+        return {
+            "event": "record_policy_replay_final",
+            "physical_rounds": self.physical_round,
+            "records_seen": self.records_seen,
+            "checkpoint_bank": len(self.bank),
+            "max_checkpoint_bank": self.max_bank,
+            "replay_batches": self.replay_batches,
+            "replayed_proposals": self.replayed_proposals,
+            "always_on_after_first_record": True,
+            "only_live_model_finetuned": True,
+            "whole_batch_probes": 0,
+            "cardinality_ok": self.cardinality_ok,
+            "uniqueness_ok": self.uniqueness_ok,
+            "fixed_prepare_steps": 15800,
+        }
+
+
 def run_loop(args) -> int:
     reader = sys.stdin
     line = reader.readline()
@@ -2673,22 +2917,19 @@ def run_loop(args) -> int:
     device = init.get("device", args.device) or args.device
     artifact = init.get("artifact_dir") or args.artifact_dir
 
-    opt = Optimizer(artifact, device, seed)
-    for entry in init.get("initial_observations", []):
-        smi = entry["smiles"]
-        mol = Chem.MolFromSmiles(smi)
-        if mol is not None:
-            smi = Chem.MolToSmiles(mol, canonical=True, isomericSmiles=True)
-        opt.add_observation(smi, float(entry["score"]))
     budget = int(init.get("budget_remaining", 290))
-    opt.total_rounds = max(1, math.ceil(budget / BATCH_SIZE))
-    log("run: device=%s budget=%d observations=%d flow=%s"
-        % (device, budget, len(opt.observations), opt.model is not None))
+    controller = RecordPolicyReplayController(
+        artifact, device, seed, init.get("initial_observations", []),
+        max(1, math.ceil(budget / BATCH_SIZE)),
+    )
+    log("run: device=%s budget=%d observations=%d flow=%s replay=records"
+        % (device, budget, len(controller.optimizer.observations),
+           controller.optimizer.model is not None))
 
     oracle_seconds = 0.0
     while True:
         if budget > 0:
-            batch = opt.propose()
+            batch = controller.propose()
             if not batch:
                 break
             sys.stdout.write(json.dumps({"type": "suggest", "smiles": batch},
@@ -2705,15 +2946,18 @@ def run_loop(args) -> int:
             break
         kind = message.get("type")
         if kind == "stop":
-            jlog({"event": "final", "rounds": opt.round,
-                  "optimizer_seconds": round(opt.optimizer_seconds, 1),
+            jlog(controller.final_diagnostics())
+            jlog({"event": "final", "rounds": controller.physical_round,
+                  "optimizer_seconds": round(
+                      controller.optimizer.optimizer_seconds, 1
+                  ),
                   "oracle_seconds": round(oracle_seconds, 1),
-                  "wall_seconds": round(opt.elapsed(), 1),
+                  "wall_seconds": round(time.monotonic() - controller.started, 1),
                   "evaluations_used": message.get("evaluations_used"),
                   "final_best": message.get("final_best")})
             break
         if kind == "observe":
-            opt.observe(message.get("accepted", []))
+            controller.observe(message.get("accepted", []))
             budget = int(message.get("budget_remaining", 0))
         else:
             break
