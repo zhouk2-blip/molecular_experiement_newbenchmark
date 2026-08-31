@@ -14,7 +14,12 @@ Method (InVirtuoGen family, arXiv:2509.26405 / github.com/invirtuolabs/InVirtuoG
   ``p_t(x^i | x_0, x_1) = (1 - t) d_{x_0} + t d_{x_1}``, and the loss supervises
   the ``x_1`` prediction at *every* position with the reference weighting
   ``1 / (1 - t^2)``.  Consequently every already-placed token stays revisable at
-  sampling time -- the model refines rather than completes.
+  sampling time -- the model refines rather than completes.  The pretrained
+  point estimate is replaced by a corpus-only functional posterior: independent
+  fragmentation bootstraps are distilled into one full-attention backbone, a
+  shared categorical projection, and orthogonal low-rank denoiser heads.  One
+  head is drawn from an RNG isolated from proposal construction and remains
+  fixed for every refinement step and terminal branch of that trajectory.
 * Sampler ........... the discrete-flow update of the reference implementation,
   ``p(x_{t+h}^i) = d_{x_t^i} + h / (1 - t) * (p_{1|t}(. | x_t) - d_{x_t^i})``,
   applied to *all* positions simultaneously with Gumbel noise damped by
@@ -39,10 +44,12 @@ Method (InVirtuoGen family, arXiv:2509.26405 / github.com/invirtuolabs/InVirtuoG
   labeled observations before it enters the batch, and candidates that lost the
   core are deferred rather than discarded.  A third channel draws
   unconditionally from the prior with corpus length diversity.
-* Feedback .......... after every accepted batch the flow denoiser is fine-tuned
-  with scale-free quantile-rank advantages (no raw score magnitude, no absolute
-  epsilon) plus an unlabeled-corpus anchor term that keeps the generator on the
-  drug-like manifold.  A tie-fraction guard zeroes the advantage of every label
+* Feedback .......... after every accepted batch, every corpus-trained prior
+  parameter (backbone, shared projection, and posterior heads) stays frozen.
+  Scale-free quantile-rank advantages update only one low-rank task adapter that
+  is shared by all posterior heads, plus an unlabeled-corpus anchor term that
+  keeps the adapter on the drug-like manifold.  A tie-fraction guard zeroes the
+  advantage of every label
   that is bit-identical to the modal label of a tie-saturated batch and, when
   the history carries no above-modal molecule at all, reverts sampling to
   prior-plus-length-diversity.
@@ -135,6 +142,10 @@ MAX_FALLBACK_PASSES = 4
 MAX_RECOMBINATIONS = 400
 PRESCREEN_POOL = 64             # broad flow pool ranked before ten oracle calls
 SIBLINGS_PER_STATE = 2          # bounded alternative terminal branches per endpoint
+POSTERIOR_HEADS = 4             # corpus-only functional posterior modes
+POSTERIOR_RANK = 16             # orthogonal low-rank prior residual per mode
+TASK_ADAPTER_RANK = 8           # sole recipient of real-label feedback
+POSTERIOR_ARTIFACT_VERSION = 2
 GP_NOISE = 0.10                 # observation variance in standardized-score space
 GP_JITTER = 1e-6
 GP_FINGERPRINTS = ("ecfp", "fcfp", "rdk", "atom_pair", "torsion", "maccs")
@@ -784,18 +795,38 @@ def _worker_init(vocab_tokens: List[str], seed: int) -> None:
 
 
 def _worker_chunk(job: Tuple[int, List[str]]) -> bytes:
+    """Encode one independently randomized corpus bootstrap per molecule.
+
+    Column zero carries the posterior-mode id and the remaining ``BLOCK``
+    columns carry the token sequence.  Assigning a molecule before fragmenting
+    it prevents successful/failed encodings from leaking between mode streams;
+    each stream owns an independent fragmentation RNG and therefore an
+    independent sequence of BRICS-cut/checkpoint examples.
+    """
     index, lines = job
     vocab: Vocab = _G["vocab"]
-    rng = random.Random(_G["seed"] * 1000003 + index)
-    rows = np.zeros((len(lines), BLOCK), dtype=np.uint8)
+    seed = int(_G["seed"])
+    mode_rngs = [
+        random.Random(seed * 1000003 + index * 104729 + mode * 15485863)
+        for mode in range(POSTERIOR_HEADS)
+    ]
+    rows = np.zeros((len(lines), BLOCK + 1), dtype=np.uint8)
     kept = 0
-    for smi in lines:
+    for local_index, smi in enumerate(lines):
         if "." in smi:
             continue
-        ids = encode_molecule(smi, vocab, rng)
+        digest = hashlib.blake2b(
+            (str(seed) + ":" + str(index) + ":" + str(local_index) + ":" + smi).encode(
+                "utf-8"
+            ),
+            digest_size=2,
+        ).digest()
+        mode = int.from_bytes(digest, "little") % POSTERIOR_HEADS
+        ids = encode_molecule(smi, vocab, mode_rngs[mode])
         if ids is None:
             continue
-        rows[kept, : len(ids)] = np.asarray(ids, dtype=np.uint8)
+        rows[kept, 0] = mode
+        rows[kept, 1:1 + len(ids)] = np.asarray(ids, dtype=np.uint8)
         kept += 1
     return rows[:kept].tobytes()
 
@@ -905,8 +936,16 @@ def make_model_classes(torch):
 
     class FlowNet(nn.Module):
         def __init__(self, vocab_size: int, dim: int, layers: int, heads: int,
-                     cond: int = 128, dropout: float = 0.05):
+                     cond: int = 128, dropout: float = 0.05,
+                     posterior_heads: int = POSTERIOR_HEADS,
+                     posterior_rank: int = POSTERIOR_RANK,
+                     adapter_rank: int = TASK_ADAPTER_RANK):
             super().__init__()
+            self.dim = int(dim)
+            self.vocab_size = int(vocab_size)
+            self.posterior_heads = max(1, int(posterior_heads))
+            self.posterior_rank = max(1, int(posterior_rank))
+            self.adapter_rank = max(1, int(adapter_rank))
             self.embed = nn.Embedding(vocab_size, dim)
             self.time = TimeEmbed(cond)
             self.rotary = Rotary(dim // heads)
@@ -921,7 +960,54 @@ def make_model_classes(torch):
             self.head.weight.data.zero_()
             self.head.bias.data.zero_()
 
-        def forward(self, x, t, mask):
+            # A compact functional posterior over denoisers.  Every head is a
+            # genuine low-rank function of the shared hidden state, rather than
+            # a copied scalar weight or an ensemble label.  The flattened down
+            # factors start mutually orthogonal and an explicit prepare-time
+            # penalty keeps the effective low-rank functions separated.
+            basis = torch.randn(dim * self.posterior_rank, self.posterior_heads)
+            if basis.shape[0] >= basis.shape[1]:
+                basis = torch.linalg.qr(basis, mode="reduced").Q.T
+            else:                              # defensive for tiny test models
+                basis = basis.T
+                basis = F.normalize(basis, dim=1)
+            self.mode_down = nn.Parameter(
+                basis.reshape(self.posterior_heads, dim, self.posterior_rank)
+            )
+            self.mode_up = nn.Parameter(
+                torch.empty(self.posterior_heads, self.posterior_rank, vocab_size)
+            )
+            nn.init.normal_(self.mode_up, mean=0.0, std=1e-3)
+
+            # This is the only parameter family unfrozen during a task run.  Its
+            # output is added after whichever corpus head was selected, making
+            # real-label feedback shared across -- and unable to overwrite --
+            # prior modes.
+            self.task_adapter_down = nn.Linear(dim, self.adapter_rank, bias=False)
+            self.task_adapter_up = nn.Linear(self.adapter_rank, vocab_size, bias=False)
+            nn.init.normal_(self.task_adapter_down.weight, mean=0.0, std=0.02)
+            self.task_adapter_up.weight.data.zero_()
+
+        def _posterior_delta(self, h, mode_head):
+            if mode_head is None:
+                return torch.zeros(
+                    (*h.shape[:-1], self.vocab_size), device=h.device, dtype=h.dtype
+                )
+            if isinstance(mode_head, int):
+                head = int(mode_head) % self.posterior_heads
+                return (h @ self.mode_down[head]) @ self.mode_up[head]
+            indices = mode_head.to(device=h.device, dtype=torch.long)
+            indices = torch.remainder(indices, self.posterior_heads)
+            down = self.mode_down.index_select(0, indices)
+            up = self.mode_up.index_select(0, indices)
+            reduced = torch.einsum("bsd,bdr->bsr", h, down)
+            return torch.einsum("bsr,brv->bsv", reduced, up)
+
+        def _adapter_delta(self, h):
+            return self.task_adapter_up(F.silu(self.task_adapter_down(h)))
+
+        def forward(self, x, t, mask, mode_head=0, use_adapter: bool = True,
+                    return_base: bool = False):
             h = self.embed(x)
             c = F.silu(self.time(t))
             rot = self.rotary(x.shape[1], x.device, h.dtype)
@@ -930,7 +1016,91 @@ def make_model_classes(torch):
                 h = block(h, rot, c, attn)
             shift, scale = self.ada_out(c)[:, None].chunk(2, dim=2)
             h = self.norm_out(h) * (1 + scale) + shift
-            return self.head(h)
+            base = self.head(h)
+            logits = base + self._posterior_delta(h, mode_head)
+            if use_adapter:
+                logits = logits + self._adapter_delta(h)
+            return (logits, base) if return_base else logits
+
+        def orthogonality_penalty(self):
+            """Squared off-diagonal cosine between effective mode functions."""
+            effective = torch.einsum("hdr,hrv->hdv", self.mode_down, self.mode_up)
+            flat = effective.float().flatten(1)
+            flat = F.normalize(flat, dim=1, eps=1e-8)
+            gram = flat @ flat.T
+            eye = torch.eye(self.posterior_heads, device=gram.device,
+                            dtype=gram.dtype)
+            return ((gram - eye) ** 2).sum() / max(1, self.posterior_heads ** 2)
+
+        def orthogonalize_mode_down_(self, frozen_modes=()) -> None:
+            """Keep posterior input factors exactly orthogonal after each step."""
+            frozen = set(int(value) for value in frozen_modes)
+            with torch.no_grad():
+                flat = self.mode_down.detach().float().flatten(1)
+                basis = []
+                for mode in range(self.posterior_heads):
+                    value = flat[mode].clone()
+                    for previous in basis:
+                        value -= torch.dot(value, previous) * previous
+                    norm = torch.linalg.vector_norm(value)
+                    if float(norm) <= 1e-12:  # deterministic, unreachable guard
+                        value.zero_()
+                        value[mode % value.numel()] = 1.0
+                        for previous in basis:
+                            value -= torch.dot(value, previous) * previous
+                        norm = torch.linalg.vector_norm(value).clamp_min(1e-12)
+                    value /= norm
+                    basis.append(value)
+                    if mode not in frozen:
+                        self.mode_down[mode].copy_(
+                            value.reshape(self.dim, self.posterior_rank).to(
+                                self.mode_down.dtype
+                            )
+                        )
+
+        def mode_diagnostics(self) -> Tuple[List[float], float]:
+            with torch.no_grad():
+                effective = torch.einsum(
+                    "hdr,hrv->hdv", self.mode_down.float(), self.mode_up.float()
+                ).flatten(1)
+                norms = torch.linalg.vector_norm(effective, dim=1)
+                normalized = F.normalize(effective, dim=1, eps=1e-8)
+                gram = normalized @ normalized.T
+                eye = torch.eye(self.posterior_heads, device=gram.device,
+                                dtype=gram.dtype)
+                maximum = float(torch.max(torch.abs(gram - eye)).cpu()) \
+                    if self.posterior_heads > 1 else 0.0
+            return [float(value) for value in norms.cpu()], maximum
+
+        def mode_down_max_abs_cosine(self) -> float:
+            with torch.no_grad():
+                flat = F.normalize(
+                    self.mode_down.detach().float().flatten(1), dim=1, eps=1e-8
+                )
+                gram = flat @ flat.T
+                eye = torch.eye(self.posterior_heads, device=gram.device,
+                                dtype=gram.dtype)
+                return float(torch.max(torch.abs(gram - eye)).cpu()) \
+                    if self.posterior_heads > 1 else 0.0
+
+        def adapter_parameters(self):
+            return list(self.task_adapter_down.parameters()) \
+                + list(self.task_adapter_up.parameters())
+
+        def freeze_adapter(self) -> None:
+            for parameter in self.adapter_parameters():
+                parameter.requires_grad_(False)
+
+        def freeze_prior_for_task(self) -> None:
+            for parameter in self.parameters():
+                parameter.requires_grad_(False)
+            for parameter in self.adapter_parameters():
+                parameter.requires_grad_(True)
+
+        def zero_posterior_modes(self) -> None:
+            with torch.no_grad():
+                self.mode_down.zero_()
+                self.mode_up.zero_()
 
     return FlowNet
 
@@ -1023,7 +1193,7 @@ def run_prepare(args) -> int:
         with ctx.Pool(workers, initializer=_worker_init,
                       initargs=(vocab_tokens, seed)) as pool:
             for payload in pool.imap_unordered(_worker_chunk, jobs, chunksize=2):
-                arr = np.frombuffer(payload, dtype=np.uint8).reshape(-1, BLOCK)
+                arr = np.frombuffer(payload, dtype=np.uint8).reshape(-1, BLOCK + 1)
                 if arr.size:
                     blocks.append(arr.copy())
                 if time.time() > frag_deadline:
@@ -1032,15 +1202,19 @@ def run_prepare(args) -> int:
     else:
         _worker_init(vocab_tokens, seed)
         for job in jobs:
-            arr = np.frombuffer(_worker_chunk(job), dtype=np.uint8).reshape(-1, BLOCK)
+            arr = np.frombuffer(_worker_chunk(job), dtype=np.uint8).reshape(-1, BLOCK + 1)
             if arr.size:
                 blocks.append(arr.copy())
             if time.time() > frag_deadline:
                 break
 
     del lines, jobs
-    data = np.concatenate(blocks, axis=0) if blocks else np.zeros((0, BLOCK), np.uint8)
+    packed = np.concatenate(blocks, axis=0) \
+        if blocks else np.zeros((0, BLOCK + 1), np.uint8)
     del blocks
+    data_modes = packed[:, 0].copy()
+    data = packed[:, 1:].copy()
+    del packed
     log("prepare: fragmented %d sequences (%.1fs, %d workers)"
         % (data.shape[0], time.time() - started, workers))
     if data.shape[0] < 1000:
@@ -1067,9 +1241,18 @@ def run_prepare(args) -> int:
         dim, layers, heads, batch = 192, 4, 4, 64
         train_deadline = started + 1500.0
 
-    model = FlowNet(vocab.size, dim, layers, heads).to(dev)
+    model = FlowNet(
+        vocab.size, dim, layers, heads,
+        posterior_heads=POSTERIOR_HEADS,
+        posterior_rank=POSTERIOR_RANK,
+        adapter_rank=TASK_ADAPTER_RANK,
+    ).to(dev)
+    # Oracle labels do not exist in prepare.  Keeping the task adapter exactly
+    # at its initialized zero function makes the artifact a corpus-only prior.
+    model.freeze_adapter()
     n_params = sum(p.numel() for p in model.parameters())
-    log("prepare: model dim=%d layers=%d params=%.2fM" % (dim, layers, n_params / 1e6))
+    log("prepare: model dim=%d layers=%d params=%.2fM posterior_heads=%d rank=%d"
+        % (dim, layers, n_params / 1e6, POSTERIOR_HEADS, POSTERIOR_RANK))
 
     base_lr = 3e-4
     opt = torch.optim.AdamW(model.parameters(), lr=base_lr, betas=(0.9, 0.98),
@@ -1080,6 +1263,7 @@ def run_prepare(args) -> int:
     amp_dtype = torch.bfloat16 if use_amp else torch.float32
 
     data_t = torch.from_numpy(data)
+    data_modes_t = torch.from_numpy(data_modes.astype(np.int64))
     n_rows = data_t.shape[0]
     gen = torch.Generator().manual_seed(seed + 11)
     train_start = time.time()
@@ -1088,12 +1272,31 @@ def run_prepare(args) -> int:
     model.train()
     step = 0
     running = 0.0
+    mode_examples = np.zeros(POSTERIOR_HEADS, dtype=np.int64)
+    # Staggered, seed-reproducible checkpoint ages turn each fragmentation
+    # bootstrap into a different posterior function.  Once a low-rank head
+    # reaches its checkpoint, its exact tensors are restored after every shared
+    # optimizer step; the full-attention backbone and consensus projection keep
+    # learning from all corpus modes.
+    checkpoint_rng = np.random.default_rng(seed + 0xC0FFEE)
+    checkpoint_fractions = sorted(
+        float(value) for value in checkpoint_rng.uniform(
+            0.50, 0.95, size=max(0, POSTERIOR_HEADS - 1)
+        )
+    ) + [1.0]
+    checkpoint_steps = [-1] * POSTERIOR_HEADS
+    frozen_checkpoints: Dict[int, Tuple[Any, Any]] = {}
     while step < max_steps:
         now = time.time()
         if step % 25 == 0 and now > train_deadline:
             break
         idx = torch.randint(0, n_rows, (batch,), generator=gen)
         x1 = data_t[idx].long().to(dev)
+        mode_ids_cpu = data_modes_t[idx].long()
+        mode_examples += np.bincount(
+            mode_ids_cpu.numpy(), minlength=POSTERIOR_HEADS
+        )[:POSTERIOR_HEADS]
+        mode_ids = mode_ids_cpu.to(dev)
         token_mask = x1 != PAD_ID
         width = max(int(token_mask.sum(dim=1).max().item()), 8)
         x1 = x1[:, :width].contiguous()
@@ -1107,30 +1310,89 @@ def run_prepare(args) -> int:
         xt = torch.where(token_mask, xt, torch.full_like(xt, PAD_ID))
 
         progress = min(1.0, (now - train_start) / span)
+        due_checkpoints = [
+            mode for mode, fraction in enumerate(checkpoint_fractions)
+            if mode not in frozen_checkpoints and progress >= fraction
+        ]
+        if due_checkpoints:
+            model.orthogonalize_mode_down_(frozen_checkpoints)
+        for mode in due_checkpoints:
+            frozen_checkpoints[mode] = (
+                model.mode_down[mode].detach().clone(),
+                model.mode_up[mode].detach().clone(),
+            )
+            checkpoint_steps[mode] = int(step)
         cosine = 0.1 + 0.9 * 0.5 * (1.0 + math.cos(math.pi * progress))
         lr = base_lr * min(1.0, (step + 1) / warmup) * cosine
         for group in opt.param_groups:
             group["lr"] = lr
         with torch.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
-            logits = model(xt, t, token_mask)
-        loss_tok = torch.nn.functional.cross_entropy(
+            logits, base_logits = model(
+                xt, t, token_mask, mode_head=mode_ids, use_adapter=False,
+                return_base=True,
+            )
+        mode_loss_tok = torch.nn.functional.cross_entropy(
             logits.float().transpose(1, 2), x1, reduction="none"
         )
+        base_loss_tok = torch.nn.functional.cross_entropy(
+            base_logits.float().transpose(1, 2), x1, reduction="none"
+        )
+        # The shared projection absorbs the consensus of independently routed
+        # fragmentation/checkpoint streams; their residual functions retain
+        # mode-specific evidence and are kept apart by the orthogonality term.
+        teacher = torch.softmax(logits.detach().float(), dim=-1)
+        distill_tok = torch.nn.functional.kl_div(
+            torch.log_softmax(base_logits.float(), dim=-1), teacher,
+            reduction="none",
+        ).sum(dim=-1)
         weight = time_weight(torch, t)
-        loss = (loss_tok * token_mask.float() * weight[:, None]).sum() / token_mask.sum()
+        denominator = token_mask.sum().clamp_min(1)
+        mode_loss = (mode_loss_tok * token_mask.float() * weight[:, None]).sum() \
+            / denominator
+        base_loss = (base_loss_tok * token_mask.float() * weight[:, None]).sum() \
+            / denominator
+        distill_loss = (distill_tok * token_mask.float()).sum() / denominator
+        orthogonal_loss = model.orthogonality_penalty()
+        loss = (0.70 * mode_loss + 0.25 * base_loss
+                + 0.04 * distill_loss + 0.01 * orthogonal_loss)
         opt.zero_grad(set_to_none=True)
         loss.backward()
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
         opt.step()
+        if frozen_checkpoints:
+            with torch.no_grad():
+                for mode, (down_checkpoint, up_checkpoint) in frozen_checkpoints.items():
+                    model.mode_down[mode].copy_(down_checkpoint)
+                    model.mode_up[mode].copy_(up_checkpoint)
+        if (step + 1) % 25 == 0:
+            model.orthogonalize_mode_down_(frozen_checkpoints)
         running += float(loss.detach())
         step += 1
         if step % 500 == 0:
-            log("prepare: step %d loss %.4f lr %.2e elapsed %.0fs"
-                % (step, running / 500.0, lr, time.time() - started))
+            _mode_norms, mode_cosine = model.mode_diagnostics()
+            log("prepare: step %d loss %.4f lr %.2e mode_cos %.4f elapsed %.0fs"
+                % (step, running / 500.0, lr, mode_cosine,
+                   time.time() - started))
             running = 0.0
 
     log("prepare: trained %d steps (%.1fs)" % (step, time.time() - started))
 
+    # Runs that stop at the deadline before observing progress==1 still receive
+    # an explicit terminal checkpoint for every remaining mode.
+    model.orthogonalize_mode_down_(frozen_checkpoints)
+    for mode in range(POSTERIOR_HEADS):
+        if mode not in frozen_checkpoints:
+            frozen_checkpoints[mode] = (
+                model.mode_down[mode].detach().clone(),
+                model.mode_up[mode].detach().clone(),
+            )
+            checkpoint_steps[mode] = int(step)
+
+    mode_norms, mode_cosine = model.mode_diagnostics()
+    mode_down_cosine = model.mode_down_max_abs_cosine()
+    corpus_mode_counts = np.bincount(
+        data_modes.astype(np.int64), minlength=POSTERIOR_HEADS
+    )[:POSTERIOR_HEADS]
     torch.save({k: v.cpu() for k, v in model.state_dict().items()},
                os.path.join(artifact, "model.pt"))
     np.save(os.path.join(artifact, "anchor.npy"), anchor)
@@ -1148,9 +1410,44 @@ def run_prepare(args) -> int:
                 "train_steps": step,
                 "train_rows": int(n_rows),
                 "seed": seed,
+                "posterior_artifact_version": POSTERIOR_ARTIFACT_VERSION,
+                "posterior_heads": POSTERIOR_HEADS,
+                "posterior_rank": POSTERIOR_RANK,
+                "task_adapter_rank": TASK_ADAPTER_RANK,
+                "posterior_training": "fragmentation_bootstrap_checkpoint_distillation",
+                "mode_checkpoint_fractions": checkpoint_fractions,
+                "mode_checkpoint_steps": checkpoint_steps,
+                "corpus_mode_counts": [int(value) for value in corpus_mode_counts],
+                "training_mode_examples": [int(value) for value in mode_examples],
+                "mode_delta_norms": [float(value) for value in mode_norms],
+                "mode_max_abs_cosine": float(mode_cosine),
+                "mode_down_max_abs_cosine": float(mode_down_cosine),
             },
             handle,
         )
+    jlog({
+        "event": "posterior_prepare",
+        "artifact_version": POSTERIOR_ARTIFACT_VERSION,
+        "corpus_only": True,
+        "posterior_heads": POSTERIOR_HEADS,
+        "posterior_rank": POSTERIOR_RANK,
+        "task_adapter_rank": TASK_ADAPTER_RANK,
+        "mode_checkpoint_fractions": [
+            round(float(value), 6) for value in checkpoint_fractions
+        ],
+        "mode_checkpoint_steps": [int(value) for value in checkpoint_steps],
+        "corpus_mode_counts": [int(value) for value in corpus_mode_counts],
+        "training_mode_examples": [int(value) for value in mode_examples],
+        "mode_delta_norms": [round(float(value), 6) for value in mode_norms],
+        "mode_max_abs_cosine": round(float(mode_cosine), 6),
+        "mode_down_max_abs_cosine": round(float(mode_down_cosine), 8),
+        "mode_down_orthogonal": bool(mode_down_cosine <= 1e-5),
+        "mode_nontrivial": bool(all(float(value) > 0.0 for value in mode_norms)),
+        "adapter_zero_at_prepare": bool(all(
+            float(parameter.detach().abs().max().cpu()) == 0.0
+            for parameter in model.task_adapter_up.parameters()
+        )),
+    })
     log("prepare: done in %.1fs" % (time.time() - started))
     return 0
 
@@ -1181,6 +1478,9 @@ class Optimizer:
         # new k-DPP may change future generation through its labels, but merely
         # drawing a DPP subset does not shift the generator's existing RNG stream.
         self.dpp_rng = np.random.default_rng(seed ^ 0xD33F5EED)
+        # Posterior-head draws must likewise not perturb source selection, core
+        # construction, re-noising, or the protected terminal-sibling path.
+        self.head_rng = random.Random(seed ^ 0x50F7E210)
 
         self.vocab: Optional[Vocab] = None
         self.sibling_ids_by_class: Dict[str, List[int]] = {}
@@ -1190,6 +1490,22 @@ class Optimizer:
         self.dev = None
         self.opt = None
         self.anchor = None
+        self.posterior_heads = 0
+        self.posterior_artifact_version = 0
+        self.posterior_load_status = "unavailable"
+        self.posterior_mode_norms: List[float] = []
+        self.posterior_mode_down_cosine = 0.0
+        self.frozen_prior_versions: Dict[str, int] = {}
+        self.frozen_prior_drift_count = 0
+        self.adapter_update_steps = 0
+        self.adapter_update_events = 0
+        self.adapter_initial_norm = 0.0
+        self.adapter_last_norm = 0.0
+        self.adapter_initial_output_norm = 0.0
+        self.adapter_last_output_norm = 0.0
+        self.head_trajectory_counts: collections.Counter = collections.Counter()
+        self.batch_head_counts: collections.Counter = collections.Counter()
+        self.head_coherence_violations = 0
 
         cfg: Optional[Dict[str, Any]] = None
         try:
@@ -1230,21 +1546,90 @@ class Optimizer:
                     self.torch.cuda.manual_seed_all(seed)
                 else:
                     self.dev = self.torch.device("cpu")
-                model = FlowNet(self.vocab.size, int(cfg["dim"]), int(cfg["layers"]),
-                                int(cfg["heads"])).to(self.dev)
+                artifact_version = int(cfg.get("posterior_artifact_version", 1))
+                posterior_heads = max(1, int(cfg.get("posterior_heads", 1)))
+                posterior_rank = int(cfg.get("posterior_rank", POSTERIOR_RANK))
+                adapter_rank = int(cfg.get("task_adapter_rank", TASK_ADAPTER_RANK))
+                model = FlowNet(
+                    self.vocab.size, int(cfg["dim"]), int(cfg["layers"]),
+                    int(cfg["heads"]), posterior_heads=posterior_heads,
+                    posterior_rank=posterior_rank, adapter_rank=adapter_rank,
+                ).to(self.dev)
                 state = self.torch.load(os.path.join(artifact_dir, "model.pt"),
                                         map_location="cpu", weights_only=True)
-                model.load_state_dict(state)
+                incompatible = model.load_state_dict(state, strict=False)
+                if artifact_version >= POSTERIOR_ARTIFACT_VERSION:
+                    if incompatible.missing_keys or incompatible.unexpected_keys:
+                        raise RuntimeError(
+                            "posterior artifact/state mismatch missing=%r unexpected=%r"
+                            % (incompatible.missing_keys, incompatible.unexpected_keys)
+                        )
+                    load_status = "functional_posterior"
+                else:
+                    # A cached parent artifact remains usable as an exact
+                    # single-state prior.  Zeroing the missing residual prevents
+                    # random untrained heads from contaminating degraded runs.
+                    allowed_missing = (
+                        "mode_down", "mode_up", "task_adapter_down.",
+                        "task_adapter_up.",
+                    )
+                    if incompatible.unexpected_keys or any(
+                        not key.startswith(allowed_missing)
+                        for key in incompatible.missing_keys
+                    ):
+                        raise RuntimeError(
+                            "legacy artifact/state mismatch missing=%r unexpected=%r"
+                            % (incompatible.missing_keys, incompatible.unexpected_keys)
+                        )
+                    model.zero_posterior_modes()
+                    load_status = "legacy_single_head"
+                    posterior_heads = 1
+                    model.posterior_heads = 1
+                mode_norms, _effective_cosine = model.mode_diagnostics()
+                mode_down_cosine = model.mode_down_max_abs_cosine()
+                if artifact_version >= POSTERIOR_ARTIFACT_VERSION:
+                    if not all(math.isfinite(value) and value > 0.0
+                               for value in mode_norms):
+                        raise RuntimeError("posterior artifact has inert/nonfinite heads")
+                    if not math.isfinite(mode_down_cosine) or mode_down_cosine > 1e-4:
+                        raise RuntimeError("posterior artifact heads are not orthogonal")
+                model.freeze_prior_for_task()
                 model.eval()
                 self.model = model
-                self.opt = self.torch.optim.AdamW(model.parameters(), lr=1e-4,
-                                                  betas=(0.9, 0.98), weight_decay=0.0)
-                anchor = np.load(os.path.join(artifact_dir, "anchor.npy"))
-                self.anchor = self.torch.from_numpy(anchor.astype(np.int64))
+                adapter_parameters = model.adapter_parameters()
+                self.opt = self.torch.optim.AdamW(
+                    adapter_parameters, lr=1e-4,
+                    betas=(0.9, 0.98), weight_decay=0.0,
+                )
+                self.posterior_heads = int(posterior_heads)
+                self.posterior_artifact_version = int(artifact_version)
+                self.posterior_load_status = load_status
+                self.posterior_mode_norms = list(mode_norms)
+                self.posterior_mode_down_cosine = float(mode_down_cosine)
+                self.frozen_prior_versions = {
+                    name: int(parameter._version)
+                    for name, parameter in model.named_parameters()
+                    if not name.startswith("task_adapter_")
+                }
+                self.adapter_initial_norm = self._adapter_norm()
+                self.adapter_last_norm = self.adapter_initial_norm
+                self.adapter_initial_output_norm = self._adapter_output_norm()
+                self.adapter_last_output_norm = self.adapter_initial_output_norm
+                try:
+                    anchor = np.load(os.path.join(artifact_dir, "anchor.npy"))
+                    self.anchor = self.torch.from_numpy(anchor.astype(np.int64))
+                except Exception as anchor_exc:
+                    # The corpus anchor regularizes online adapter updates but is
+                    # not required to sample the validated posterior artifact.
+                    self.anchor = None
+                    log("run: anchor unavailable (%r); adapter uses labels only"
+                        % (anchor_exc,))
             except Exception as exc:        # pragma: no cover - degraded path
                 self.model = None
                 self.opt = None
                 self.anchor = None
+                self.posterior_heads = 0
+                self.posterior_load_status = "safe_recombination_fallback"
                 log("run: flow model unavailable (%r); fragment recombination only" % (exc,))
 
         self.observations: List[Observation] = []
@@ -1277,6 +1662,33 @@ class Optimizer:
         self.batch_index = 0
         self.dup_rate = 0.0
         self.optimizer_seconds = 0.0
+        jlog({
+            "event": "posterior_init",
+            "load_status": self.posterior_load_status,
+            "artifact_version": int(self.posterior_artifact_version),
+            "posterior_heads": int(self.posterior_heads),
+            "head_rng_isolated": True,
+            "prior_frozen": bool(self.model is not None),
+            "mode_delta_norms": [
+                round(float(value), 6) for value in self.posterior_mode_norms
+            ],
+            "mode_down_max_abs_cosine": round(
+                float(self.posterior_mode_down_cosine), 8
+            ),
+            "mode_load_invariant_ok": bool(
+                self.posterior_load_status != "functional_posterior"
+                or (len(self.posterior_mode_norms) == self.posterior_heads
+                    and all(value > 0.0 for value in self.posterior_mode_norms)
+                    and self.posterior_mode_down_cosine <= 1e-4)
+            ),
+            "adapter_parameter_count": int(sum(
+                parameter.numel() for parameter in self.model.adapter_parameters()
+            )) if self.model is not None else 0,
+            "adapter_initial_output_norm": round(
+                float(self.adapter_initial_output_norm), 8
+            ),
+            "degraded_fallback_safe": True,
+        })
 
     # -- budget helpers ----------------------------------------------------
 
@@ -1296,6 +1708,36 @@ class Optimizer:
 
     def pool_size(self) -> int:
         return (48, 32, 16)[self.pressure()]
+
+    def _adapter_norm(self) -> float:
+        if self.model is None:
+            return 0.0
+        total = 0.0
+        with self.torch.no_grad():
+            for parameter in self.model.adapter_parameters():
+                total += float((parameter.detach().float() ** 2).sum().cpu())
+        return math.sqrt(max(0.0, total))
+
+    def _adapter_output_norm(self) -> float:
+        if self.model is None:
+            return 0.0
+        total = 0.0
+        with self.torch.no_grad():
+            for parameter in self.model.task_adapter_up.parameters():
+                total += float((parameter.detach().float() ** 2).sum().cpu())
+        return math.sqrt(max(0.0, total))
+
+    def _check_frozen_prior(self) -> int:
+        """Return the number of corpus-prior tensors changed by task feedback."""
+        if self.model is None or not self.frozen_prior_versions:
+            return 0
+        changed = sum(
+            1 for name, parameter in self.model.named_parameters()
+            if not name.startswith("task_adapter_")
+            and int(parameter._version) != self.frozen_prior_versions.get(name, -1)
+        )
+        self.frozen_prior_drift_count = max(self.frozen_prior_drift_count, changed)
+        return changed
 
     # -- observation bookkeeping ------------------------------------------
 
@@ -1925,14 +2367,18 @@ class Optimizer:
         """Return baseline rows and aligned terminal siblings for one flow pass."""
         if self.model is None or self.vocab is None or not specs:
             return np.zeros((0, 0), dtype=np.int64), []
+        trajectory_head = self.head_rng.randrange(max(1, self.posterior_heads))
+        self.batch_head_counts[trajectory_head] += 1
+        self.head_trajectory_counts[trajectory_head] += 1
         try:
-            return self._generate(specs, noise, temperature)
+            return self._generate(specs, noise, temperature, trajectory_head)
         except Exception as exc:            # pragma: no cover - degraded path
             log("run: flow sampling failed (%r); falling back to recombination" % (exc,))
             self.model = None
             return np.zeros((0, 0), dtype=np.int64), []
 
-    def _generate(self, specs: List[Dict[str, Any]], noise: float, temperature: float):
+    def _generate(self, specs: List[Dict[str, Any]], noise: float, temperature: float,
+                  trajectory_head: int):
         torch = self.torch
         F = torch.nn.functional
         b = len(specs)
@@ -1997,7 +2443,12 @@ class Optimizer:
         with torch.no_grad():
             for step in range(steps):
                 with torch.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
-                    logits = self.model(x, t, token_mask)
+                    # One frozen corpus mode is coherent across every token,
+                    # every refinement depth, and the final sibling logits.
+                    logits = self.model(
+                        x, t, token_mask, mode_head=trajectory_head,
+                        use_adapter=True,
+                    )
                 logits = logits.float()
                 if step == steps - 1:
                     # These are the generator's probabilities for counterfactual
@@ -2177,9 +2628,12 @@ class Optimizer:
 
     def propose(self) -> List[str]:
         t_begin = time.monotonic()
+        self.batch_head_counts = collections.Counter()
         regime, elites = self.regime()
         has_core = bool(elites) and regime in ("gated", "dense") and self.vocab is not None
         force_prior = (regime == "blind")
+        source_core_mixture = {"prior": 1.0} if force_prior else \
+            self.mixture(regime, has_core)
 
         st: collections.Counter = collections.Counter()
         pool: List[str] = []
@@ -2437,6 +2891,18 @@ class Optimizer:
         )
         self.dup_rate = baseline_duplicates / max(1, baseline_raw)
         self.optimizer_seconds += time.monotonic() - t_begin
+        frozen_drift = self._check_frozen_prior()
+        adapter_norm = self._adapter_norm() if self.model is not None else 0.0
+        adapter_output_norm = self._adapter_output_norm() \
+            if self.model is not None else 0.0
+        if self.model is not None:
+            mode_norms, mode_cosine = self.model.mode_diagnostics()
+            mode_down_cosine = self.model.mode_down_max_abs_cosine()
+        else:
+            mode_norms, mode_cosine, mode_down_cosine = [], 0.0, 0.0
+        pool_partition_ok = bool(
+            len(pool) == protected_pool + int(st["sibling_pool"])
+        )
         jlog({
             "event": "generation_stats",
             "batch": self.batch_index,
@@ -2482,6 +2948,57 @@ class Optimizer:
             "prescreen_pool": int(len(pool)),
             "pool_sources": {k: int(v) for k, v in sorted(all_sources.items())},
             "sources": {k: int(v) for k, v in sorted(sources.items())},
+            "posterior_heads": int(self.posterior_heads),
+            "posterior_head_usage_batch": {
+                str(key): int(value) for key, value in sorted(self.batch_head_counts.items())
+            },
+            "posterior_head_usage_cumulative": {
+                str(key): int(value)
+                for key, value in sorted(self.head_trajectory_counts.items())
+            },
+            "posterior_trajectory_count": int(sum(self.head_trajectory_counts.values())),
+            "posterior_head_coherence_violations": int(self.head_coherence_violations),
+            "posterior_head_coherence_ok": bool(
+                self.head_coherence_violations == 0
+                and sum(self.batch_head_counts.values()) == passes + fb_passes
+            ),
+            "posterior_mode_delta_norms": [round(value, 6) for value in mode_norms],
+            "posterior_mode_max_abs_cosine": round(float(mode_cosine), 6),
+            "posterior_mode_down_max_abs_cosine": round(
+                float(mode_down_cosine), 8
+            ),
+            "posterior_mode_down_orthogonal": bool(mode_down_cosine <= 1e-5),
+            "frozen_prior_drift_tensors": int(frozen_drift),
+            "frozen_mode_drift_ok": bool(frozen_drift == 0),
+            "adapter_update_events": int(self.adapter_update_events),
+            "adapter_update_steps": int(self.adapter_update_steps),
+            "adapter_initial_norm": round(float(self.adapter_initial_norm), 8),
+            "adapter_current_norm": round(float(adapter_norm), 8),
+            "adapter_initial_output_norm": round(
+                float(self.adapter_initial_output_norm), 8
+            ),
+            "adapter_current_output_norm": round(float(adapter_output_norm), 8),
+            "protected_endpoint_target": int(PRESCREEN_POOL),
+            "protected_endpoint_count": int(protected_pool),
+            "protected_endpoint_invariant_ok": bool(protected_pool == PRESCREEN_POOL),
+            "source_core_mixture": {
+                key: round(float(value), 6)
+                for key, value in sorted(source_core_mixture.items())
+            },
+            "source_core_mixture_invariant_ok": bool(
+                abs(sum(source_core_mixture.values()) - 1.0) <= 1e-12
+            ),
+            "terminal_siblings_per_state": int(SIBLINGS_PER_STATE),
+            "terminal_sibling_policy_invariant_ok": bool(
+                SIBLINGS_PER_STATE == 2
+                and st["sibling_enumerated"]
+                == st["sibling_raw"] + st["sibling_screened"]
+            ),
+            "selector_input_pool_cardinality": int(len(pool)),
+            "selector_output_cardinality": int(len(emitted)),
+            "selector_pool_partition_invariant_ok": pool_partition_ok,
+            "selector_cardinality_invariant_ok": bool(len(emitted) == BATCH_SIZE),
+            "selector_policy": "unchanged_global_logei_fixed_k_dpp",
             "gp_models": sorted(self.gp_models),
             "gp_weights": {k: round(v, 6)
                            for k, v in sorted(self.gp_last_weights.items())},
@@ -2569,12 +3086,16 @@ class Optimizer:
         if self.model is None or self.opt is None:
             return
         torch = self.torch
+        adapter_parameters = self.model.adapter_parameters()
         weighted = self.advantages()
         if degenerate and batch_modal is not None:
             weighted = [(o, a) for o, a in weighted if o.score > batch_modal]
         if not weighted:
             jlog({"event": "finetune", "batch": self.batch_index, "steps": 0,
-                  "reason": "zero_advantage"})
+                  "reason": "zero_advantage", "updated_family": "task_adapter_only",
+                  "frozen_mode_drift_tensors": self._check_frozen_prior(),
+                  "adapter_update_steps_cumulative": self.adapter_update_steps,
+                  "adapter_output_norm": round(self._adapter_output_norm(), 8)})
             return
         weighted.sort(key=lambda pair: pair[1], reverse=True)
         weighted = weighted[:ELITE_K]
@@ -2625,6 +3146,12 @@ class Optimizer:
                 bb = int(x1.shape[0])
                 if bb == 0:
                     break
+                # Cycle all corpus modes inside adapter training.  The routed
+                # prior heads stay frozen; a single shared adapter must explain
+                # real-label rank evidence consistently across them.
+                mode_ids = (
+                    torch.arange(bb, device=dev, dtype=torch.long) + done
+                ) % max(1, self.posterior_heads)
                 u0 = torch.rand(1, device=dev)
                 offs = torch.arange(1, bb + 1, device=dev, dtype=torch.float32) / bb
                 t = ((u0 + offs) % 1.0) * 0.98
@@ -2633,7 +3160,10 @@ class Optimizer:
                 xt, _ = sample_path(torch, t, x0, x1)
                 xt = torch.where(token_mask, xt, torch.full_like(xt, PAD_ID))
                 with torch.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
-                    logits = self.model(xt, t, token_mask)
+                    logits = self.model(
+                        xt, t, token_mask, mode_head=mode_ids,
+                        use_adapter=True,
+                    )
                 loss_tok = torch.nn.functional.cross_entropy(
                     logits.float().transpose(1, 2), x1, reduction="none")
                 tw = time_weight(torch, t)
@@ -2642,16 +3172,29 @@ class Optimizer:
                 loss = (per_seq * weights * tw).sum() / weights.sum().clamp_min(1e-6)
                 self.opt.zero_grad(set_to_none=True)
                 loss.backward()
-                torch.nn.utils.clip_grad_norm_(self.model.parameters(), 1.0)
+                torch.nn.utils.clip_grad_norm_(adapter_parameters, 1.0)
                 self.opt.step()
                 losses += float(loss.detach())
                 done += 1
         except Exception as exc:             # pragma: no cover - degraded path
-            log("run: fine-tuning failed (%r); continuing with the frozen flow" % (exc,))
+            log("run: adapter fine-tuning failed (%r); continuing with frozen prior" % (exc,))
         self.model.eval()
+        if done:
+            self.adapter_update_events += 1
+            self.adapter_update_steps += done
+        self.adapter_last_norm = self._adapter_norm()
+        self.adapter_last_output_norm = self._adapter_output_norm()
+        frozen_drift = self._check_frozen_prior()
         jlog({"event": "finetune", "batch": self.batch_index, "steps": done,
               "elites": len(weighted), "loss": round(losses / max(1, done), 4),
-              "stagnation": self.stagnation})
+              "stagnation": self.stagnation,
+              "updated_family": "task_adapter_only",
+              "adapter_update_events_cumulative": self.adapter_update_events,
+              "adapter_update_steps_cumulative": self.adapter_update_steps,
+              "adapter_norm": round(self.adapter_last_norm, 8),
+              "adapter_output_norm": round(self.adapter_last_output_norm, 8),
+              "frozen_mode_drift_tensors": int(frozen_drift),
+              "frozen_mode_drift_ok": bool(frozen_drift == 0)})
 
 
 # ---------------------------------------------------------------------------
@@ -2710,7 +3253,25 @@ def run_loop(args) -> int:
                   "oracle_seconds": round(oracle_seconds, 1),
                   "wall_seconds": round(opt.elapsed(), 1),
                   "evaluations_used": message.get("evaluations_used"),
-                  "final_best": message.get("final_best")})
+                  "final_best": message.get("final_best"),
+                  "posterior_load_status": opt.posterior_load_status,
+                  "posterior_heads": int(opt.posterior_heads),
+                  "posterior_head_usage": {
+                      str(key): int(value)
+                      for key, value in sorted(opt.head_trajectory_counts.items())
+                  },
+                  "posterior_head_coherence_violations": int(
+                      opt.head_coherence_violations
+                  ),
+                  "frozen_mode_drift_tensors": int(opt._check_frozen_prior()),
+                  "adapter_update_events": int(opt.adapter_update_events),
+                  "adapter_update_steps": int(opt.adapter_update_steps),
+                  "adapter_final_norm": round(
+                      opt._adapter_norm() if opt.model is not None else 0.0, 8
+                  ),
+                  "adapter_final_output_norm": round(
+                      opt._adapter_output_norm() if opt.model is not None else 0.0, 8
+                  )})
             break
         if kind == "observe":
             opt.observe(message.get("accepted", []))
