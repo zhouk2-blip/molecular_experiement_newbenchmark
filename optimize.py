@@ -86,6 +86,7 @@ from __future__ import annotations
 
 import argparse
 import collections
+import copy
 import hashlib
 import json
 import math
@@ -1061,11 +1062,9 @@ def run_prepare(args) -> int:
         dev = torch.device("cuda:0")
         torch.cuda.manual_seed_all(seed)
         dim, layers, heads, batch = 384, 12, 6, 192
-        train_deadline = started + 3050.0
     else:
         dev = torch.device("cpu")
         dim, layers, heads, batch = 192, 4, 4, 64
-        train_deadline = started + 1500.0
 
     model = FlowNet(vocab.size, dim, layers, heads).to(dev)
     n_params = sum(p.numel() for p in model.parameters())
@@ -1074,7 +1073,9 @@ def run_prepare(args) -> int:
     base_lr = 3e-4
     opt = torch.optim.AdamW(model.parameters(), lr=base_lr, betas=(0.9, 0.98),
                             weight_decay=0.01)
-    max_steps = 40000
+    # Hold the inherited prior at its observed 15,800-step training state so
+    # this run-phase experiment is not confounded by filesystem timing.
+    max_steps = 15800
     warmup = 400
     use_amp = dev.type == "cuda"
     amp_dtype = torch.bfloat16 if use_amp else torch.float32
@@ -1083,15 +1084,11 @@ def run_prepare(args) -> int:
     n_rows = data_t.shape[0]
     gen = torch.Generator().manual_seed(seed + 11)
     train_start = time.time()
-    span = max(60.0, train_deadline - train_start)
 
     model.train()
     step = 0
     running = 0.0
     while step < max_steps:
-        now = time.time()
-        if step % 25 == 0 and now > train_deadline:
-            break
         idx = torch.randint(0, n_rows, (batch,), generator=gen)
         x1 = data_t[idx].long().to(dev)
         token_mask = x1 != PAD_ID
@@ -1106,7 +1103,7 @@ def run_prepare(args) -> int:
         xt, _ = sample_path(torch, t, x0, x1)
         xt = torch.where(token_mask, xt, torch.full_like(xt, PAD_ID))
 
-        progress = min(1.0, (now - train_start) / span)
+        progress = min(1.0, step / max(1, max_steps - 1))
         cosine = 0.1 + 0.9 * 0.5 * (1.0 + math.cos(math.pi * progress))
         lr = base_lr * min(1.0, (step + 1) / warmup) * cosine
         for group in opt.param_groups:
@@ -2175,7 +2172,7 @@ class Optimizer:
 
     # -- batch assembly ----------------------------------------------------
 
-    def propose(self) -> List[str]:
+    def propose(self, defer_selection: bool = False) -> List[str]:
         t_begin = time.monotonic()
         regime, elites = self.regime()
         has_core = bool(elites) and regime in ("gated", "dense") and self.vocab is not None
@@ -2390,7 +2387,10 @@ class Optimizer:
             fallback_sibling = base_source in FALLBACK_SOURCES
             offer(smi, sibling_source, fallback_sibling, 1.0, sibling=True)
 
-        selected = self.prescreen(pool)
+        # Inner-search callers can expose every valid endpoint and terminal
+        # sibling before the one campaign selector is allowed to discard any.
+        selected = (list(range(len(pool))) if defer_selection
+                    else self.prescreen(pool))
         emitted = [pool[index] for index in selected]
         selected_sources = [pool_sources[index] for index in selected]
         sources = collections.Counter(selected_sources)
@@ -2479,6 +2479,7 @@ class Optimizer:
                 == st["sibling_raw"] + st["sibling_screened"]
             ),
             "invariant_ok": bool(bucket_sum == st["raw"]),
+            "selection_deferred": bool(defer_selection),
             "prescreen_pool": int(len(pool)),
             "pool_sources": {k: int(v) for k, v in sorted(all_sources.items())},
             "sources": {k: int(v) for k, v in sorted(sources.items())},
@@ -2659,6 +2660,305 @@ class Optimizer:
 # ---------------------------------------------------------------------------
 
 
+def canonical_smiles(smiles: str) -> str:
+    mol = Chem.MolFromSmiles(smiles)
+    if mol is None:
+        return smiles
+    return Chem.MolToSmiles(mol, canonical=True, isomericSmiles=True)
+
+
+class SurrogateDistilledInnerSearch:
+    """Run independent local-preference flow particles between oracle batches."""
+
+    def __init__(self, artifact_dir: str, device: str, seed: int,
+                 initial_observations: Sequence[Dict[str, Any]],
+                 total_rounds: int):
+        self.started = time.monotonic()
+        self.seed = int(seed)
+        self.physical_round = 0
+        self.live = Optimizer(artifact_dir, device, seed)
+        for entry in initial_observations:
+            self.live.add_observation(
+                canonical_smiles(entry.get("canonical_smiles")
+                                 or entry["smiles"]),
+                float(entry["score"]),
+            )
+        self.live.total_rounds = max(1, int(total_rounds))
+        outer = self._snapshot_process_rng()
+        self.particles: List[Optimizer] = []
+        for particle_index in range(3):
+            particle_seed = seed ^ 0x4D3C2B1A ^ (
+                (particle_index + 1) * 0x45D9F3B
+            )
+            particle = Optimizer(artifact_dir, device, particle_seed)
+            particle.total_rounds = self.live.total_rounds
+            self.particles.append(particle)
+        self._restore_process_rng(outer)
+        self.inner_generations = max(
+            3, int(math.ceil(math.log2(self.live.total_rounds + 1)))
+        )
+        self.total_inner_candidates = 0
+        self.total_pseudo_labels = 0
+        self.total_inner_updates = 0
+        self.total_pairwise_comparisons = 0
+        self.total_final_endpoints = 0
+        self.last_preferred_endpoints: List[str] = []
+        self.cardinality_ok = True
+        self.uniqueness_ok = True
+
+    def _snapshot_process_rng(self) -> Dict[str, Any]:
+        torch = self.live.torch
+        numpy_state = np.random.get_state()
+        return {
+            "python": copy.deepcopy(random.getstate()),
+            "numpy": (numpy_state[0], numpy_state[1].copy(), numpy_state[2],
+                      numpy_state[3], numpy_state[4]),
+            "torch_cpu": (torch.get_rng_state().clone()
+                          if torch is not None else None),
+            "torch_cuda": ([state.clone() for state in
+                            torch.cuda.get_rng_state_all()]
+                           if torch is not None and torch.cuda.is_available()
+                           else []),
+        }
+
+    def _restore_process_rng(self, snapshot: Dict[str, Any]) -> None:
+        random.setstate(copy.deepcopy(snapshot["python"]))
+        state = snapshot["numpy"]
+        np.random.set_state((state[0], state[1].copy(), state[2],
+                             state[3], state[4]))
+        torch = self.live.torch
+        if torch is not None and snapshot["torch_cpu"] is not None:
+            torch.set_rng_state(snapshot["torch_cpu"].clone())
+            if snapshot["torch_cuda"] and torch.cuda.is_available():
+                torch.cuda.set_rng_state_all(
+                    [value.clone() for value in snapshot["torch_cuda"]]
+                )
+
+    def _reset_clone(self, clone: Optimizer) -> None:
+        live = self.live
+        if clone.model is not None and live.model is not None:
+            clone.model.load_state_dict(live.model.state_dict())
+            clone.model.eval()
+            clone.opt = clone.torch.optim.AdamW(
+                clone.model.parameters(), lr=1e-4,
+                betas=(0.9, 0.98), weight_decay=0.0,
+            )
+        # Each particle begins from the same real-label policy but owns every
+        # pseudo-label, update, seen set, and RNG cursor created by its rollout.
+        clone.observations = list(live.observations)
+        clone.by_smiles = dict(live.by_smiles)
+        clone.seen = set(live.seen)
+        clone.round = live.round
+        clone.total_rounds = live.total_rounds
+        clone.degenerate_last = live.degenerate_last
+        clone.stagnation = live.stagnation
+        clone.best_top10 = list(live.best_top10)
+        clone.gp_models = {}
+        clone.gp_last_weights = {}
+        clone.gp_selector_stats = {}
+        clone.dup_rate = live.dup_rate
+        clone.started = time.monotonic()
+
+    def _distil_local_preferences(self, clone: Optimizer,
+                                  pool: Sequence[str]) -> int:
+        """Train only on surrogate-predicted child-over-local-parent wins."""
+        self.last_preferred_endpoints = []
+        if not pool or not self.live.observations:
+            return 0
+        models = self.live.gp_models or self.live.fit_gp_models()
+        weights = self.live.gp_weights(models)
+        if not models or not weights:
+            return 0
+        parents = sorted(
+            self.live.observations, key=lambda observation: observation.score,
+            reverse=True
+        )[:48]
+        parent_fps = [self.live.fingerprint(parent.smiles) for parent in parents]
+        comparisons: List[Tuple[float, int, float, float]] = []
+        for index, smiles in enumerate(pool):
+            child_fp = self.live.fingerprint(smiles)
+            if child_fp is None:
+                continue
+            similarities = [
+                float(DataStructs.TanimotoSimilarity(child_fp, parent_fp))
+                if parent_fp is not None else -1.0
+                for parent_fp in parent_fps
+            ]
+            parent_index = int(np.argmax(np.asarray(similarities)))
+            parent_score = float(parents[parent_index].score)
+            means: List[float] = []
+            variances: List[float] = []
+            component_weights: List[float] = []
+            for kind, model in models.items():
+                weight = float(weights.get(kind, 0.0))
+                predicted = self.live.gp_predict_model(model, [smiles])
+                if weight <= 0.0 or predicted is None:
+                    continue
+                mean, variance = predicted
+                means.append(float(mean[0]))
+                variances.append(float(variance[0]))
+                component_weights.append(weight)
+            if not component_weights:
+                continue
+            normalized = np.asarray(component_weights, dtype=np.float64)
+            normalized /= max(float(normalized.sum()), 1e-15)
+            predicted_score = float(np.dot(
+                normalized, np.asarray(means, dtype=np.float64)
+            ))
+            predictive_variance = float(np.dot(
+                normalized, np.asarray(variances, dtype=np.float64)
+            ))
+            margin = predicted_score - parent_score
+            preference_z = margin / math.sqrt(max(predictive_variance, 1e-12))
+            self.total_pairwise_comparisons += 1
+            if preference_z > 0.0:
+                comparisons.append(
+                    (preference_z, index, parent_score, predicted_score)
+                )
+        if not comparisons:
+            return 0
+        comparisons.sort(key=lambda item: (-item[0], item[1]))
+        keep = max(1, int(math.ceil(len(comparisons) / 3.0)))
+        self.last_preferred_endpoints = [
+            pool[index] for _z, index, _parent, _predicted
+            in comparisons[:64]
+        ]
+        for _z, index, parent_score, predicted_score in comparisons[:keep]:
+            # Magnitudes calibrate the inherited rank loss; admission is based
+            # exclusively on the local child-parent preference margin.
+            clone.add_observation(
+                pool[index], max(parent_score, predicted_score)
+            )
+        clone.finetune(False, None)
+        self.total_inner_updates += 1
+        return keep
+
+    def propose(self) -> List[str]:
+        # The live lane fits the once-per-batch real-label GP before any private
+        # pseudo-label exists; particles may query that frozen surrogate freely.
+        live_batch = [canonical_smiles(value) for value in self.live.propose()]
+        outer_rng = self._snapshot_process_rng()
+        inner_started = time.monotonic()
+        endpoints: List[str] = []
+        present = set(live_batch)
+        generation_sizes: List[List[int]] = []
+        pseudo_counts: List[List[int]] = []
+        try:
+            for particle_index, particle in enumerate(self.particles):
+                self._reset_clone(particle)
+                stream_seed = (
+                    self.seed ^ ((self.physical_round + 1) * 0x9E3779B1)
+                    ^ ((particle_index + 1) * 0x45D9F3B)
+                ) & 0x7fffffff
+                random.seed(stream_seed)
+                np.random.seed(stream_seed & 0xffffffff)
+                particle.rng.seed(stream_seed)
+                particle.np_rng = np.random.default_rng(stream_seed)
+                particle.dpp_rng = np.random.default_rng(
+                    stream_seed ^ 0xD33F5EED
+                )
+                if particle.torch is not None:
+                    particle.torch.manual_seed(stream_seed)
+                    if particle.torch.cuda.is_available():
+                        particle.torch.cuda.manual_seed_all(stream_seed)
+                particle_sizes: List[int] = []
+                particle_pseudo: List[int] = []
+                for generation in range(self.inner_generations):
+                    pool = [
+                        canonical_smiles(value) for value
+                        in particle.propose(defer_selection=True)
+                    ]
+                    particle_sizes.append(len(pool))
+                    particle_pseudo.append(
+                        self._distil_local_preferences(particle, pool)
+                    )
+                    # Intermediate candidates exist only to update this private
+                    # particle.  The oracle selector sees final rollout endpoints.
+                    if generation == self.inner_generations - 1:
+                        for smiles in self.last_preferred_endpoints:
+                            if smiles not in present:
+                                present.add(smiles)
+                                endpoints.append(smiles)
+                generation_sizes.append(particle_sizes)
+                pseudo_counts.append(particle_pseudo)
+        finally:
+            inner_seconds = time.monotonic() - inner_started
+            self._restore_process_rng(outer_rng)
+            self.live.started += inner_seconds
+
+        union = list(live_batch) + endpoints
+        indices = self.live.prescreen(union)
+        selected = [union[index] for index in indices[:BATCH_SIZE]]
+        self.live.seen.update(selected)
+        generated = sum(sum(values) for values in generation_sizes)
+        pseudo_labeled = sum(sum(values) for values in pseudo_counts)
+        self.total_inner_candidates += generated
+        self.total_pseudo_labels += pseudo_labeled
+        self.total_final_endpoints += len(endpoints)
+        self.cardinality_ok = bool(
+            self.cardinality_ok and len(selected) == BATCH_SIZE
+        )
+        self.uniqueness_ok = bool(
+            self.uniqueness_ok and len(selected) == len(set(selected))
+        )
+        jlog({
+            "event": "local_preference_particle_inner_search",
+            "physical_batch": self.physical_round + 1,
+            "independent_particles": len(self.particles),
+            "inner_generations": self.inner_generations,
+            "generation_pool_sizes_by_particle": generation_sizes,
+            "pseudo_labels_by_particle_generation": pseudo_counts,
+            "pseudo_labels": pseudo_labeled,
+            "pairwise_comparisons_cumulative": (
+                self.total_pairwise_comparisons
+            ),
+            "inner_candidates": generated,
+            "final_generation_endpoints": len(endpoints),
+            "final_selector_pool_bound": 64 * len(self.particles),
+            "intermediate_endpoints_entered_selector": 0,
+            "control_offered": len(live_batch),
+            "union_size": len(union),
+            "prebatch_gp_only": True,
+            "local_child_parent_preferences_only": True,
+            "pseudo_labels_reached_live_model": False,
+            "control_pressure_excludes_inner_seconds": round(inner_seconds, 3),
+            "global_selector_calls": 1,
+            "cardinality_ok": self.cardinality_ok,
+            "uniqueness_ok": self.uniqueness_ok,
+        })
+        return selected
+
+    def observe(self, accepted: List[Dict[str, Any]]) -> None:
+        self.live.observe(accepted)
+        self.physical_round += 1
+
+    @property
+    def optimizer_seconds(self) -> float:
+        return float(self.live.optimizer_seconds + sum(
+            particle.optimizer_seconds for particle in self.particles
+        ))
+
+    def final_diagnostics(self) -> Dict[str, Any]:
+        return {
+            "event": "local_preference_particle_inner_search_final",
+            "physical_rounds": self.physical_round,
+            "independent_particles": len(self.particles),
+            "inner_generations": self.inner_generations,
+            "total_inner_candidates": self.total_inner_candidates,
+            "total_pseudo_labels": self.total_pseudo_labels,
+            "total_inner_updates": self.total_inner_updates,
+            "total_pairwise_comparisons": self.total_pairwise_comparisons,
+            "total_final_generation_endpoints": self.total_final_endpoints,
+            "intermediate_endpoints_entered_selector": 0,
+            "local_child_parent_preferences_only": True,
+            "pseudo_labels_reached_live_model": False,
+            "untouched_live_control_every_round": True,
+            "cardinality_ok": self.cardinality_ok,
+            "uniqueness_ok": self.uniqueness_ok,
+            "fixed_prepare_steps": 15800,
+        }
+
+
 def run_loop(args) -> int:
     reader = sys.stdin
     line = reader.readline()
@@ -2673,22 +2973,19 @@ def run_loop(args) -> int:
     device = init.get("device", args.device) or args.device
     artifact = init.get("artifact_dir") or args.artifact_dir
 
-    opt = Optimizer(artifact, device, seed)
-    for entry in init.get("initial_observations", []):
-        smi = entry["smiles"]
-        mol = Chem.MolFromSmiles(smi)
-        if mol is not None:
-            smi = Chem.MolToSmiles(mol, canonical=True, isomericSmiles=True)
-        opt.add_observation(smi, float(entry["score"]))
     budget = int(init.get("budget_remaining", 290))
-    opt.total_rounds = max(1, math.ceil(budget / BATCH_SIZE))
-    log("run: device=%s budget=%d observations=%d flow=%s"
-        % (device, budget, len(opt.observations), opt.model is not None))
+    controller = SurrogateDistilledInnerSearch(
+        artifact, device, seed, init.get("initial_observations", []),
+        max(1, math.ceil(budget / BATCH_SIZE)),
+    )
+    log("run: device=%s budget=%d observations=%d flow=%s inner=local_preferences"
+        % (device, budget, len(controller.live.observations),
+           controller.live.model is not None))
 
     oracle_seconds = 0.0
     while True:
         if budget > 0:
-            batch = opt.propose()
+            batch = controller.propose()
             if not batch:
                 break
             sys.stdout.write(json.dumps({"type": "suggest", "smiles": batch},
@@ -2705,15 +3002,16 @@ def run_loop(args) -> int:
             break
         kind = message.get("type")
         if kind == "stop":
-            jlog({"event": "final", "rounds": opt.round,
-                  "optimizer_seconds": round(opt.optimizer_seconds, 1),
+            jlog(controller.final_diagnostics())
+            jlog({"event": "final", "rounds": controller.physical_round,
+                  "optimizer_seconds": round(controller.optimizer_seconds, 1),
                   "oracle_seconds": round(oracle_seconds, 1),
-                  "wall_seconds": round(opt.elapsed(), 1),
+                  "wall_seconds": round(time.monotonic() - controller.started, 1),
                   "evaluations_used": message.get("evaluations_used"),
                   "final_best": message.get("final_best")})
             break
         if kind == "observe":
-            opt.observe(message.get("accepted", []))
+            controller.observe(message.get("accepted", []))
             budget = int(message.get("budget_remaining", 0))
         else:
             break
