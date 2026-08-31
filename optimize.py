@@ -86,6 +86,7 @@ from __future__ import annotations
 
 import argparse
 import collections
+import copy
 import hashlib
 import json
 import math
@@ -2659,6 +2660,328 @@ class Optimizer:
 # ---------------------------------------------------------------------------
 
 
+def canonical_smiles(smiles: str) -> str:
+    mol = Chem.MolFromSmiles(smiles)
+    if mol is None:
+        return smiles
+    return Chem.MolToSmiles(mol, canonical=True, isomericSmiles=True)
+
+
+class StructuralNicheOptimizer(Optimizer):
+    """A fixed structural cell with its own flow policy and feedback archive."""
+
+    def __init__(self, artifact_dir: str, device: str, seed: int, niche: str):
+        super().__init__(artifact_dir, device, seed)
+        self.niche = str(niche)
+
+    def mixture(self, regime: str, has_core: bool) -> Dict[str, float]:
+        if regime == "blind":
+            return {"prior": 1.0}
+        profiles = {
+            "de_novo": {"prior": 0.70, "renoise": 0.20,
+                        "constrained": 0.10},
+            "local_analog": {"prior": 0.10, "renoise": 0.70,
+                             "constrained": 0.20},
+            "core_preserving": {"prior": 0.10, "renoise": 0.20,
+                                "constrained": 0.70},
+            "balanced": {"prior": 0.34, "renoise": 0.33,
+                         "constrained": 0.33},
+        }
+        base = dict(profiles[self.niche])
+        if not has_core:
+            base["renoise"] += base.pop("constrained", 0.0)
+        total = sum(base.values())
+        return {key: value / total for key, value in base.items()}
+
+    def t_window(self) -> Tuple[float, float]:
+        if self.niche == "local_analog":
+            return 0.58, 0.86
+        if self.niche == "de_novo":
+            return 0.16, 0.52
+        if self.niche == "core_preserving":
+            return 0.48, 0.78
+        return 0.32, 0.76
+
+
+class IsolatedPopulation:
+    """An optimizer with private Python, NumPy, CPU, and CUDA RNG streams."""
+
+    def __init__(self, name: str, optimizer: Optimizer):
+        self.name = str(name)
+        self.optimizer = optimizer
+        self.feedback_batches = 0
+        self.feedback_labels = 0
+        self.process_rng = self.snapshot_process_rng(optimizer.torch)
+
+    @staticmethod
+    def snapshot_process_rng(torch_module) -> Dict[str, Any]:
+        numpy_state = np.random.get_state()
+        snapshot: Dict[str, Any] = {
+            "python": copy.deepcopy(random.getstate()),
+            "numpy": (numpy_state[0], numpy_state[1].copy(), numpy_state[2],
+                      numpy_state[3], numpy_state[4]),
+            "torch_cpu": None,
+            "torch_cuda": [],
+        }
+        if torch_module is not None:
+            snapshot["torch_cpu"] = torch_module.get_rng_state().clone()
+            if torch_module.cuda.is_available():
+                snapshot["torch_cuda"] = [state.clone() for state in
+                                           torch_module.cuda.get_rng_state_all()]
+        return snapshot
+
+    @staticmethod
+    def restore_process_rng(snapshot: Dict[str, Any], torch_module) -> None:
+        random.setstate(copy.deepcopy(snapshot["python"]))
+        state = snapshot["numpy"]
+        np.random.set_state((state[0], state[1].copy(), state[2], state[3], state[4]))
+        if torch_module is not None and snapshot.get("torch_cpu") is not None:
+            torch_module.set_rng_state(snapshot["torch_cpu"].clone())
+            cuda_states = snapshot.get("torch_cuda", [])
+            if cuda_states and torch_module.cuda.is_available():
+                torch_module.cuda.set_rng_state_all(
+                    [value.clone() for value in cuda_states]
+                )
+
+    def call(self, fn):
+        torch_module = self.optimizer.torch
+        outer = self.snapshot_process_rng(torch_module)
+        self.restore_process_rng(self.process_rng, torch_module)
+        try:
+            return fn()
+        finally:
+            self.process_rng = self.snapshot_process_rng(torch_module)
+            self.restore_process_rng(outer, torch_module)
+
+
+class FlowMapElitesController:
+    """Pool four structural flow cells with origin-owned real-label archives."""
+
+    def __init__(self, artifact_dir: str, device: str, seed: int,
+                 initial_observations: Sequence[Dict[str, Any]],
+                 total_rounds: int):
+        self.started = time.monotonic()
+        self.physical_round = 0
+        self.total_rounds = max(1, int(total_rounds))
+        self.cardinality_ok = True
+        self.uniqueness_ok = True
+        self.origin_feedback_invariant_ok = True
+        self.selected_by_population: collections.Counter = collections.Counter()
+        self.pending_sent: set = set()
+        self.pending_origins: Dict[str, str] = {}
+        self.archive_best: Dict[str, Dict[str, Any]] = {}
+
+        seeds = (seed, seed ^ 0x13579BDF, seed ^ 0x2468ACE0,
+                 seed ^ 0x5A17C9E3)
+        self.populations: List[IsolatedPopulation] = []
+        outer = None
+        torch_module = None
+        niches = ("de_novo", "local_analog", "core_preserving", "balanced")
+        for index, (population_seed, niche) in enumerate(zip(seeds, niches)):
+            random.seed(population_seed)
+            np.random.seed(population_seed & 0xffffffff)
+            optimizer = StructuralNicheOptimizer(
+                artifact_dir, device, population_seed, niche
+            )
+            if index == 0:
+                torch_module = optimizer.torch
+                outer = IsolatedPopulation.snapshot_process_rng(torch_module)
+            self._add_initial(optimizer, initial_observations)
+            optimizer.total_rounds = self.total_rounds
+            self.populations.append(IsolatedPopulation(
+                niche, optimizer
+            ))
+        if outer is not None:
+            IsolatedPopulation.restore_process_rng(outer, torch_module)
+        self.control = self.populations[0]
+        self.global_seen = {
+            canonical_smiles(entry["smiles"]) for entry in initial_observations
+        }
+
+    @staticmethod
+    def _add_initial(optimizer: Optimizer,
+                     initial_observations: Sequence[Dict[str, Any]]) -> None:
+        for entry in initial_observations:
+            optimizer.add_observation(
+                canonical_smiles(entry["smiles"]), float(entry["score"])
+            )
+
+    def propose(self) -> List[str]:
+        proposals: List[Tuple[IsolatedPopulation, List[str]]] = []
+        for population in self.populations:
+            proposals.append((
+                population, population.call(population.optimizer.propose)
+            ))
+
+        union: List[str] = []
+        origin: Dict[str, str] = {}
+        repeats: List[Tuple[str, str]] = []
+        present: set = set()
+        offered: Dict[str, int] = {}
+        for population, batch in proposals:
+            offered[population.name] = len(batch)
+            for raw in batch:
+                smiles = canonical_smiles(raw)
+                if smiles in present:
+                    continue
+                if smiles in self.global_seen:
+                    repeats.append((smiles, population.name))
+                    continue
+                present.add(smiles)
+                union.append(smiles)
+                origin[smiles] = population.name
+        for smiles, population_name in repeats:
+            if len(union) >= BATCH_SIZE or smiles in present:
+                continue
+            present.add(smiles)
+            union.append(smiles)
+            origin[smiles] = population_name
+
+        indices = self.control.call(
+            lambda: self.control.optimizer.prescreen(union)
+        )
+        ranked = [union[index] for index in indices]
+        # MAP-Elites occupancy: retain one independently generated champion per
+        # structural cell, then use the unchanged parent ranking to fill the
+        # remaining calls.  This prevents one prolific niche from erasing all
+        # other search ecologies before they receive any real feedback.
+        selected: List[str] = []
+        for population, batch in proposals:
+            for raw in batch:
+                smiles = canonical_smiles(raw)
+                if origin.get(smiles) == population.name \
+                        and smiles not in selected:
+                    selected.append(smiles)
+                    break
+        for smiles in ranked + union:
+            if len(selected) >= BATCH_SIZE:
+                break
+            if smiles not in selected:
+                selected.append(smiles)
+        selected = selected[:BATCH_SIZE]
+        self.cardinality_ok = bool(
+            self.cardinality_ok and len(selected) == BATCH_SIZE
+        )
+        self.uniqueness_ok = bool(
+            self.uniqueness_ok and len(selected) == len(set(selected))
+        )
+        selected_origins = collections.Counter(origin[smi] for smi in selected)
+        self.selected_by_population.update(selected_origins)
+        self.pending_sent = set(selected)
+        self.pending_origins = {smi: origin[smi] for smi in selected}
+        self.global_seen.update(selected)
+        for population in self.populations:
+            population.optimizer.seen.update(selected)
+        jlog({
+            "event": "flow_map_elites_union",
+            "physical_batch": self.physical_round + 1,
+            "offered": offered,
+            "union_size": len(union),
+            "selected_by_population": dict(selected_origins),
+            "structural_cells": [population.name
+                                 for population in self.populations],
+            "one_champion_per_occupied_cell": True,
+            "parent_selector_fills_remainder": True,
+            "cardinality_ok": self.cardinality_ok,
+            "uniqueness_ok": self.uniqueness_ok,
+        })
+        return selected
+
+    def observe(self, accepted: List[Dict[str, Any]]) -> None:
+        routed: Dict[str, List[Dict[str, Any]]] = {
+            population.name: [] for population in self.populations
+        }
+        for entry in accepted:
+            smiles = canonical_smiles(
+                entry.get("canonical_smiles") or entry["smiles"]
+            )
+            origin = self.pending_origins.get(smiles)
+            if origin in routed:
+                routed[origin].append(dict(entry))
+                score = float(entry["score"])
+                prior = self.archive_best.get(origin)
+                if prior is None or score > float(prior["score"]):
+                    self.archive_best[origin] = {
+                        "smiles": smiles, "score": score,
+                        "physical_round": self.physical_round + 1,
+                    }
+        for population in self.populations:
+            own = routed[population.name]
+            population.call(
+                lambda population=population, own=own:
+                population.optimizer.observe(own)
+            )
+            population.feedback_batches += 1
+            population.feedback_labels += len(own)
+        self.physical_round += 1
+        routed_total = sum(len(entries) for entries in routed.values())
+        self.origin_feedback_invariant_ok = bool(
+            self.origin_feedback_invariant_ok
+            and routed_total == len(accepted)
+        )
+        jlog({
+            "event": "flow_map_elites_feedback",
+            "physical_batch": self.physical_round,
+            "accepted": len(accepted),
+            "origin_feedback_labels": {
+                name: len(entries) for name, entries in routed.items()
+            },
+            "cumulative_origin_feedback": {
+                population.name: population.feedback_labels
+                for population in self.populations
+            },
+            "cell_archive_best": dict(self.archive_best),
+            "origin_owned_feedback": self.origin_feedback_invariant_ok,
+            "cross_population_label_updates": 0,
+        })
+        self.pending_sent = set()
+        self.pending_origins = {}
+
+    @staticmethod
+    def _model_digest(optimizer: Optimizer) -> Optional[str]:
+        if optimizer.model is None:
+            return None
+        digest = hashlib.sha256()
+        for key, value in sorted(optimizer.model.state_dict().items()):
+            digest.update(key.encode("utf-8"))
+            digest.update(value.detach().cpu().numpy().tobytes())
+        return digest.hexdigest()
+
+    @property
+    def optimizer_seconds(self) -> float:
+        return float(sum(pop.optimizer.optimizer_seconds for pop in self.populations))
+
+    def final_diagnostics(self) -> Dict[str, Any]:
+        digests = {
+            population.name: self._model_digest(population.optimizer)
+            for population in self.populations
+        }
+        return {
+            "event": "flow_map_elites_final",
+            "physical_rounds": self.physical_round,
+            "selected_by_population": dict(self.selected_by_population),
+            "feedback_batches": {
+                population.name: population.feedback_batches
+                for population in self.populations
+            },
+            "feedback_labels": {
+                population.name: population.feedback_labels
+                for population in self.populations
+            },
+            "origin_owned_feedback": self.origin_feedback_invariant_ok,
+            "cross_population_label_updates": 0,
+            "cell_archive_best": dict(self.archive_best),
+            "structural_niche_particles": [
+                population.name for population in self.populations
+            ],
+            "independent_model_digests": digests,
+            "independent_models_diverged": len(set(digests.values())) > 1,
+            "one_champion_per_occupied_cell": True,
+            "cardinality_ok": self.cardinality_ok,
+            "uniqueness_ok": self.uniqueness_ok,
+        }
+
+
 def run_loop(args) -> int:
     reader = sys.stdin
     line = reader.readline()
@@ -2673,22 +2996,20 @@ def run_loop(args) -> int:
     device = init.get("device", args.device) or args.device
     artifact = init.get("artifact_dir") or args.artifact_dir
 
-    opt = Optimizer(artifact, device, seed)
-    for entry in init.get("initial_observations", []):
-        smi = entry["smiles"]
-        mol = Chem.MolFromSmiles(smi)
-        if mol is not None:
-            smi = Chem.MolToSmiles(mol, canonical=True, isomericSmiles=True)
-        opt.add_observation(smi, float(entry["score"]))
     budget = int(init.get("budget_remaining", 290))
-    opt.total_rounds = max(1, math.ceil(budget / BATCH_SIZE))
-    log("run: device=%s budget=%d observations=%d flow=%s"
-        % (device, budget, len(opt.observations), opt.model is not None))
+    controller = FlowMapElitesController(
+        artifact, device, seed, init.get("initial_observations", []),
+        max(1, math.ceil(budget / BATCH_SIZE))
+    )
+    log("run: device=%s budget=%d observations=%d flow=%s map_elites_cells=%d"
+        % (device, budget, len(controller.control.optimizer.observations),
+           controller.control.optimizer.model is not None,
+           len(controller.populations)))
 
     oracle_seconds = 0.0
     while True:
         if budget > 0:
-            batch = opt.propose()
+            batch = controller.propose()
             if not batch:
                 break
             sys.stdout.write(json.dumps({"type": "suggest", "smiles": batch},
@@ -2705,15 +3026,16 @@ def run_loop(args) -> int:
             break
         kind = message.get("type")
         if kind == "stop":
-            jlog({"event": "final", "rounds": opt.round,
-                  "optimizer_seconds": round(opt.optimizer_seconds, 1),
+            jlog(controller.final_diagnostics())
+            jlog({"event": "final", "rounds": controller.physical_round,
+                  "optimizer_seconds": round(controller.optimizer_seconds, 1),
                   "oracle_seconds": round(oracle_seconds, 1),
-                  "wall_seconds": round(opt.elapsed(), 1),
+                  "wall_seconds": round(time.monotonic() - controller.started, 1),
                   "evaluations_used": message.get("evaluations_used"),
                   "final_best": message.get("final_best")})
             break
         if kind == "observe":
-            opt.observe(message.get("accepted", []))
+            controller.observe(message.get("accepted", []))
             budget = int(message.get("budget_remaining", 0))
         else:
             break
