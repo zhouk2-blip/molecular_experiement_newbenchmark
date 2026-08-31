@@ -62,6 +62,19 @@ Method (InVirtuoGen family, arXiv:2509.26405 / github.com/invirtuolabs/InVirtuoG
   selects all ten calls jointly.  Thus the flow remains the proposal generator
   while score feedback directly decides which of its generated molecules are
   evaluated.
+* Adaptation ........ an outer, task-agnostic endgame controller owns three
+  COMPLETE optimizer processes-in-one: the exact inherited parent control and
+  two origin-feedback-only shadow populations.  Models, optimizers, labeled
+  observations, seen sets, GP likelihood state, archives, caches, clocks,
+  Python/NumPy RNG, Torch CPU/CUDA RNG, and explicit Torch generators are never
+  shared.  Normal batches are whole control LogEI/k-DPP outputs.  Only a
+  record-breaking censored stagnation tail in the final sqrt-budget window can
+  spend one whole unchanged shadow batch, at most once per shadow and twice in
+  total, and every probe is followed by a whole control recovery batch.  The
+  pristine and pre-collapse restarts jointly alter checkpoint age, archive,
+  proposal mixture, re-noising, and flow depth.  A score-distribution-relative
+  Tukey record jump followed by two distinct upper-cluster confirmations locks
+  the attaining control configuration and cancels all probes.
 * Fallback .......... if the flow cannot fill a batch, the bounded fallback is
   prior sampling from the same flow at a raised temperature; the last resort is
   attachment-typed recombination of fragments taken from the scored molecules,
@@ -86,6 +99,7 @@ from __future__ import annotations
 
 import argparse
 import collections
+import copy
 import hashlib
 import json
 import math
@@ -135,6 +149,8 @@ MAX_FALLBACK_PASSES = 4
 MAX_RECOMBINATIONS = 400
 PRESCREEN_POOL = 64             # broad flow pool ranked before ten oracle calls
 SIBLINGS_PER_STATE = 2          # bounded alternative terminal branches per endpoint
+SHADOW_POPULATIONS = 2          # one pristine and one pre-collapse restart
+MAX_SHADOW_PROBES = 2           # at most one whole batch from each shadow
 GP_NOISE = 0.10                 # observation variance in standardized-score space
 GP_JITTER = 1e-6
 GP_FINGERPRINTS = ("ecfp", "fcfp", "rdk", "atom_pair", "torsion", "maccs")
@@ -1181,6 +1197,16 @@ class Optimizer:
         # new k-DPP may change future generation through its labels, but merely
         # drawing a DPP subset does not shift the generator's existing RNG stream.
         self.dpp_rng = np.random.default_rng(seed ^ 0xD33F5EED)
+        self.origin_name = "control"
+        self.search_profile = "control"
+        self.search_archive_keys: set = set()
+        # Cross-origin molecular identities are protocol exclusions only.  They
+        # never become this origin's observations, labels, seen/archive state,
+        # surrogate data, or feedback.
+        self.protocol_forbidden: set = set()
+        self.feedback_frozen = False
+        self.pending_surrogate_means: Dict[str, float] = {}
+        self.restart_count = 0
 
         self.vocab: Optional[Vocab] = None
         self.sibling_ids_by_class: Dict[str, List[int]] = {}
@@ -1292,10 +1318,142 @@ class Optimizer:
         return 0
 
     def flow_steps(self) -> int:
-        return (64, 32, 12)[self.pressure()]
+        pressure = self.pressure()
+        if self.search_profile == "pristine_restart":
+            return (96, 40, 12)[pressure]
+        if self.search_profile == "precollapse_restart":
+            return (80, 40, 12)[pressure]
+        return (64, 32, 12)[pressure]
 
     def pool_size(self) -> int:
         return (48, 32, 16)[self.pressure()]
+
+    # -- isolated restart checkpoints ------------------------------------
+
+    @classmethod
+    def _checkpoint_cpu_copy(cls, value):
+        if hasattr(value, "detach") and hasattr(value, "cpu"):
+            return value.detach().cpu().clone()
+        if isinstance(value, dict):
+            return {key: cls._checkpoint_cpu_copy(item)
+                    for key, item in value.items()}
+        if isinstance(value, list):
+            return [cls._checkpoint_cpu_copy(item) for item in value]
+        if isinstance(value, tuple):
+            return tuple(cls._checkpoint_cpu_copy(item) for item in value)
+        return copy.deepcopy(value)
+
+    def snapshot_checkpoint(self) -> Dict[str, Any]:
+        """Model/optimizer checkpoint owned by exactly this origin."""
+        model_state = None
+        optimizer_state = None
+        if self.model is not None:
+            model_state = {
+                key: tensor.detach().cpu().clone()
+                for key, tensor in self.model.state_dict().items()
+            }
+        if self.opt is not None:
+            optimizer_state = self._checkpoint_cpu_copy(self.opt.state_dict())
+        return {
+            "model": model_state,
+            "optimizer": optimizer_state,
+            "origin_round": int(self.round),
+            "archive_keys": tuple(sorted(self.search_archive_keys)),
+            "profile": self.search_profile,
+        }
+
+    def restore_checkpoint(self, checkpoint: Dict[str, Any]) -> bool:
+        """Restore only this origin's generator and optimizer state."""
+        if self.model is None or checkpoint.get("model") is None:
+            return False
+        self.model.load_state_dict(checkpoint["model"])
+        self.model.eval()
+        self.opt = self.torch.optim.AdamW(
+            self.model.parameters(), lr=1e-4,
+            betas=(0.9, 0.98), weight_decay=0.0,
+        )
+        optimizer_state = checkpoint.get("optimizer")
+        if optimizer_state is not None:
+            self.opt.load_state_dict(copy.deepcopy(optimizer_state))
+        self.restart_count += 1
+        return True
+
+    def configure_restart(self, profile: str,
+                          checkpoint: Dict[str, Any]) -> Dict[str, Any]:
+        """Apply a joint checkpoint/archive/mixture/noise/depth restart."""
+        if profile not in ("pristine_restart", "precollapse_restart"):
+            raise ValueError("unknown restart profile")
+        restored = self.restore_checkpoint(checkpoint)
+        self.search_profile = profile
+        usable = [observation for observation in self.observations
+                  if observation.encodings]
+        if profile == "pristine_restart":
+            # The old unspecialized checkpoint keeps the complete initial
+            # archive and relies on its prior-heavy, strongly re-noised path.
+            archive = usable
+        else:
+            # A pre-collapse checkpoint uses a compact high-rank/diverse archive
+            # so its local/constrained mixture cannot inherit an already
+            # collapsed analogue series.
+            ranked = sorted(usable, key=lambda observation: observation.score,
+                            reverse=True)
+            archive = ranked[:1]
+            capacity = min(len(ranked), max(3, int(math.ceil(
+                math.sqrt(max(1, len(ranked)))
+            ))))
+            archive_fps = [self.fingerprint(ranked[0].smiles)] if ranked else []
+            while len(archive) < capacity:
+                valid_fps = [fp for fp in archive_fps if fp is not None]
+
+                def diversity_key(observation: Observation) -> Tuple[float, float]:
+                    fp = self.fingerprint(observation.smiles)
+                    if fp is None:
+                        diversity = -1.0
+                    elif not valid_fps:
+                        diversity = 1.0
+                    else:
+                        diversity = 1.0 - max(
+                            DataStructs.BulkTanimotoSimilarity(fp, valid_fps)
+                        )
+                    return float(diversity), observation.score
+
+                remaining = [observation for observation in ranked
+                             if observation not in archive]
+                if not remaining:
+                    break
+                chosen = max(remaining, key=diversity_key)
+                archive.append(chosen)
+                archive_fps.append(self.fingerprint(chosen.smiles))
+        self.search_archive_keys = {observation.smiles for observation in archive}
+        self.stagnation = 0
+        self.degenerate_last = False
+        lo, hi = self.t_window()
+        regime, elites = self.regime()
+        has_core = bool(elites) and regime in ("gated", "dense") \
+            and self.vocab is not None
+        mixture = self.mixture(regime, has_core)
+        return {
+            "restored": bool(restored),
+            "profile": profile,
+            "checkpoint_origin_round": int(checkpoint.get("origin_round", 0)),
+            "archive_size": len(self.search_archive_keys),
+            "archive_keys_hash": hashlib.sha256(
+                "\n".join(sorted(self.search_archive_keys)).encode("utf-8")
+            ).hexdigest()[:16],
+            "mixture": {key: float(value)
+                        for key, value in sorted(mixture.items())},
+            "t_window": [float(lo), float(hi)],
+            "flow_steps": int(self.flow_steps()),
+            "joint_dimensions_changed": [
+                "checkpoint_age", "archive_composition", "proposal_mixture",
+                "renoising_window", "refinement_depth",
+            ],
+            "joint_restart_invariant_ok": bool(
+                restored and self.search_archive_keys
+                and self.search_profile == profile
+                and self.flow_steps() != (64, 32, 12)[self.pressure()]
+            ),
+        }
 
     # -- observation bookkeeping ------------------------------------------
 
@@ -1335,8 +1493,18 @@ class Optimizer:
 
     def regime(self) -> Tuple[str, List[Observation]]:
         """Return (regime, elite pool).  Purely rank/tie based -- never an epsilon."""
-        modal_v, tie_frac = self.modal()
         usable = [o for o in self.observations if o.encodings]
+        if self.search_archive_keys:
+            archived = [o for o in usable if o.smiles in self.search_archive_keys]
+            if archived:
+                usable = archived
+            archive_scores = [o.score for o in usable]
+            counts = collections.Counter(archive_scores)
+            modal_v, modal_n = counts.most_common(1)[0] if counts else (0.0, 0)
+            tie_frac = modal_n / max(1, len(archive_scores))
+        else:
+            # Bit-for-bit inherited control semantics.
+            modal_v, tie_frac = self.modal()
         if not usable:
             return "blind", []
         if tie_frac >= 0.5:
@@ -1641,6 +1809,30 @@ class Optimizer:
         self.gp_last_ei = (float(ordinary.min()), float(ordinary.max()))
         return logei, logpi, covariance
 
+    def gp_diagnostic_mean(self, smiles: Sequence[str]) -> Optional[np.ndarray]:
+        """Likelihood-weighted mean for held-out rank diagnostics only.
+
+        This consumes the already-fitted pre-batch GP state and never changes
+        candidate ordering, the credible set, LogEI, or k-DPP selection.
+        """
+        if not smiles or not self.gp_models or not self.gp_last_weights:
+            return None
+        total = np.zeros(len(smiles), dtype=np.float64)
+        weight_sum = 0.0
+        for kind, model in self.gp_models.items():
+            weight = float(self.gp_last_weights.get(kind, 0.0))
+            if weight <= 0.0:
+                continue
+            predicted = self.gp_predict_model(model, smiles)
+            if predicted is None:
+                continue
+            mean, _variance = predicted
+            total += weight * mean
+            weight_sum += weight
+        if weight_sum <= 0.0:
+            return None
+        return total / weight_sum
+
     def prescreen(self, pool: Sequence[str]) -> List[int]:
         """Select ten jointly with a credible-set, quality-weighted k-DPP."""
         self.gp_selector_stats = {
@@ -1909,6 +2101,18 @@ class Optimizer:
 
     def t_window(self) -> Tuple[float, float]:
         p = min(1.0, self.round / max(1.0, self.total_rounds))
+        if self.search_profile == "pristine_restart":
+            # Old checkpoint + broad archive: deliberately re-noise much more
+            # aggressively and spend additional refinement steps rebuilding.
+            lo = 0.18 + 0.07 * p
+            hi = 0.52 + 0.08 * p
+            return max(0.12, lo), max(lo + 0.10, hi)
+        if self.search_profile == "precollapse_restart":
+            # The pre-collapse checkpoint protects its diverse archive and
+            # searches its local basins with a longer refinement trajectory.
+            lo = 0.48 + 0.08 * p
+            hi = 0.82 + 0.08 * p
+            return min(0.78, lo), min(0.92, max(lo + 0.10, hi))
         lo = 0.35 + 0.15 * p
         hi = 0.70 + 0.15 * p
         widen = 0.12 * min(3, self.stagnation)
@@ -2116,7 +2320,11 @@ class Optimizer:
     def mixture(self, regime: str, has_core: bool) -> Dict[str, float]:
         if regime == "blind":
             return {"prior": 1.0}
-        if self.degenerate_last:
+        if self.search_profile == "pristine_restart":
+            base = {"prior": 0.55, "renoise": 0.30, "constrained": 0.15}
+        elif self.search_profile == "precollapse_restart":
+            base = {"renoise": 0.45, "constrained": 0.45, "prior": 0.10}
+        elif self.degenerate_last:
             base = {"prior": 0.6, "constrained": 0.25, "renoise": 0.15}
         elif regime == "gated":
             base = {"constrained": 0.55, "renoise": 0.35, "prior": 0.10}
@@ -2207,8 +2415,11 @@ class Optimizer:
                 if sibling:
                     st["sibling_invalid"] += 1
                 return False
-            if smi in self.seen and not allow_seen:
+            if (smi in self.seen or smi in self.protocol_forbidden) \
+                    and not allow_seen:
                 st["previously_seen"] += 1
+                if smi in self.protocol_forbidden and smi not in self.seen:
+                    st["protocol_forbidden"] += 1
                 if sibling:
                     st["sibling_seen"] += 1
                 return False
@@ -2393,6 +2604,14 @@ class Optimizer:
         selected = self.prescreen(pool)
         emitted = [pool[index] for index in selected]
         selected_sources = [pool_sources[index] for index in selected]
+        diagnostic_mean = self.gp_diagnostic_mean(emitted)
+        self.pending_surrogate_means = {}
+        if diagnostic_mean is not None:
+            self.pending_surrogate_means = {
+                smiles: float(value)
+                for smiles, value in zip(emitted, diagnostic_mean)
+                if math.isfinite(float(value))
+            }
         sources = collections.Counter(selected_sources)
         all_sources = collections.Counter(pool_sources)
         st["prescreened_out"] = max(0, len(pool) - len(emitted))
@@ -2440,6 +2659,13 @@ class Optimizer:
         jlog({
             "event": "generation_stats",
             "batch": self.batch_index,
+            "population_origin": self.origin_name,
+            "search_profile": self.search_profile,
+            "non_pooled_selector": True,
+            "origin_observations": len(self.observations),
+            "origin_seen": len(self.seen),
+            "protocol_forbidden_size": len(self.protocol_forbidden),
+            "protocol_forbidden_rejections": int(st["protocol_forbidden"]),
             "regime": regime,
             "t_window": [round(v, 3) for v in self.t_window()],
             "flow_steps": self.flow_steps(),
@@ -2500,6 +2726,20 @@ class Optimizer:
 
     def observe(self, accepted: List[Dict[str, Any]]) -> None:
         t_begin = time.monotonic()
+        if self.feedback_frozen:
+            # A confirmed breakthrough lock freezes the complete attaining
+            # search configuration.  Real scores remain owned by the outer
+            # oracle ledger, but cannot rewrite this model, surrogate, archive,
+            # or clock.
+            self.gp_models = {}
+            jlog({
+                "event": "frozen_feedback_ignored",
+                "population_origin": self.origin_name,
+                "accepted": len(accepted),
+                "origin_observations": len(self.observations),
+            })
+            self.optimizer_seconds += time.monotonic() - t_begin
+            return
         batch_scores = [float(a["score"]) for a in accepted]
         labeled: List[Tuple[str, float]] = []
         for entry in accepted:
@@ -2574,7 +2814,9 @@ class Optimizer:
             weighted = [(o, a) for o, a in weighted if o.score > batch_modal]
         if not weighted:
             jlog({"event": "finetune", "batch": self.batch_index, "steps": 0,
-                  "reason": "zero_advantage"})
+                  "reason": "zero_advantage",
+                  "population_origin": self.origin_name,
+                  "search_profile": self.search_profile})
             return
         weighted.sort(key=lambda pair: pair[1], reverse=True)
         weighted = weighted[:ELITE_K]
@@ -2651,7 +2893,895 @@ class Optimizer:
         self.model.eval()
         jlog({"event": "finetune", "batch": self.batch_index, "steps": done,
               "elites": len(weighted), "loss": round(losses / max(1, done), 4),
-              "stagnation": self.stagnation})
+              "stagnation": self.stagnation,
+              "population_origin": self.origin_name,
+              "search_profile": self.search_profile})
+
+
+# ---------------------------------------------------------------------------
+# isolated online adaptation controller
+# ---------------------------------------------------------------------------
+
+
+class IsolatedPopulation:
+    """A complete optimizer plus every process-global RNG surface it owns."""
+
+    def __init__(self, name: str, optimizer: Optimizer, profile: str):
+        self.name = str(name)
+        self.optimizer = optimizer
+        self.profile = str(profile)
+        self.probes = 0
+        self.feedback_batches = 0
+        self.feedback_labels = 0
+        self.routed_smiles: set = set()
+        self.restart_checkpoint: Optional[Dict[str, Any]] = None
+        self.restart_checkpoint_created = 0
+        self.restart_config: Dict[str, Any] = {}
+        self.process_rng: Dict[str, Any] = {}
+        self.explicit_cpu_generator = None
+        self.explicit_cuda_generator = None
+        self.rng_transitions = 0
+        self.explicit_generator_sync_ok = True
+        self.capture_process_rng()
+
+    @staticmethod
+    def _numpy_state_copy(state) -> Tuple[Any, ...]:
+        return (state[0], state[1].copy(), state[2], state[3], state[4])
+
+    @staticmethod
+    def snapshot_process_rng(torch_module) -> Dict[str, Any]:
+        snapshot: Dict[str, Any] = {
+            "python": copy.deepcopy(random.getstate()),
+            "numpy": IsolatedPopulation._numpy_state_copy(np.random.get_state()),
+            "torch_cpu": None,
+            "torch_cuda": [],
+        }
+        if torch_module is not None:
+            snapshot["torch_cpu"] = torch_module.get_rng_state().clone()
+            if torch_module.cuda.is_available():
+                snapshot["torch_cuda"] = [state.clone() for state in
+                                           torch_module.cuda.get_rng_state_all()]
+        return snapshot
+
+    @staticmethod
+    def restore_process_rng(snapshot: Dict[str, Any], torch_module) -> None:
+        random.setstate(copy.deepcopy(snapshot["python"]))
+        np.random.set_state(IsolatedPopulation._numpy_state_copy(
+            snapshot["numpy"]
+        ))
+        if torch_module is not None and snapshot.get("torch_cpu") is not None:
+            torch_module.set_rng_state(snapshot["torch_cpu"].clone())
+            cuda_states = snapshot.get("torch_cuda", [])
+            if cuda_states and torch_module.cuda.is_available():
+                torch_module.cuda.set_rng_state_all(
+                    [state.clone() for state in cuda_states]
+                )
+
+    @staticmethod
+    def process_rng_digest(snapshot: Dict[str, Any]) -> str:
+        digest = hashlib.sha256()
+        digest.update(repr(snapshot["python"]).encode("utf-8"))
+        numpy_state = snapshot["numpy"]
+        digest.update(str(numpy_state[0]).encode("utf-8"))
+        digest.update(numpy_state[1].tobytes())
+        digest.update(repr(numpy_state[2:]).encode("utf-8"))
+        cpu_state = snapshot.get("torch_cpu")
+        if cpu_state is not None:
+            digest.update(cpu_state.cpu().numpy().tobytes())
+        for state in snapshot.get("torch_cuda", []):
+            digest.update(state.cpu().numpy().tobytes())
+        return digest.hexdigest()
+
+    def capture_process_rng(self) -> None:
+        torch_module = self.optimizer.torch
+        self.process_rng = self.snapshot_process_rng(torch_module)
+        if torch_module is not None and self.process_rng["torch_cpu"] is not None:
+            if self.explicit_cpu_generator is None:
+                self.explicit_cpu_generator = torch_module.Generator(device="cpu")
+            self.explicit_cpu_generator.set_state(
+                self.process_rng["torch_cpu"].clone()
+            )
+            cuda_states = self.process_rng.get("torch_cuda", [])
+            if cuda_states and self.optimizer.dev is not None \
+                    and self.optimizer.dev.type == "cuda":
+                if self.explicit_cuda_generator is None:
+                    self.explicit_cuda_generator = torch_module.Generator(
+                        device="cuda:0"
+                    )
+                self.explicit_cuda_generator.set_state(cuda_states[0].clone())
+        self.explicit_generator_sync_ok = self.check_explicit_generator_sync()
+        self.rng_transitions += 1
+
+    def check_explicit_generator_sync(self) -> bool:
+        torch_module = self.optimizer.torch
+        if torch_module is None or self.process_rng.get("torch_cpu") is None:
+            return True
+        if self.explicit_cpu_generator is None or not torch_module.equal(
+                self.explicit_cpu_generator.get_state(),
+                self.process_rng["torch_cpu"]):
+            return False
+        cuda_states = self.process_rng.get("torch_cuda", [])
+        if cuda_states:
+            if self.explicit_cuda_generator is None or not torch_module.equal(
+                    self.explicit_cuda_generator.get_state(), cuda_states[0]):
+                return False
+        return True
+
+    def activate_process_rng(self) -> None:
+        # Explicit generators are canonical mirrors of the raw CPU/CUDA state;
+        # setting both makes accidental divergence directly testable.
+        torch_module = self.optimizer.torch
+        snapshot = dict(self.process_rng)
+        if self.explicit_cpu_generator is not None:
+            snapshot["torch_cpu"] = self.explicit_cpu_generator.get_state()
+        if self.explicit_cuda_generator is not None \
+                and snapshot.get("torch_cuda"):
+            cuda_states = list(snapshot["torch_cuda"])
+            cuda_states[0] = self.explicit_cuda_generator.get_state()
+            snapshot["torch_cuda"] = cuda_states
+        self.restore_process_rng(snapshot, torch_module)
+
+    def internal_rng_digest(self) -> str:
+        digest = hashlib.sha256()
+        digest.update(repr(self.optimizer.rng.getstate()).encode("utf-8"))
+        digest.update(repr(self.optimizer.np_rng.bit_generator.state).encode("utf-8"))
+        digest.update(repr(self.optimizer.dpp_rng.bit_generator.state).encode("utf-8"))
+        if self.explicit_cpu_generator is not None:
+            digest.update(self.explicit_cpu_generator.get_state().cpu().numpy().tobytes())
+        if self.explicit_cuda_generator is not None:
+            digest.update(self.explicit_cuda_generator.get_state().cpu().numpy().tobytes())
+        return digest.hexdigest()
+
+
+class AdaptiveRunController:
+    """Task-agnostic whole-batch control/shadow routing with safety locks."""
+
+    def __init__(self, artifact_dir: str, device: str, seed: int,
+                 initial_observations: Sequence[Dict[str, Any]],
+                 total_rounds: int):
+        self.started = time.monotonic()
+        self.seed = int(seed)
+        self.total_rounds = max(1, int(total_rounds))
+        self.endgame_rounds = int(math.ceil(math.sqrt(self.total_rounds)))
+        self.physical_round = 0
+        self.control_batches = 0
+        self.control_prefix_batches = 0
+        self.control_prefix_ok = True
+        self.first_probe_round: Optional[int] = None
+        self.total_probes = 0
+        self.recovery_due = False
+        self.recovery_batches = 0
+        self.route_mismatches = 0
+        self.rng_restore_checks = 0
+        self.rng_restore_failures = 0
+        self.pending_population: Optional[IsolatedPopulation] = None
+        self.pending_batch: set = set()
+        self.pending_was_probe = False
+        self.pending_was_recovery = False
+        self.last_gate: Dict[str, Any] = {}
+        self.probe_history: List[Dict[str, Any]] = []
+        self.route_history: List[str] = []
+        self.generation_cumulative: collections.Counter = collections.Counter()
+        self.global_batch_uniqueness_ok = True
+
+        control_optimizer = Optimizer(artifact_dir, device, seed)
+        control_optimizer.origin_name = "control"
+        control_optimizer.search_profile = "control"
+        self._add_initial(control_optimizer, initial_observations)
+        control_optimizer.total_rounds = self.total_rounds
+        self.control = IsolatedPopulation(
+            "control", control_optimizer, "control"
+        )
+        parent_process_state = copy.deepcopy(self.control.process_rng)
+
+        self.shadows: List[IsolatedPopulation] = []
+        shadow_specs = (
+            ("shadow_pristine", "pristine_restart", seed ^ 0x13579BDF),
+            ("shadow_precollapse", "precollapse_restart", seed ^ 0x2468ACE0),
+        )
+        if len(shadow_specs) != SHADOW_POPULATIONS:
+            raise RuntimeError("shadow population cardinality changed")
+        for name, profile, shadow_seed in shadow_specs:
+            random.seed(shadow_seed)
+            np.random.seed(shadow_seed & 0xffffffff)
+            shadow_optimizer = Optimizer(artifact_dir, device, shadow_seed)
+            shadow_optimizer.origin_name = name
+            shadow_optimizer.search_profile = "control"
+            self._add_initial(shadow_optimizer, initial_observations)
+            shadow_optimizer.total_rounds = self.total_rounds
+            self.shadows.append(IsolatedPopulation(
+                name, shadow_optimizer, profile
+            ))
+
+        # Return the process to the exact state captured after constructing the
+        # inherited control.  All later calls save/restore this outer state too.
+        IsolatedPopulation.restore_process_rng(
+            parent_process_state, self.control.optimizer.torch
+        )
+
+        # Independent restart origins.  Shadow zero keeps its pristine model;
+        # shadow one creates a pre-collapse checkpoint by consuming only the
+        # common protocol initialization labels in its own model and optimizer.
+        self.shadows[0].restart_checkpoint = \
+            self.shadows[0].optimizer.snapshot_checkpoint()
+        self._call_population(
+            self.shadows[1],
+            lambda: self.shadows[1].optimizer.finetune(False, None),
+        )
+        self.shadows[1].restart_checkpoint = \
+            self.shadows[1].optimizer.snapshot_checkpoint()
+
+        self.populations = [self.control] + self.shadows
+        self.initial_smiles = {observation.smiles
+                               for observation in self.control.optimizer.observations}
+        self.global_seen = set(self.initial_smiles)
+        self.origin_initial_counts = {
+            population.name: len(population.optimizer.observations)
+            for population in self.populations
+        }
+        self.origin_feedback_smiles = {
+            population.name: set() for population in self.populations
+        }
+        initial_scores = [observation.score
+                          for observation in self.control.optimizer.observations]
+        self.control_score_history = list(initial_scores)
+        self.all_real_scores = list(initial_scores)
+        self.best_real_score = max(initial_scores) if initial_scores else -math.inf
+        self.best_real_origin = "initial"
+
+        self.completed_record_gaps: List[int] = []
+        self.last_control_record_batch = 0
+        self.control_record_gains: List[float] = []
+        self.rank_agreement_history: List[float] = []
+        self.elite_diversity_history: List[float] = []
+        self.last_rank_agreement: Optional[float] = None
+        self.last_elite_diversity: Optional[float] = None
+        self.rank_deteriorated = False
+        self.diversity_deteriorated = False
+
+        self.provisional_lock: Optional[Dict[str, Any]] = None
+        self.confirmed_lock: Optional[Dict[str, Any]] = None
+        self.lock_checkpoint: Optional[Dict[str, Any]] = None
+        self.lock_checkpoint_hash: Optional[str] = None
+        self.lock_canceled_probes = 0
+        self.non_pooled_selector_ok = True
+        self.full_state_isolation_ok = self._check_full_state_isolation()
+
+    @staticmethod
+    def _add_initial(optimizer: Optimizer,
+                     initial_observations: Sequence[Dict[str, Any]]) -> None:
+        for entry in initial_observations:
+            smiles = entry["smiles"]
+            mol = Chem.MolFromSmiles(smiles)
+            if mol is not None:
+                smiles = Chem.MolToSmiles(
+                    mol, canonical=True, isomericSmiles=True
+                )
+            optimizer.add_observation(smiles, float(entry["score"]))
+
+    def _check_full_state_isolation(self) -> bool:
+        attributes = (
+            "model", "opt", "vocab", "anchor", "observations", "by_smiles",
+            "seen", "rng", "np_rng", "dpp_rng", "gp_log_weights",
+            "gp_models", "gp_last_weights", "gp_selector_stats",
+            "gp_fp_cache", "generic_cache", "fp_cache", "mol_cache",
+            "bond_cache", "block_cache", "cum", "search_archive_keys",
+            "protocol_forbidden", "pending_surrogate_means",
+        )
+        for attribute in attributes:
+            values = [getattr(population.optimizer, attribute, None)
+                      for population in self.populations]
+            live = [value for value in values if value is not None]
+            if len({id(value) for value in live}) != len(live):
+                return False
+        observation_ids = [
+            id(observation)
+            for population in self.populations
+            for observation in population.optimizer.observations
+        ]
+        if len(set(observation_ids)) != len(observation_ids):
+            return False
+        process_rng_ids = [id(population.process_rng)
+                           for population in self.populations]
+        if len(set(process_rng_ids)) != len(process_rng_ids):
+            return False
+        cpu_generators = [population.explicit_cpu_generator
+                          for population in self.populations
+                          if population.explicit_cpu_generator is not None]
+        if len({id(generator) for generator in cpu_generators}) \
+                != len(cpu_generators):
+            return False
+        cuda_generators = [population.explicit_cuda_generator
+                           for population in self.populations
+                           if population.explicit_cuda_generator is not None]
+        if len({id(generator) for generator in cuda_generators}) \
+                != len(cuda_generators):
+            return False
+        return True
+
+    def _call_population(self, population: IsolatedPopulation, function):
+        torch_module = population.optimizer.torch
+        outer = IsolatedPopulation.snapshot_process_rng(torch_module)
+        outer_digest = IsolatedPopulation.process_rng_digest(outer)
+        population.activate_process_rng()
+        try:
+            result = function()
+        finally:
+            population.capture_process_rng()
+            IsolatedPopulation.restore_process_rng(outer, torch_module)
+            restored = IsolatedPopulation.snapshot_process_rng(torch_module)
+            restored_digest = IsolatedPopulation.process_rng_digest(restored)
+            self.rng_restore_checks += 1
+            if outer_digest != restored_digest \
+                    or not population.explicit_generator_sync_ok:
+                self.rng_restore_failures += 1
+        return result
+
+    @staticmethod
+    def _canonical_labeled(accepted: Sequence[Dict[str, Any]]) \
+            -> List[Tuple[str, float]]:
+        labeled: List[Tuple[str, float]] = []
+        for entry in accepted:
+            smiles = entry.get("canonical_smiles") or entry["smiles"]
+            mol = Chem.MolFromSmiles(smiles)
+            if mol is not None:
+                smiles = Chem.MolToSmiles(
+                    mol, canonical=True, isomericSmiles=True
+                )
+            labeled.append((smiles, float(entry["score"])))
+        return labeled
+
+    @staticmethod
+    def _pairwise_rank_agreement(predicted: Sequence[float],
+                                 actual: Sequence[float]) -> Optional[float]:
+        concordant = 0
+        discordant = 0
+        for left in range(len(actual)):
+            for right in range(left + 1, len(actual)):
+                observed_delta = float(actual[left]) - float(actual[right])
+                predicted_delta = float(predicted[left]) - float(predicted[right])
+                if observed_delta == 0.0 or predicted_delta == 0.0:
+                    continue
+                if observed_delta * predicted_delta > 0.0:
+                    concordant += 1
+                else:
+                    discordant += 1
+        total = concordant + discordant
+        return (concordant - discordant) / total if total else None
+
+    def _pending_rank_agreement(self, population: IsolatedPopulation,
+                                labeled: Sequence[Tuple[str, float]]) \
+            -> Optional[float]:
+        mapping = population.optimizer.pending_surrogate_means
+        usable = [(mapping[smiles], score) for smiles, score in labeled
+                  if smiles in mapping]
+        if len(usable) < 2:
+            return None
+        return self._pairwise_rank_agreement(
+            [item[0] for item in usable], [item[1] for item in usable]
+        )
+
+    def _control_elite_diversity(self) -> Optional[float]:
+        optimizer = self.control.optimizer
+        ranked = sorted(optimizer.observations,
+                        key=lambda observation: observation.score,
+                        reverse=True)[:16]
+        fps = [optimizer.fingerprint(observation.smiles)
+               for observation in ranked]
+        fps = [fp for fp in fps if fp is not None]
+        if len(fps) < 2:
+            return None
+        distances: List[float] = []
+        for index, fp in enumerate(fps):
+            others = fps[:index] + fps[index + 1:]
+            nearest = max(DataStructs.BulkTanimotoSimilarity(fp, others))
+            distances.append(1.0 - float(nearest))
+        return float(np.mean(distances))
+
+    @staticmethod
+    def _deteriorated(value: Optional[float], history: Sequence[float]) -> bool:
+        if value is None or len(history) < 3:
+            return False
+        return bool(value < float(np.quantile(
+            np.asarray(history, dtype=np.float64), 0.25
+        )))
+
+    def _probe_gate(self, budget_remaining: int) -> Dict[str, Any]:
+        remaining_batches = int(math.ceil(max(0, budget_remaining) / BATCH_SIZE))
+        current_gap = self.control_batches - self.last_control_record_batch
+        completed_max = max(self.completed_record_gaps, default=-1)
+        record_breaking_gap = current_gap > completed_max
+        in_endgame = remaining_batches <= self.endgame_rounds
+        recovery_available = remaining_batches >= 2
+        signal_deteriorated = self.rank_deteriorated \
+            or self.diversity_deteriorated
+        unused_shadow = next(
+            (population for population in self.shadows
+             if population.probes == 0), None
+        )
+        allowed = bool(
+            in_endgame
+            and record_breaking_gap
+            and signal_deteriorated
+            and recovery_available
+            and unused_shadow is not None
+            and self.total_probes < MAX_SHADOW_PROBES
+            and self.provisional_lock is None
+            and self.confirmed_lock is None
+            and not self.recovery_due
+        )
+        return {
+            "remaining_batches": remaining_batches,
+            "endgame_rounds": self.endgame_rounds,
+            "in_endgame": bool(in_endgame),
+            "censored_control_gap": int(current_gap),
+            "largest_completed_control_gap": int(completed_max),
+            "record_breaking_censored_gap": bool(record_breaking_gap),
+            "rank_deteriorated": bool(self.rank_deteriorated),
+            "diversity_deteriorated": bool(self.diversity_deteriorated),
+            "signal_deteriorated": bool(signal_deteriorated),
+            "recovery_batch_available": bool(recovery_available),
+            "unused_shadow_available": bool(unused_shadow is not None),
+            "provisional_lock_active": bool(self.provisional_lock is not None),
+            "confirmed_lock_active": bool(self.confirmed_lock is not None),
+            "probe_allowed": allowed,
+        }
+
+    def _prepare_population(self, population: IsolatedPopulation) -> None:
+        optimizer = population.optimizer
+        optimizer.protocol_forbidden = set(self.global_seen) - set(optimizer.seen)
+
+    def _restart_shadow(self, population: IsolatedPopulation) -> None:
+        if population.restart_config or population.restart_checkpoint is None:
+            return
+        config = self._call_population(
+            population,
+            lambda: population.optimizer.configure_restart(
+                population.profile, population.restart_checkpoint
+            ),
+        )
+        config["checkpoint_age_batches"] = int(
+            self.physical_round - population.restart_checkpoint_created
+        )
+        config["origin_feedback_only"] = True
+        population.restart_config = config
+
+    def propose(self, budget_remaining: int) -> List[str]:
+        if self.pending_population is not None:
+            raise RuntimeError("cannot route a second batch before feedback")
+        self.last_gate = self._probe_gate(budget_remaining)
+        population = self.control
+        was_probe = False
+        was_recovery = False
+        if self.recovery_due:
+            population = self.control
+            was_recovery = True
+        elif self.last_gate["probe_allowed"]:
+            population = next(
+                candidate for candidate in self.shadows if candidate.probes == 0
+            )
+            self._restart_shadow(population)
+            population.probes += 1
+            self.total_probes += 1
+            self.recovery_due = True
+            was_probe = True
+            if self.first_probe_round is None:
+                self.first_probe_round = self.physical_round + 1
+            self.probe_history.append({
+                "physical_batch": int(self.physical_round + 1),
+                "origin": population.name,
+                "gate": dict(self.last_gate),
+            })
+
+        if self.first_probe_round is None and self.confirmed_lock is None:
+            prefix_condition = bool(
+                population is self.control
+                and self.control.optimizer.round == self.control_batches
+                and self.control.optimizer.search_profile == "control"
+                and not self.control.optimizer.search_archive_keys
+                and not self.control.optimizer.protocol_forbidden
+                and not self.control.optimizer.feedback_frozen
+                and self.global_seen <= self.control.optimizer.seen
+                and self.total_probes == 0
+                and all(shadow.feedback_batches == 0 for shadow in self.shadows)
+                and self.rng_restore_failures == 0
+            )
+            self.control_prefix_ok = self.control_prefix_ok and prefix_condition
+            if population is self.control:
+                self.control_prefix_batches += 1
+
+        self._prepare_population(population)
+        origin_cumulative_before = collections.Counter(
+            population.optimizer.cum
+        )
+        batch = self._call_population(
+            population, population.optimizer.propose
+        )
+        origin_cumulative_after = collections.Counter(population.optimizer.cum)
+        batch_generation = origin_cumulative_after - origin_cumulative_before
+        self.generation_cumulative.update(batch_generation)
+        globally_novel = not bool(set(batch) & self.global_seen)
+        self.global_batch_uniqueness_ok = bool(
+            self.global_batch_uniqueness_ok
+            and len(batch) == BATCH_SIZE
+            and len(set(batch)) == BATCH_SIZE
+            and globally_novel
+        )
+        self.non_pooled_selector_ok = self.non_pooled_selector_ok and bool(
+            len(batch) == BATCH_SIZE
+            and len(set(batch)) == BATCH_SIZE
+        )
+        self.pending_population = population
+        self.pending_batch = set(batch)
+        self.pending_was_probe = was_probe
+        self.pending_was_recovery = was_recovery
+        self.route_history.append(population.name)
+        self.global_seen.update(batch)
+        jlog({
+            "event": "adaptive_route",
+            "physical_batch": self.physical_round + 1,
+            "selected_origin": population.name,
+            "whole_batch_probe": bool(was_probe),
+            "whole_batch_recovery": bool(was_recovery),
+            "batch_size": len(batch),
+            "globally_novel_batch": bool(globally_novel),
+            "global_batch_uniqueness_ok": bool(
+                self.global_batch_uniqueness_ok
+            ),
+            "non_pooled_selector": True,
+            "control_prefix_ok": bool(self.control_prefix_ok),
+            "control_prefix_batches": int(self.control_prefix_batches),
+            "probe_counts": {shadow.name: shadow.probes for shadow in self.shadows},
+            "total_probes": int(self.total_probes),
+            "recovery_due": bool(self.recovery_due),
+            "restart_config": dict(population.restart_config),
+            "gate": dict(self.last_gate),
+            "full_state_isolation_ok": bool(self.full_state_isolation_ok),
+            "rng_restore_failures": int(self.rng_restore_failures),
+        })
+        jlog({
+            "event": "adaptive_generation_cumulative",
+            "physical_batch": self.physical_round + 1,
+            "population_origin": population.name,
+            "batch": {key: int(value)
+                      for key, value in sorted(batch_generation.items())},
+            "cumulative": {
+                key: int(value)
+                for key, value in sorted(self.generation_cumulative.items())
+            },
+            "globally_novel_batch": bool(globally_novel),
+            "global_batch_uniqueness_ok": bool(
+                self.global_batch_uniqueness_ok
+            ),
+        })
+        return batch
+
+    def _checkpoint_hash(self, checkpoint: Dict[str, Any]) -> str:
+        digest = hashlib.sha256()
+        for key, tensor in sorted((checkpoint.get("model") or {}).items()):
+            digest.update(key.encode("utf-8"))
+            digest.update(tensor.numpy().tobytes())
+        digest.update(repr(checkpoint.get("origin_round")).encode("utf-8"))
+        return digest.hexdigest()
+
+    def _confirm_breakthrough_lock(self) -> None:
+        if self.provisional_lock is None or self.confirmed_lock is not None:
+            return
+        self.lock_checkpoint = self.control.optimizer.snapshot_checkpoint()
+        self.lock_checkpoint_hash = self._checkpoint_hash(self.lock_checkpoint)
+        self.control.optimizer.feedback_frozen = True
+        unused = sum(shadow.probes == 0 for shadow in self.shadows)
+        self.lock_canceled_probes = int(unused)
+        self.confirmed_lock = {
+            **self.provisional_lock,
+            "confirmed_control_batch": int(self.control_batches),
+            "confirmations": list(self.provisional_lock["confirmations"]),
+            "checkpoint_hash": self.lock_checkpoint_hash,
+        }
+
+    def _process_control_score_stream(
+            self, labeled: Sequence[Tuple[str, float]]) -> None:
+        record_in_batch = False
+        running_best = max(self.control_score_history) \
+            if self.control_score_history else -math.inf
+        for smiles, score in labeled:
+            # Confirmation is deliberately subsequent to the provisional record
+            # and needs two different real molecules in its separated cluster.
+            if self.provisional_lock is not None \
+                    and self.confirmed_lock is None \
+                    and score > float(self.provisional_lock["upper_cluster_floor"]) \
+                    and smiles != self.provisional_lock["record_smiles"]:
+                confirmations = self.provisional_lock["confirmations"]
+                if smiles not in confirmations:
+                    confirmations.append(smiles)
+                if len(confirmations) >= 2:
+                    self._confirm_breakthrough_lock()
+
+            if score > running_best:
+                gain = float(score - running_best) if math.isfinite(running_best) \
+                    else 0.0
+                prior_gains = list(self.control_record_gains)
+                if prior_gains and self.provisional_lock is None:
+                    q1, q3 = np.quantile(
+                        np.asarray(prior_gains, dtype=np.float64), [0.25, 0.75]
+                    )
+                    tukey_fence = float(q3 + 1.5 * (q3 - q1))
+                    counts = collections.Counter(self.control_score_history)
+                    if counts:
+                        lower_mode, mode_count = counts.most_common(1)[0]
+                    else:
+                        lower_mode, mode_count = (0.0, 0)
+                    dominant_mode = bool(
+                        mode_count >= max(2, int(math.ceil(math.sqrt(
+                            max(1, len(self.control_score_history))
+                        ))))
+                        and float(lower_mode) < score
+                    )
+                    if dominant_mode and gain > tukey_fence:
+                        self.provisional_lock = {
+                            "created_control_batch": int(self.control_batches),
+                            "record_smiles": smiles,
+                            "record_score": float(score),
+                            "record_gain": gain,
+                            "prior_gain_tukey_fence": tukey_fence,
+                            "lower_mode": float(lower_mode),
+                            "lower_mode_count": int(mode_count),
+                            "upper_cluster_floor": float(
+                                running_best + 0.5 * gain
+                            ),
+                            "confirmations": [],
+                        }
+                self.control_record_gains.append(gain)
+                running_best = score
+                record_in_batch = True
+            self.control_score_history.append(float(score))
+
+        if record_in_batch:
+            gap = self.control_batches - self.last_control_record_batch
+            self.completed_record_gaps.append(int(gap))
+            self.last_control_record_batch = self.control_batches
+
+    def _update_control_signals(
+            self, agreement: Optional[float]) -> None:
+        self.last_rank_agreement = agreement
+        self.rank_deteriorated = self._deteriorated(
+            agreement, self.rank_agreement_history
+        )
+        if agreement is not None:
+            self.rank_agreement_history.append(float(agreement))
+        diversity = self._control_elite_diversity()
+        self.last_elite_diversity = diversity
+        self.diversity_deteriorated = self._deteriorated(
+            diversity, self.elite_diversity_history
+        )
+        if diversity is not None:
+            self.elite_diversity_history.append(float(diversity))
+
+    def _origin_feedback_only_ok(self) -> bool:
+        for population in self.populations:
+            observations = {observation.smiles
+                            for observation in population.optimizer.observations}
+            allowed = self.initial_smiles | self.origin_feedback_smiles[population.name]
+            if not observations <= allowed:
+                return False
+        return True
+
+    def _cross_origin_feedback_overlap(self) -> int:
+        overlap = 0
+        for left in range(len(self.populations)):
+            left_set = self.origin_feedback_smiles[self.populations[left].name]
+            for right in range(left + 1, len(self.populations)):
+                right_set = self.origin_feedback_smiles[self.populations[right].name]
+                overlap += len(left_set & right_set)
+        return int(overlap)
+
+    def _locked_model_intact(self) -> bool:
+        if self.lock_checkpoint is None:
+            return True
+        current = self.control.optimizer.model
+        checkpoint = self.lock_checkpoint.get("model")
+        if current is None or checkpoint is None:
+            return current is None and checkpoint is None
+        current_state = current.state_dict()
+        if current_state.keys() != checkpoint.keys():
+            return False
+        return all(
+            self.control.optimizer.torch.equal(
+                current_state[key].detach().cpu(), checkpoint[key]
+            )
+            for key in current_state
+        )
+
+    def observe(self, accepted: List[Dict[str, Any]]) -> None:
+        if self.pending_population is None:
+            return
+        population = self.pending_population
+        labeled = self._canonical_labeled(accepted)
+        mismatch = sum(smiles not in self.pending_batch for smiles, _score in labeled)
+        self.route_mismatches += int(mismatch)
+        agreement = self._pending_rank_agreement(population, labeled)
+        self._call_population(
+            population, lambda: population.optimizer.observe(accepted)
+        )
+        population.feedback_batches += 1
+        population.feedback_labels += len(labeled)
+        population.routed_smiles.update(smiles for smiles, _score in labeled)
+        self.origin_feedback_smiles[population.name].update(
+            smiles for smiles, _score in labeled
+        )
+
+        for smiles, score in labeled:
+            self.all_real_scores.append(float(score))
+            if score > self.best_real_score:
+                self.best_real_score = float(score)
+                self.best_real_origin = population.name
+
+        if population is self.control:
+            self.control_batches += 1
+            self._process_control_score_stream(labeled)
+            self._update_control_signals(agreement)
+            if self.pending_was_recovery:
+                self.recovery_due = False
+                self.recovery_batches += 1
+
+        self.physical_round += 1
+        self.full_state_isolation_ok = bool(
+            self.full_state_isolation_ok and self._check_full_state_isolation()
+        )
+        full_rng_ok = bool(
+            self.rng_restore_failures == 0
+            and all(population.explicit_generator_sync_ok
+                    for population in self.populations)
+        )
+        jlog({
+            "event": "adaptive_feedback",
+            "physical_batch": self.physical_round,
+            "feedback_origin": population.name,
+            "accepted": len(labeled),
+            "route_mismatches": int(self.route_mismatches),
+            "origin_feedback_only_ok": bool(self._origin_feedback_only_ok()),
+            "cross_origin_feedback_overlap": int(
+                self._cross_origin_feedback_overlap()
+            ),
+            "origin_observation_sizes": {
+                item.name: len(item.optimizer.observations)
+                for item in self.populations
+            },
+            "origin_feedback_batches": {
+                item.name: item.feedback_batches for item in self.populations
+            },
+            "origin_feedback_labels": {
+                item.name: item.feedback_labels for item in self.populations
+            },
+            "surrogate_oracle_rank_agreement": agreement,
+            "control_rank_deteriorated": bool(self.rank_deteriorated),
+            "control_elite_diversity": self.last_elite_diversity,
+            "control_diversity_deteriorated": bool(self.diversity_deteriorated),
+            "completed_record_gaps": list(self.completed_record_gaps),
+            "censored_control_gap": int(
+                self.control_batches - self.last_control_record_batch
+            ),
+            "provisional_breakthrough_lock": self.provisional_lock,
+            "confirmed_breakthrough_lock": self.confirmed_lock,
+            "lock_canceled_probes": int(self.lock_canceled_probes),
+            "control_feedback_frozen": bool(
+                self.control.optimizer.feedback_frozen
+            ),
+            "locked_model_intact": bool(self._locked_model_intact()),
+            "probe_counts": {shadow.name: shadow.probes for shadow in self.shadows},
+            "total_probes": int(self.total_probes),
+            "recovery_due": bool(self.recovery_due),
+            "recovery_batches": int(self.recovery_batches),
+            "best_real_score": float(self.best_real_score),
+            "best_real_origin": self.best_real_origin,
+            "non_pooled_selector_ok": bool(self.non_pooled_selector_ok),
+            "global_batch_uniqueness_ok": bool(
+                self.global_batch_uniqueness_ok
+            ),
+            "control_prefix_ok": bool(self.control_prefix_ok),
+            "full_state_isolation_ok": bool(self.full_state_isolation_ok),
+            "full_rng_restoration_ok": full_rng_ok,
+            "rng_restore_checks": int(self.rng_restore_checks),
+            "rng_restore_failures": int(self.rng_restore_failures),
+            "explicit_generator_sync": {
+                item.name: bool(item.explicit_generator_sync_ok)
+                for item in self.populations
+            },
+            "internal_rng_digests": {
+                item.name: item.internal_rng_digest()[:16]
+                for item in self.populations
+            },
+        })
+        self.pending_population = None
+        self.pending_batch = set()
+        self.pending_was_probe = False
+        self.pending_was_recovery = False
+
+    def elapsed(self) -> float:
+        return time.monotonic() - self.started
+
+    @property
+    def optimizer_seconds(self) -> float:
+        return float(sum(population.optimizer.optimizer_seconds
+                         for population in self.populations))
+
+    def final_diagnostics(self) -> Dict[str, Any]:
+        probe_gate_invariant_ok = bool(
+            self.total_probes <= MAX_SHADOW_PROBES
+            and all(shadow.probes <= 1 for shadow in self.shadows)
+            and all(
+                record["gate"]["in_endgame"]
+                and record["gate"]["record_breaking_censored_gap"]
+                and record["gate"]["signal_deteriorated"]
+                and record["gate"]["recovery_batch_available"]
+                for record in self.probe_history
+            )
+        )
+        recovery_invariant_ok = bool(
+            not self.recovery_due and self.recovery_batches == self.total_probes
+        )
+        return {
+            "event": "adaptive_final",
+            "physical_rounds": int(self.physical_round),
+            "control_batches": int(self.control_batches),
+            "control_prefix_batches": int(self.control_prefix_batches),
+            "control_prefix_ok": bool(self.control_prefix_ok),
+            "control_prefix_closed_by": (
+                "probe" if self.first_probe_round is not None
+                else "breakthrough_lock" if self.confirmed_lock is not None
+                else "budget_end"
+            ),
+            "first_probe_round": self.first_probe_round,
+            "endgame_rounds": int(self.endgame_rounds),
+            "probe_counts": {shadow.name: shadow.probes for shadow in self.shadows},
+            "total_probes": int(self.total_probes),
+            "probe_history": list(self.probe_history),
+            "probe_gate_invariant_ok": probe_gate_invariant_ok,
+            "recovery_batches": int(self.recovery_batches),
+            "recovery_complete": bool(not self.recovery_due),
+            "control_resumed_after_every_probe": recovery_invariant_ok,
+            "non_pooled_selector_ok": bool(self.non_pooled_selector_ok),
+            "global_batch_uniqueness_ok": bool(
+                self.global_batch_uniqueness_ok
+            ),
+            "origin_feedback_only_ok": bool(self._origin_feedback_only_ok()),
+            "cross_origin_feedback_overlap": int(
+                self._cross_origin_feedback_overlap()
+            ),
+            "origin_initial_counts": dict(self.origin_initial_counts),
+            "origin_feedback_batches": {
+                population.name: int(population.feedback_batches)
+                for population in self.populations
+            },
+            "origin_feedback_labels": {
+                population.name: int(population.feedback_labels)
+                for population in self.populations
+            },
+            "route_history": list(self.route_history),
+            "route_mismatches": int(self.route_mismatches),
+            "generation_cumulative": {
+                key: int(value)
+                for key, value in sorted(self.generation_cumulative.items())
+            },
+            "full_state_isolation_ok": bool(self.full_state_isolation_ok),
+            "full_rng_restoration_ok": bool(
+                self.rng_restore_failures == 0
+                and all(population.explicit_generator_sync_ok
+                        for population in self.populations)
+            ),
+            "rng_restore_checks": int(self.rng_restore_checks),
+            "rng_restore_failures": int(self.rng_restore_failures),
+            "restart_configs": {
+                shadow.name: dict(shadow.restart_config)
+                for shadow in self.shadows
+            },
+            "provisional_breakthrough_lock": self.provisional_lock,
+            "confirmed_breakthrough_lock": self.confirmed_lock,
+            "lock_checkpoint_hash": self.lock_checkpoint_hash,
+            "locked_model_intact": bool(self._locked_model_intact()),
+            "best_real_score": float(self.best_real_score),
+            "best_real_origin": self.best_real_origin,
+        }
 
 
 # ---------------------------------------------------------------------------
@@ -2673,22 +3803,23 @@ def run_loop(args) -> int:
     device = init.get("device", args.device) or args.device
     artifact = init.get("artifact_dir") or args.artifact_dir
 
-    opt = Optimizer(artifact, device, seed)
-    for entry in init.get("initial_observations", []):
-        smi = entry["smiles"]
-        mol = Chem.MolFromSmiles(smi)
-        if mol is not None:
-            smi = Chem.MolToSmiles(mol, canonical=True, isomericSmiles=True)
-        opt.add_observation(smi, float(entry["score"]))
     budget = int(init.get("budget_remaining", 290))
-    opt.total_rounds = max(1, math.ceil(budget / BATCH_SIZE))
+    total_rounds = max(1, math.ceil(budget / BATCH_SIZE))
+    controller = AdaptiveRunController(
+        artifact,
+        device,
+        seed,
+        init.get("initial_observations", []),
+        total_rounds,
+    )
     log("run: device=%s budget=%d observations=%d flow=%s"
-        % (device, budget, len(opt.observations), opt.model is not None))
+        % (device, budget, len(controller.control.optimizer.observations),
+           controller.control.optimizer.model is not None))
 
     oracle_seconds = 0.0
     while True:
         if budget > 0:
-            batch = opt.propose()
+            batch = controller.propose(budget)
             if not batch:
                 break
             sys.stdout.write(json.dumps({"type": "suggest", "smiles": batch},
@@ -2705,15 +3836,18 @@ def run_loop(args) -> int:
             break
         kind = message.get("type")
         if kind == "stop":
-            jlog({"event": "final", "rounds": opt.round,
-                  "optimizer_seconds": round(opt.optimizer_seconds, 1),
+            jlog(controller.final_diagnostics())
+            jlog({"event": "final", "rounds": controller.physical_round,
+                  "optimizer_seconds": round(controller.optimizer_seconds, 1),
                   "oracle_seconds": round(oracle_seconds, 1),
-                  "wall_seconds": round(opt.elapsed(), 1),
+                  "wall_seconds": round(controller.elapsed(), 1),
                   "evaluations_used": message.get("evaluations_used"),
-                  "final_best": message.get("final_best")})
+                  "final_best": message.get("final_best"),
+                  "best_real_score": controller.best_real_score,
+                  "best_real_origin": controller.best_real_origin})
             break
         if kind == "observe":
-            opt.observe(message.get("accepted", []))
+            controller.observe(message.get("accepted", []))
             budget = int(message.get("budget_remaining", 0))
         else:
             break
