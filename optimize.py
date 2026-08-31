@@ -46,6 +46,20 @@ Method (InVirtuoGen family, arXiv:2509.26405 / github.com/invirtuolabs/InVirtuoG
   that is bit-identical to the modal label of a tie-saturated batch and, when
   the history carries no above-modal molecule at all, reverts sampling to
   prior-plus-length-diversity.
+* Inner search ...... after the complete parent proposal lane has been generated
+  with its original RNG streams, an RNG-isolated task-local action learner uses
+  the already-fitted score surrogate for free paired counterfactuals.  Within
+  each real-score elite, common-random-number flow rollouts compare ordinary
+  independent token re-noising with re-noising concentrated on one BRICS
+  attachment neighbourhood.  Their paired wins update only a contextual linear
+  policy over fragment masks -- pseudo labels NEVER update the flow.  The policy
+  then runs repeated all-position uniform-flow refinements, retaining a successor
+  only against its own real-elite lineage.  At most one batch-width of these
+  root-stratified finalists substitutes one-for-one for appended terminal
+  siblings; every protected parent endpoint remains and the unchanged selector
+  receives exactly the parent-sized pool.  This spends free compute on reusable
+  local search dynamics without global pseudo-score competition or chemotype
+  crowding.
 * Acquisition ....... every accepted batch also updates predictive-likelihood
   weights over complementary Tanimoto-kernel Gaussian processes (ECFP, FCFP,
   path, atom-pair, torsion, and MACCS views).  The next round decodes a broad
@@ -81,6 +95,10 @@ Terminal branches obey the same ledger: every enumerated sibling is either
 ``sibling_raw`` (entered canonical validation) or ``sibling_screened`` (its
 protected baseline was unusable/unneeded or its inherited core was lost), and
 ``sibling_invariant_ok`` checks that partition on every batch.
+Action-policy rollouts that do not enter the fixed-width selector lane are
+``action_screened`` internal generation.  The paired endpoint, pseudo-query,
+policy-update, lineage-transition, RNG-isolation, and fixed-pool invariants are
+reported for every batch.
 """
 from __future__ import annotations
 
@@ -135,6 +153,18 @@ MAX_FALLBACK_PASSES = 4
 MAX_RECOMBINATIONS = 400
 PRESCREEN_POOL = 64             # broad flow pool ranked before ten oracle calls
 SIBLINGS_PER_STATE = 2          # bounded alternative terminal branches per endpoint
+# Compute-scaled fragment-action search.  Capacities are tied to protocol and
+# representation widths rather than objective-specific schedules: two oracle
+# batches of real-label roots, all representable fragment actions, and a
+# MAX_FRAGS-deep local trajectory.  These constants define the new mechanism's
+# work geometry; they are not task-tuned acquisition parameters.
+ACTION_POLICY_ROOTS = 2 * BATCH_SIZE
+ACTION_PAIR_REPEATS = max(2, MAX_FRAGS - 2)
+ACTION_REFINEMENT_DEPTHS = MAX_FRAGS - 1
+ACTION_CHILDREN = MAX_FRAGS - 1
+ACTION_CHUNK = PRESCREEN_POOL
+ACTION_FEATURE_DIM = 13
+ACTION_SELECTOR_LANE = BATCH_SIZE
 GP_NOISE = 0.10                 # observation variance in standardized-score space
 GP_JITTER = 1e-6
 GP_FINGERPRINTS = ("ecfp", "fcfp", "rdk", "atom_pair", "torsion", "maccs")
@@ -1181,6 +1211,11 @@ class Optimizer:
         # new k-DPP may change future generation through its labels, but merely
         # drawing a DPP subset does not shift the generator's existing RNG stream.
         self.dpp_rng = np.random.default_rng(seed ^ 0xD33F5EED)
+        # The compute-scaled lane is deliberately unable to perturb any parent
+        # construction or selector draw merely by consuming more free rollouts.
+        self.action_rng = random.Random(seed ^ 0x5A17C0DE)
+        self.action_np_rng = np.random.default_rng(seed ^ 0xA6710F1C)
+        self.action_torch_generator = None
 
         self.vocab: Optional[Vocab] = None
         self.sibling_ids_by_class: Dict[str, List[int]] = {}
@@ -1239,6 +1274,13 @@ class Optimizer:
                 self.model = model
                 self.opt = self.torch.optim.AdamW(model.parameters(), lr=1e-4,
                                                   betas=(0.9, 0.98), weight_decay=0.0)
+                try:
+                    self.action_torch_generator = self.torch.Generator(device=self.dev)
+                    self.action_torch_generator.manual_seed(seed ^ 0x41C7105E)
+                except Exception as exc:    # parent lane remains fully available
+                    self.action_torch_generator = None
+                    log("run: isolated action RNG unavailable (%r); parent lane only"
+                        % (exc,))
                 anchor = np.load(os.path.join(artifact_dir, "anchor.npy"))
                 self.anchor = self.torch.from_numpy(anchor.astype(np.int64))
             except Exception as exc:        # pragma: no cover - degraded path
@@ -1273,6 +1315,15 @@ class Optimizer:
         self.block_cache: Dict[str, Any] = {}
         self._mcs_key: Tuple[str, ...] = ()
         self._mcs_query = None
+        # Online ridge sufficient statistics for the task-local contextual
+        # fragment-mask policy.  Only paired surrogate win/loss labels enter;
+        # molecule pseudo labels are never retained or used for generator loss.
+        self.action_policy_gram = np.zeros(
+            (ACTION_FEATURE_DIM, ACTION_FEATURE_DIM), dtype=np.float64
+        )
+        self.action_policy_rhs = np.zeros(ACTION_FEATURE_DIM, dtype=np.float64)
+        self.action_policy_weights = np.zeros(ACTION_FEATURE_DIM, dtype=np.float64)
+        self.action_policy_examples = 0
         self.cum: collections.Counter = collections.Counter()
         self.batch_index = 0
         self.dup_rate = 0.0
@@ -1932,17 +1983,54 @@ class Optimizer:
             self.model = None
             return np.zeros((0, 0), dtype=np.int64), []
 
-    def _generate(self, specs: List[Dict[str, Any]], noise: float, temperature: float):
+    def _generate(self, specs: List[Dict[str, Any]], noise: float, temperature: float,
+                  sample_rng: Optional[np.random.Generator] = None,
+                  torch_generator=None,
+                  coupling_keys: Optional[Sequence[int]] = None,
+                  steps: Optional[int] = None,
+                  enumerate_siblings: bool = True):
+        """Run uniform-source refinement, optionally on an isolated RNG stream.
+
+        With every optional argument omitted this executes the parent's exact
+        NumPy/Torch draw sequence.  The action lane supplies private generators;
+        paired counterfactuals additionally provide equal ``coupling_keys`` so
+        their source tokens, keep uniforms, Gumbels, and categorical uniforms
+        are shared.  Only the fragment keep profile then differs within a pair.
+        """
         torch = self.torch
         F = torch.nn.functional
+        rng = self.np_rng if sample_rng is None else sample_rng
         b = len(specs)
         width = max(int(s["length"]) for s in specs)
         width = max(12, min(self.block, width))
         dev = self.dev
         V = self.vocab.size
 
-        xn = self.np_rng.integers(self.vocab.first_content, V, size=(b, width),
-                                  dtype=np.int64)
+        coupled_inverse: Optional[np.ndarray] = None
+        coupled_count = 0
+        coupled_keep: Optional[np.ndarray] = None
+        if coupling_keys is not None:
+            if len(coupling_keys) != b:
+                raise ValueError("coupling key cardinality mismatch")
+            key_positions: Dict[int, int] = {}
+            inverse: List[int] = []
+            for raw_key in coupling_keys:
+                key = int(raw_key)
+                if key not in key_positions:
+                    key_positions[key] = len(key_positions)
+                inverse.append(key_positions[key])
+            coupled_inverse = np.asarray(inverse, dtype=np.int64)
+            coupled_count = len(key_positions)
+            source = rng.integers(
+                self.vocab.first_content, V, size=(coupled_count, width),
+                dtype=np.int64,
+            )
+            xn = source[coupled_inverse].copy()
+            coupled_keep = rng.random((coupled_count, width))[coupled_inverse]
+        else:
+            # Deliberately identical to the protected parent implementation.
+            xn = rng.integers(self.vocab.first_content, V, size=(b, width),
+                              dtype=np.int64)
         initn = np.zeros((b, width), dtype=np.int64)
         clampn = np.zeros((b, width), dtype=bool)
         maskn = np.zeros((b, width), dtype=bool)
@@ -1956,7 +2044,20 @@ class Optimizer:
             if data_ids:
                 arr = np.asarray(data_ids[:length], dtype=np.int64)
                 m = int(arr.shape[0])
-                keep = self.np_rng.random(m) < float(spec.get("keep_t", 0.0))
+                keep_draw = coupled_keep[i, :m] if coupled_keep is not None \
+                    else rng.random(m)
+                profile = spec.get("keep_probabilities")
+                if profile is None:
+                    keep_probability = float(spec.get("keep_t", 0.0))
+                else:
+                    values = np.asarray(profile, dtype=np.float64).reshape(-1)
+                    if values.size < m:
+                        values = np.pad(
+                            values, (0, m - values.size),
+                            constant_values=float(spec.get("keep_t", 0.0)),
+                        )
+                    keep_probability = np.clip(values[:m], 0.0, 1.0)
+                keep = keep_draw < keep_probability
                 xn[i, :m] = np.where(keep, arr, xn[i, :m])
                 n_data += int(keep.sum())
             prompt = spec.get("prompt")
@@ -1972,7 +2073,9 @@ class Optimizer:
                     seg = np.asarray(tail[: max(0, length - p)], dtype=np.int64)
                     m = int(seg.shape[0])
                     if m > 0:
-                        keep = self.np_rng.random(m) < float(spec.get("tail_keep", 0.5))
+                        keep_draw = coupled_keep[i, p:p + m] \
+                            if coupled_keep is not None else rng.random(m)
+                        keep = keep_draw < float(spec.get("tail_keep", 0.5))
                         xn[i, p:p + m] = np.where(keep, seg, xn[i, p:p + m])
                         n_data += int(keep.sum())
             tstartn[i] = min(0.92, n_data / float(length))
@@ -1985,28 +2088,40 @@ class Optimizer:
         clamp = torch.from_numpy(clampn).to(dev) if has_clamp else None
         init = torch.from_numpy(initn).to(dev) if has_clamp else None
 
-        steps = self.flow_steps()
-        dt = (1.0 - t_start) / steps
+        n_steps = self.flow_steps() if steps is None else max(1, int(steps))
+        dt = (1.0 - t_start) / n_steps
         t = t_start.clone()
         use_amp = dev.type == "cuda"
         amp_dtype = torch.bfloat16 if use_amp else torch.float32
+        coupled_inverse_t = torch.from_numpy(coupled_inverse).to(dev) \
+            if coupled_inverse is not None else None
+
+        def isolated_uniform(shape):
+            """A private draw, broadcast across rows sharing a coupling key."""
+            if coupled_inverse_t is not None:
+                base = torch.rand((coupled_count,) + tuple(shape[1:]), device=dev,
+                                  generator=torch_generator)
+                return base.index_select(0, coupled_inverse_t)
+            if torch_generator is not None:
+                return torch.rand(shape, device=dev, generator=torch_generator)
+            return torch.rand(shape, device=dev)
 
         # no_grad (not inference_mode): the rotary cache is populated here and is
         # reused by the fine-tuning forward, which needs ordinary autograd tensors.
         terminal_logits = None
         with torch.no_grad():
-            for step in range(steps):
+            for step in range(n_steps):
                 with torch.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
                     logits = self.model(x, t, token_mask)
                 logits = logits.float()
-                if step == steps - 1:
+                if step == n_steps - 1 and enumerate_siblings:
                     # These are the generator's probabilities for counterfactual
                     # outcomes of the same final categorical update.  Capture them
                     # before incidental Gumbel noise so sibling ordering reflects
                     # the learned flow rather than a second source of randomness.
                     terminal_logits = logits.detach()
                 if noise > 0:
-                    u = torch.rand(logits.shape, device=dev).clamp_(1e-9, 1.0 - 1e-7)
+                    u = isolated_uniform(logits.shape).clamp_(1e-9, 1.0 - 1e-7)
                     gum = -torch.log(-torch.log(u))
                     logits = logits + gum * noise * (1.0 - t)[:, None, None]
                 if temperature != 1.0:
@@ -2017,7 +2132,19 @@ class Optimizer:
                 coef = (h / remain).clamp(0.0, 1.0)[:, None, None]
                 onehot = F.one_hot(x, V).float()
                 mixed = (onehot + coef * (probs - onehot)).clamp_min(0.0)
-                new = torch.multinomial(mixed.view(-1, V), 1).view(b, width)
+                if coupled_inverse_t is not None:
+                    # Inverse-CDF categorical draws let both members of a pair
+                    # consume the same uniform variate despite different logits.
+                    draw = isolated_uniform((b, width))[:, :, None]
+                    new = torch.sum(torch.cumsum(mixed, dim=-1) < draw,
+                                    dim=-1).clamp_max(V - 1)
+                elif torch_generator is not None:
+                    new = torch.multinomial(
+                        mixed.view(-1, V), 1, generator=torch_generator
+                    ).view(b, width)
+                else:
+                    # Deliberately identical to the protected parent implementation.
+                    new = torch.multinomial(mixed.view(-1, V), 1).view(b, width)
                 x = torch.where(token_mask, new, x)
                 if clamp is not None:
                     x = torch.where(clamp, init, x)
@@ -2110,6 +2237,525 @@ class Optimizer:
                 siblings.append(sibling)
             output.append(siblings)
         return output
+
+    # -- surrogate-trained fragment-mask action policy -------------------
+
+    def _fragment_action_layout(self, ids: Sequence[int]
+                                ) -> Tuple[List[List[int]], List[set]]:
+        """Token positions and attachment-graph neighbours for each fragment."""
+        if self.vocab is None:
+            return [], []
+        fragments: List[List[int]] = [[]]
+        for position, raw_id in enumerate(ids):
+            token_id = int(raw_id)
+            if token_id == PAD_ID or not (0 <= token_id < self.vocab.size):
+                continue
+            token = self.vocab.itos[token_id]
+            if token == SEP:
+                if fragments[-1]:
+                    fragments.append([])
+                continue
+            fragment = len(fragments) - 1
+            fragments[fragment].append(position)
+        fragments = [positions for positions in fragments if positions]
+        if len(fragments) < 2:
+            return [], []
+
+        # Fragment filtering above can only remove empty trailing pieces.  Rebuild
+        # the label ownership against the compact positions for defensive safety.
+        owner: Dict[int, int] = {}
+        for fragment, positions in enumerate(fragments):
+            for position in positions:
+                owner[position] = fragment
+        compact_labels: Dict[int, List[int]] = {}
+        for position, fragment in owner.items():
+            token = self.vocab.itos[int(ids[position])]
+            match = DUMMY_RE.fullmatch(token)
+            if match is not None:
+                compact_labels.setdefault(int(match.group(1)), []).append(fragment)
+        neighbours = [set() for _ in fragments]
+        for ends in compact_labels.values():
+            unique = sorted(set(ends))
+            for left in unique:
+                for right in unique:
+                    if left != right:
+                        neighbours[left].add(right)
+        return fragments, neighbours
+
+    def _fragment_action_features(self, ids: Sequence[int], action: int,
+                                  fragments: Optional[List[List[int]]] = None,
+                                  neighbours: Optional[List[set]] = None
+                                  ) -> Optional[np.ndarray]:
+        """Task-independent local chemistry context for one mask action."""
+        if self.vocab is None:
+            return None
+        if fragments is None or neighbours is None:
+            fragments, neighbours = self._fragment_action_layout(ids)
+        if not fragments or not (0 <= action < len(fragments)):
+            return None
+        positions = fragments[action]
+        neighbour_set = neighbours[action]
+        local_tokens = [self.vocab.itos[int(ids[position])] for position in positions]
+        atom_classes = [sibling_token_class(token) for token in local_tokens]
+        atom_count = sum(value is not None for value in atom_classes)
+        aromatic = sum(value is not None and "aromatic" in value
+                       for value in atom_classes)
+        carbon = sum(token in ("C", "c") or token.startswith("[C")
+                     or token.startswith("[c") for token in local_tokens)
+        dummy = sum(DUMMY_RE.fullmatch(token) is not None for token in local_tokens)
+        bracket = sum(token.startswith("[") for token in local_tokens)
+        ring = sum(token.isdigit() or token.startswith("%") for token in local_tokens)
+        neighbourhood_size = len(positions) + sum(
+            len(fragments[index]) for index in neighbour_set
+        )
+        total = max(1, len(ids))
+        local = max(1, len(positions))
+        n_fragments = len(fragments)
+        features = np.asarray([
+            1.0,
+            len(positions) / total,
+            neighbourhood_size / total,
+            len(neighbour_set) / max(1, n_fragments - 1),
+            dummy / max(1, MAX_LABELS),
+            atom_count / local,
+            aromatic / max(1, atom_count),
+            max(0, atom_count - carbon) / max(1, atom_count),
+            bracket / local,
+            ring / local,
+            (action + 0.5) / n_fragments,
+            n_fragments / max(1, MAX_FRAGS),
+            total / max(1, self.block),
+        ], dtype=np.float64)
+        return features if features.size == ACTION_FEATURE_DIM else None
+
+    def _fragment_keep_profile(self, ids: Sequence[int], action: int,
+                               keep_t: float) -> Optional[List[float]]:
+        """Concentrate re-noising locally while leaving every position revisable."""
+        if self.vocab is None:
+            return None
+        fragments, neighbours = self._fragment_action_layout(ids)
+        if not fragments or not (0 <= action < len(fragments)):
+            return None
+        base = min(0.90, max(0.10, float(keep_t)))
+        focus_keep = max(0.05, 0.25 * base)
+        neighbour_keep = max(0.05, 0.60 * base)
+        context_keep = min(0.95, base + 0.50 * (1.0 - base))
+        profile = np.full(len(ids), context_keep, dtype=np.float64)
+        for neighbour in neighbours[action]:
+            profile[np.asarray(fragments[neighbour], dtype=np.int64)] = neighbour_keep
+        profile[np.asarray(fragments[action], dtype=np.int64)] = focus_keep
+
+        # Attachment labels and separators define the fragment grammar.  They are
+        # kept more often than local atom tokens, but remain below probability one
+        # and are therefore still revisable by the all-position flow update.
+        for position, raw_id in enumerate(ids):
+            token = self.vocab.itos[int(raw_id)]
+            if token == SEP or DUMMY_RE.fullmatch(token) is not None:
+                profile[position] = max(profile[position], context_keep)
+        # Keep the pair's expected global re-noise radius equal to its ordinary
+        # control.  The paired reward therefore identifies *where* to revise,
+        # rather than rewarding an incidental change in the number of kept tokens.
+        lower, upper = -1.0, 1.0
+        for _ in range(24):
+            shift = 0.5 * (lower + upper)
+            mean = float(np.clip(profile + shift, 0.05, 0.95).mean())
+            if mean < base:
+                lower = shift
+            else:
+                upper = shift
+        profile = np.clip(profile + 0.5 * (lower + upper), 0.05, 0.95)
+        return profile.tolist()
+
+    def _decode_action_row(self, row: np.ndarray
+                           ) -> Optional[Tuple[str, List[int]]]:
+        """Candidate-side decode, validation, and canonical identity."""
+        if self.vocab is None:
+            return None
+        ids = [int(value) for value in row if int(value) != PAD_ID]
+        smiles = decode_sequence(ids, self.vocab)
+        if smiles is None:
+            return None
+        mol = Chem.MolFromSmiles(smiles)
+        if mol is None:
+            return None
+        try:
+            canonical = Chem.MolToSmiles(
+                mol, canonical=True, isomericSmiles=True
+            )
+        except Exception:
+            return None
+        check = Chem.MolFromSmiles(canonical)
+        if check is None or check.GetNumHeavyAtoms() < 3:
+            return None
+        return canonical, ids
+
+    def _action_surrogate_means(self, smiles: Sequence[str]
+                                ) -> Optional[np.ndarray]:
+        """Free likelihood-weighted posterior means, never pseudo labels for flow."""
+        if not smiles:
+            return np.zeros(0, dtype=np.float64)
+        models = self.gp_models or self.fit_gp_models()
+        weights = self.gp_last_weights if self.gp_last_weights \
+            else self.gp_weights(models)
+        if not models or not weights:
+            return None
+        prediction = np.zeros(len(smiles), dtype=np.float64)
+        used = 0.0
+        for kind, model in models.items():
+            weight = float(weights.get(kind, 0.0))
+            if weight <= 0.0:
+                continue
+            component = self.gp_predict_model(model, smiles)
+            if component is None:
+                continue
+            mean, _variance = component
+            prediction += weight * np.asarray(mean, dtype=np.float64)
+            used += weight
+        if used <= 0.0:
+            return None
+        prediction /= used
+        return prediction if np.all(np.isfinite(prediction)) else None
+
+    def _action_flow(self, specs: List[Dict[str, Any]], noise: float,
+                     coupling_keys: Optional[Sequence[int]] = None):
+        """Flow sampling that cannot consume the protected parent RNG streams."""
+        if (self.model is None or self.vocab is None
+                or self.action_torch_generator is None or not specs):
+            return np.zeros((0, 0), dtype=np.int64)
+        rows, _siblings = self._generate(
+            specs,
+            noise=noise,
+            temperature=1.0,
+            sample_rng=self.action_np_rng,
+            torch_generator=self.action_torch_generator,
+            coupling_keys=coupling_keys,
+            steps=self.flow_steps(),
+            enumerate_siblings=False,
+        )
+        return rows
+
+    def _learn_fragment_action_policy(self, roots: Sequence[Observation],
+                                      noise: float,
+                                      stats: collections.Counter) -> None:
+        """Fit the action policy from common-random within-elite comparisons."""
+        lo, hi = self.t_window()
+        pair_units: List[Tuple[Dict[str, Any], Dict[str, Any], int,
+                              np.ndarray, int]] = []
+        pair_key = 0
+        for root_index, root in enumerate(roots):
+            if not root.encodings:
+                continue
+            ids = list(self.action_rng.choice(root.encodings))
+            fragments, neighbours = self._fragment_action_layout(ids)
+            for action in range(len(fragments)):
+                features = self._fragment_action_features(
+                    ids, action, fragments, neighbours
+                )
+                if features is None:
+                    continue
+                for _repeat in range(ACTION_PAIR_REPEATS):
+                    keep_t = lo + (hi - lo) * self.action_rng.random()
+                    profile = self._fragment_keep_profile(ids, action, keep_t)
+                    if profile is None:
+                        continue
+                    jitter = self.action_rng.randint(-6, 6)
+                    length = max(12, min(self.block, len(ids) + jitter))
+                    control = {
+                        "length": length,
+                        "data": ids,
+                        "keep_t": keep_t,
+                        "source": "action_pair_control",
+                    }
+                    treated = {
+                        "length": length,
+                        "data": ids,
+                        "keep_t": keep_t,
+                        "keep_probabilities": profile,
+                        "source": "action_pair_mask",
+                    }
+                    pair_units.append((control, treated, pair_key,
+                                       features, root_index))
+                    pair_key += 1
+
+        decoded: List[str] = []
+        paired_indices: List[Tuple[Optional[int], Optional[int],
+                                   np.ndarray, int]] = []
+        pairs_per_chunk = max(1, ACTION_CHUNK // 2)
+        for start in range(0, len(pair_units), pairs_per_chunk):
+            chunk = pair_units[start:start + pairs_per_chunk]
+            specs: List[Dict[str, Any]] = []
+            keys: List[int] = []
+            for control, treated, key, _features, _root in chunk:
+                specs.extend((control, treated))
+                keys.extend((key, key))
+            rows = self._action_flow(specs, noise, coupling_keys=keys)
+            stats["trajectories_requested"] += len(specs)
+            stats["raw_endpoints"] += len(rows)
+            stats["missing_endpoints"] += max(0, len(specs) - len(rows))
+            for pair_offset, unit in enumerate(chunk):
+                endpoints: List[Optional[int]] = []
+                for row_offset in (2 * pair_offset, 2 * pair_offset + 1):
+                    item = self._decode_action_row(rows[row_offset]) \
+                        if row_offset < len(rows) else None
+                    if item is None:
+                        if row_offset < len(rows):
+                            stats["invalid_endpoints"] += 1
+                        endpoints.append(None)
+                    else:
+                        stats["valid_endpoints"] += 1
+                        endpoints.append(len(decoded))
+                        decoded.append(item[0])
+                paired_indices.append((endpoints[0], endpoints[1],
+                                       unit[3], unit[4]))
+
+        prediction = self._action_surrogate_means(decoded)
+        if prediction is None:
+            stats["surrogate_failures"] += 1
+            return
+        stats["pseudo_queries"] += len(decoded)
+        examples: List[np.ndarray] = []
+        rewards: List[float] = []
+        roots_with_pairs: set = set()
+        for control_index, treated_index, features, root_index in paired_indices:
+            if control_index is None or treated_index is None:
+                continue
+            delta = float(prediction[treated_index] - prediction[control_index])
+            reward = 1.0 if delta > 0.0 else (-1.0 if delta < 0.0 else 0.0)
+            examples.append(features)
+            rewards.append(reward)
+            roots_with_pairs.add(root_index)
+            if reward > 0.0:
+                stats["paired_wins"] += 1
+            elif reward < 0.0:
+                stats["paired_losses"] += 1
+            else:
+                stats["paired_ties"] += 1
+        stats["complete_pairs"] += len(examples)
+        stats["roots_with_pairs"] += len(roots_with_pairs)
+        if not examples:
+            return
+
+        design = np.stack(examples, axis=0)
+        target = np.asarray(rewards, dtype=np.float64)
+        self.action_policy_gram += design.T @ design
+        self.action_policy_rhs += design.T @ target
+        regularized = self.action_policy_gram + np.eye(ACTION_FEATURE_DIM)
+        try:
+            weights = np.linalg.solve(regularized, self.action_policy_rhs)
+        except np.linalg.LinAlgError:
+            weights = np.linalg.lstsq(
+                regularized, self.action_policy_rhs, rcond=None
+            )[0]
+        if np.all(np.isfinite(weights)):
+            self.action_policy_weights = weights
+            self.action_policy_examples += len(examples)
+            stats["policy_examples_added"] += len(examples)
+            stats["policy_updates"] += 1
+
+    def _run_action_guided_refinement(self, roots: Sequence[Observation],
+                                      noise: float,
+                                      stats: collections.Counter
+                                      ) -> List[str]:
+        """Repeated within-root flow refinement under the learned mask policy."""
+        root_smiles = [root.smiles for root in roots]
+        root_prediction = self._action_surrogate_means(root_smiles)
+        if root_prediction is None:
+            stats["surrogate_failures"] += 1
+            return []
+        stats["pseudo_queries"] += len(root_smiles)
+        states: List[Dict[str, Any]] = []
+        for index, root in enumerate(roots):
+            if not root.encodings:
+                continue
+            states.append({
+                "root": index,
+                "root_smiles": root.smiles,
+                "smiles": root.smiles,
+                "ids": list(self.action_rng.choice(root.encodings)),
+                "score": float(root_prediction[index]),
+                "moved": False,
+            })
+
+        lo, hi = self.t_window()
+        for depth in range(ACTION_REFINEMENT_DEPTHS):
+            specs: List[Dict[str, Any]] = []
+            owners: List[Tuple[int, np.ndarray, int]] = []
+            for state_index, state in enumerate(states):
+                ids = state["ids"]
+                fragments, neighbours = self._fragment_action_layout(ids)
+                features = [
+                    self._fragment_action_features(ids, action,
+                                                   fragments, neighbours)
+                    for action in range(len(fragments))
+                ]
+                available = [index for index, value in enumerate(features)
+                             if value is not None]
+                if not available:
+                    continue
+                policy_scores = {
+                    action: float(features[action] @ self.action_policy_weights)
+                    for action in available
+                }
+                action_order = sorted(
+                    available, key=lambda action: (-policy_scores[action], action)
+                )
+                for child in range(ACTION_CHILDREN):
+                    # Rank pattern 0,0,1,2,... allocates repeated stochastic
+                    # trajectories to the policy's best action while retaining
+                    # counterfactual support for the next-best neighbourhoods.
+                    rank = max(0, child - 1)
+                    action = action_order[min(rank, len(action_order) - 1)]
+                    keep_t = lo + (hi - lo) * self.action_rng.random()
+                    profile = self._fragment_keep_profile(ids, action, keep_t)
+                    if profile is None:
+                        continue
+                    jitter = self.action_rng.randint(-6, 6)
+                    length = max(12, min(self.block, len(ids) + jitter))
+                    specs.append({
+                        "length": length,
+                        "data": ids,
+                        "keep_t": keep_t,
+                        "keep_probabilities": profile,
+                        "source": "action_guided_refine",
+                    })
+                    owners.append((state_index, features[action], action))
+
+            candidates: List[Tuple[int, str, List[int], np.ndarray, int]] = []
+            for start in range(0, len(specs), ACTION_CHUNK):
+                chunk_specs = specs[start:start + ACTION_CHUNK]
+                chunk_owners = owners[start:start + ACTION_CHUNK]
+                rows = self._action_flow(chunk_specs, noise)
+                stats["trajectories_requested"] += len(chunk_specs)
+                stats["raw_endpoints"] += len(rows)
+                stats["missing_endpoints"] += max(0, len(chunk_specs) - len(rows))
+                for row, owner in zip(rows, chunk_owners):
+                    item = self._decode_action_row(row)
+                    if item is None:
+                        stats["invalid_endpoints"] += 1
+                        continue
+                    stats["valid_endpoints"] += 1
+                    candidates.append((owner[0], item[0], item[1],
+                                       owner[1], owner[2]))
+            if not specs:
+                break
+            prediction = self._action_surrogate_means(
+                [candidate[1] for candidate in candidates]
+            )
+            if prediction is None:
+                stats["surrogate_failures"] += 1
+                break
+            stats["pseudo_queries"] += len(candidates)
+            grouped: Dict[int, List[Tuple[float, str, List[int], np.ndarray, int]]] = {
+                index: [] for index in range(len(states))
+            }
+            for candidate, score in zip(candidates, prediction):
+                grouped[candidate[0]].append((
+                    float(score), candidate[1], candidate[2],
+                    candidate[3], candidate[4],
+                ))
+            advanced = 0
+            for state_index, state in enumerate(states):
+                choices = grouped[state_index]
+                if not choices:
+                    continue
+                choices.sort(key=lambda value: (-value[0], value[1], value[4]))
+                best = choices[0]
+                # The current checkpoint competes with its own children.  No
+                # pseudo score ever compares or reallocates capacity across roots.
+                if best[0] > float(state["score"]):
+                    state["score"] = best[0]
+                    state["smiles"] = best[1]
+                    state["ids"] = best[2]
+                    state["moved"] = True
+                    advanced += 1
+                    stats["lineage_transitions"] += 1
+            stats["depths_completed"] += 1
+            stats["depth_roots_advanced"] += advanced
+
+        finalists: List[str] = []
+        finalist_seen: set = set()
+        for state in states:                 # real-score root order, never pseudo rank
+            smiles = state["smiles"]
+            if (not state["moved"] or smiles == state["root_smiles"]
+                    or smiles in finalist_seen):
+                continue
+            finalist_seen.add(smiles)
+            finalists.append(smiles)
+        stats["finalists"] += len(finalists)
+        return finalists
+
+    def fragment_action_search(self, elites: Sequence[Observation], noise: float
+                               ) -> Tuple[List[str], Dict[str, Any]]:
+        """Learn mask actions and execute deep local search between oracle calls."""
+        stats: collections.Counter = collections.Counter()
+        roots = [root for root in elites if root.encodings][:ACTION_POLICY_ROOTS]
+        available = bool(
+            roots and self.model is not None and self.vocab is not None
+            and self.action_torch_generator is not None
+        )
+        reason = "ready" if available else "model_or_fragment_roots_unavailable"
+        finalists: List[str] = []
+        if available:
+            try:
+                models = self.gp_models or self.fit_gp_models()
+                if not models:
+                    reason = "surrogate_unavailable"
+                else:
+                    self._learn_fragment_action_policy(roots, noise, stats)
+                    finalists = self._run_action_guided_refinement(
+                        roots, noise, stats
+                    )
+            except Exception as exc:         # parent pool remains fully protected
+                reason = "action_search_failed"
+                stats["search_failures"] += 1
+                log("run: fragment action search failed (%r); parent lane unchanged"
+                    % (exc,))
+
+        raw_endpoints = int(stats["raw_endpoints"])
+        valid_endpoints = int(stats["valid_endpoints"])
+        invalid_endpoints = int(stats["invalid_endpoints"])
+        requested = int(stats["trajectories_requested"])
+        return finalists, {
+            "available": available,
+            "reason": reason,
+            "roots": len(roots),
+            "paired_repeats_per_action": ACTION_PAIR_REPEATS,
+            "refinement_depths_configured": ACTION_REFINEMENT_DEPTHS,
+            "children_per_root_depth": ACTION_CHILDREN,
+            "selector_lane_capacity": ACTION_SELECTOR_LANE,
+            "comparison_scope": "within_real_elite_only",
+            "generator_updates_from_pseudo_labels": 0,
+            "rng_isolated": True,
+            "trajectories_requested": requested,
+            "raw_endpoints": raw_endpoints,
+            "valid_endpoints": valid_endpoints,
+            "invalid_endpoints": invalid_endpoints,
+            "missing_endpoints": int(stats["missing_endpoints"]),
+            "pseudo_queries": int(stats["pseudo_queries"]),
+            "complete_pairs": int(stats["complete_pairs"]),
+            "roots_with_pairs": int(stats["roots_with_pairs"]),
+            "paired_wins": int(stats["paired_wins"]),
+            "paired_losses": int(stats["paired_losses"]),
+            "paired_ties": int(stats["paired_ties"]),
+            "policy_updates": int(stats["policy_updates"]),
+            "policy_examples_added": int(stats["policy_examples_added"]),
+            "policy_examples_cumulative": int(self.action_policy_examples),
+            "policy_weight_norm": float(np.linalg.norm(
+                self.action_policy_weights
+            )),
+            "depths_completed": int(stats["depths_completed"]),
+            "depth_roots_advanced": int(stats["depth_roots_advanced"]),
+            "lineage_transitions": int(stats["lineage_transitions"]),
+            "finalists": int(stats["finalists"]),
+            "surrogate_failures": int(stats["surrogate_failures"]),
+            "search_failures": int(stats["search_failures"]),
+            "endpoint_invariant_ok": bool(
+                raw_endpoints == valid_endpoints + invalid_endpoints
+            ),
+            "request_invariant_ok": bool(
+                requested == raw_endpoints + int(stats["missing_endpoints"])
+            ),
+        }
 
     # -- proposal construction --------------------------------------------
 
@@ -2390,12 +3036,69 @@ class Optimizer:
             fallback_sibling = base_source in FALLBACK_SOURCES
             offer(smi, sibling_source, fallback_sibling, 1.0, sibling=True)
 
+        # The parent's complete pool has now been built before the action lane
+        # consumes a single draw.  Preserve every original endpoint and the exact
+        # parent selector cardinality: at most one batch-width of root-ordered
+        # action finalists substitutes one-for-one for the *tail* of the appended
+        # terminal-sibling region.  Thus the new lane can be tested without the
+        # large surrogate-shaped pool crowding that erased the rare branch in the
+        # failed forest and pseudo-training experiments.
+        parent_selector_pool = len(pool)
+        action_finalists, action_stats = self.fragment_action_search(
+            elites, 1.0 if force_prior else noise
+        )
+        action_capacity = min(
+            ACTION_SELECTOR_LANE,
+            max(0, parent_selector_pool - protected_pool),
+        )
+        action_attempted = 0
+        action_added = 0
+        action_start = len(pool)
+        action_before = {
+            "invalid": int(st["invalid"]),
+            "seen": int(st["previously_seen"]),
+            "duplicate": int(st["within_batch"]),
+        }
+        for smiles in action_finalists:
+            if action_added >= action_capacity:
+                break
+            action_attempted += 1
+            if offer(smiles, "action_guided_refine", False, 1.0):
+                action_added += 1
+
+        action_generated = int(action_stats.get("raw_endpoints", 0))
+        action_screened = max(0, action_generated - action_attempted)
+        st["screened_out"] += action_screened
+        st["action_generated"] = action_generated
+        st["action_screened"] = action_screened
+        st["action_raw"] = action_attempted
+        st["action_invalid"] = int(st["invalid"]) - action_before["invalid"]
+        st["action_seen"] = int(st["previously_seen"]) - action_before["seen"]
+        st["action_duplicate"] = (
+            int(st["within_batch"]) - action_before["duplicate"]
+        )
+        st["action_pool"] = action_added
+        st["action_baseline_substituted"] = action_added
+        if action_added:
+            action_pool = pool[action_start:]
+            action_sources = pool_sources[action_start:]
+            baseline_keep = parent_selector_pool - action_added
+            pool = pool[:baseline_keep] + action_pool
+            pool_sources = pool_sources[:baseline_keep] + action_sources
+            pool_set = set(pool)
+        fixed_parent_pool_ok = (len(pool) == parent_selector_pool)
+
         selected = self.prescreen(pool)
         emitted = [pool[index] for index in selected]
         selected_sources = [pool_sources[index] for index in selected]
         sources = collections.Counter(selected_sources)
         all_sources = collections.Counter(pool_sources)
-        st["prescreened_out"] = max(0, len(pool) - len(emitted))
+        # Substituted baseline siblings entered the canonical funnel before being
+        # displaced, so they remain part of its exact raw-candidate partition.
+        st["prescreened_out"] = (
+            st["action_baseline_substituted"]
+            + max(0, len(pool) - len(emitted))
+        )
         fb_emitted = sum(
             count for src, count in sources.items()
             if src in FALLBACK_SOURCES or src.startswith("sibling_fallback")
@@ -2403,6 +3106,7 @@ class Optimizer:
         sibling_selected = sum(
             count for src, count in sources.items() if src.startswith("sibling_")
         )
+        action_selected = int(sources.get("action_guided_refine", 0))
         bucket_sum = (st["invalid"] + st["within_batch"] + st["previously_seen"]
                       + st["prescreened_out"] + len(emitted))
         record = {
@@ -2426,14 +3130,32 @@ class Optimizer:
         for key in sibling_fields:
             self.cum[key] += int(st[key])
         self.cum["sibling_selected"] += int(sibling_selected)
+        action_fields = (
+            "action_generated", "action_screened", "action_raw",
+            "action_invalid", "action_seen", "action_duplicate", "action_pool",
+            "action_baseline_substituted",
+        )
+        for key in action_fields:
+            self.cum[key] += int(st[key])
+        self.cum["action_selected"] += action_selected
+        self.cum["action_pseudo_queries"] += int(
+            action_stats.get("pseudo_queries", 0)
+        )
+        self.cum["action_complete_pairs"] += int(
+            action_stats.get("complete_pairs", 0)
+        )
+        self.cum["action_lineage_transitions"] += int(
+            action_stats.get("lineage_transitions", 0)
+        )
         self.batch_index += 1
         # Keep the parent's adaptive flow-noise signal protected as well.  Local
         # collisions among appended siblings should not silently retune the next
         # uniform-source pass; only their oracle labels may influence later flow.
-        baseline_raw = st["raw"] - st["sibling_raw"]
+        baseline_raw = st["raw"] - st["sibling_raw"] - st["action_raw"]
         baseline_duplicates = (
-            st["previously_seen"] - st["sibling_seen"]
+            st["previously_seen"] - st["sibling_seen"] - st["action_seen"]
             + st["within_batch"] - st["sibling_duplicate"]
+            - st["action_duplicate"]
         )
         self.dup_rate = baseline_duplicates / max(1, baseline_raw)
         self.optimizer_seconds += time.monotonic() - t_begin
@@ -2478,6 +3200,40 @@ class Optimizer:
                 st["sibling_enumerated"]
                 == st["sibling_raw"] + st["sibling_screened"]
             ),
+            "fragment_action_search": action_stats,
+            "action_generated": int(st["action_generated"]),
+            "action_screened": int(st["action_screened"]),
+            "action_raw": int(st["action_raw"]),
+            "action_invalid": int(st["action_invalid"]),
+            "action_seen": int(st["action_seen"]),
+            "action_duplicate": int(st["action_duplicate"]),
+            "action_pool": int(st["action_pool"]),
+            "action_selected": action_selected,
+            "action_baseline_substituted": int(
+                st["action_baseline_substituted"]
+            ),
+            "action_generation_invariant_ok": bool(
+                st["action_generated"]
+                == st["action_screened"] + st["action_raw"]
+            ),
+            "action_funnel_invariant_ok": bool(
+                st["action_raw"]
+                == st["action_invalid"] + st["action_seen"]
+                + st["action_duplicate"] + st["action_pool"]
+            ),
+            "parent_selector_pool": int(parent_selector_pool),
+            "protected_parent_lane": int(protected_pool),
+            "fixed_parent_pool_ok": bool(fixed_parent_pool_ok),
+            "cumulative_action": {
+                key: int(self.cum[key]) for key in action_fields
+            } | {
+                "action_selected": int(self.cum["action_selected"]),
+                "pseudo_queries": int(self.cum["action_pseudo_queries"]),
+                "complete_pairs": int(self.cum["action_complete_pairs"]),
+                "lineage_transitions": int(
+                    self.cum["action_lineage_transitions"]
+                ),
+            },
             "invariant_ok": bool(bucket_sum == st["raw"]),
             "prescreen_pool": int(len(pool)),
             "pool_sources": {k: int(v) for k, v in sorted(all_sources.items())},
