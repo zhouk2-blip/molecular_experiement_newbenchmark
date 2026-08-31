@@ -52,16 +52,20 @@ Method (InVirtuoGen family, arXiv:2509.26405 / github.com/invirtuolabs/InVirtuoG
   pool from the same de novo flow channels.  Every original valid endpoint is
   protected, then the final uniform-flow categorical state is branched at its
   highest-probability compatible fragment-internal token positions.  Separator
-  and paired attachment tokens never change, so the appended one-hop siblings
-  are alternative terminal outcomes of the same costly trajectory rather than
-  new anchors or surrogate-steered paths.  The global ensemble evaluates that
-  expanded union with tail-stable LogEI and retains candidates whose posterior
-  chance of improvement makes them credible incumbent improvers (with an
-  explicit top-LogEI fill when fewer than ten qualify).  A quality-conditioned
-  fixed-cardinality DPP over the likelihood-weighted posterior covariance then
-  selects all ten calls jointly.  Thus the flow remains the proposal generator
-  while score feedback directly decides which of its generated molecules are
-  evaluated.
+  and paired attachment tokens never change, so the first appended sibling is
+  still an alternative terminal outcome of the same costly trajectory.  The
+  second sibling slot is polished independently for every protected endpoint by
+  a checkpoint beam: a much larger local population is repeatedly re-noised,
+  flow-refined, scored by the already-fitted surrogate mean, and narrowed only
+  within its own root.  A successful beam candidate replaces that one slot; the
+  original second sibling is its one-for-one fallback.  Endpoints therefore
+  cannot crowd one another and the union presented to acquisition has exactly
+  the cardinality it would have had without the beam.  The inherited global
+  ensemble then evaluates that union with tail-stable LogEI and retains
+  candidates whose posterior chance of improvement makes them credible
+  incumbent improvers (with an explicit top-LogEI fill when fewer than ten
+  qualify).  The unchanged quality-conditioned fixed-cardinality DPP over the
+  likelihood-weighted posterior covariance selects all ten calls jointly.
 * Fallback .......... if the flow cannot fill a batch, the bounded fallback is
   prior sampling from the same flow at a raised temperature; the last resort is
   attachment-typed recombination of fragments taken from the scored molecules,
@@ -81,11 +85,16 @@ Terminal branches obey the same ledger: every enumerated sibling is either
 ``sibling_raw`` (entered canonical validation) or ``sibling_screened`` (its
 protected baseline was unusable/unneeded or its inherited core was lost), and
 ``sibling_invariant_ok`` checks that partition on every batch.
+Checkpoint-beam trajectories are free internal surrogate queries rather than
+oracle proposals, so their generated/valid/pseudo-query counts have a separate
+ledger.  Only the one candidate occupying an original second-sibling slot enters
+the ordinary raw-candidate accounting.
 """
 from __future__ import annotations
 
 import argparse
 import collections
+import copy
 import hashlib
 import json
 import math
@@ -135,6 +144,10 @@ MAX_FALLBACK_PASSES = 4
 MAX_RECOMBINATIONS = 400
 PRESCREEN_POOL = 64             # broad flow pool ranked before ten oracle calls
 SIBLINGS_PER_STATE = 2          # bounded alternative terminal branches per endpoint
+CHECKPOINT_BEAM_WIDTH = 2        # root-local checkpoints retained between refinements
+CHECKPOINT_BEAM_BRANCHES = 4     # independent re-noise trajectories per checkpoint
+CHECKPOINT_BEAM_DEPTH = 3        # repeated generate/score/refine cycles per root
+CHECKPOINT_BEAM_CHUNK = 256      # bounded vectorized flow sampling on the leased GPU
 GP_NOISE = 0.10                 # observation variance in standardized-score space
 GP_JITTER = 1e-6
 GP_FINGERPRINTS = ("ecfp", "fcfp", "rdk", "atom_pair", "torsion", "maccs")
@@ -1932,7 +1945,9 @@ class Optimizer:
             self.model = None
             return np.zeros((0, 0), dtype=np.int64), []
 
-    def _generate(self, specs: List[Dict[str, Any]], noise: float, temperature: float):
+    def _generate(self, specs: List[Dict[str, Any]], noise: float, temperature: float,
+                  steps_override: Optional[int] = None,
+                  enumerate_siblings: bool = True):
         torch = self.torch
         F = torch.nn.functional
         b = len(specs)
@@ -1985,7 +2000,8 @@ class Optimizer:
         clamp = torch.from_numpy(clampn).to(dev) if has_clamp else None
         init = torch.from_numpy(initn).to(dev) if has_clamp else None
 
-        steps = self.flow_steps()
+        steps = max(1, int(steps_override)) \
+            if steps_override is not None else self.flow_steps()
         dt = (1.0 - t_start) / steps
         t = t_start.clone()
         use_amp = dev.type == "cuda"
@@ -1999,7 +2015,7 @@ class Optimizer:
                 with torch.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
                     logits = self.model(x, t, token_mask)
                 logits = logits.float()
-                if step == steps - 1:
+                if enumerate_siblings and step == steps - 1:
                     # These are the generator's probabilities for counterfactual
                     # outcomes of the same final categorical update.  Capture them
                     # before incidental Gumbel noise so sibling ordering reflects
@@ -2024,7 +2040,7 @@ class Optimizer:
                 t = t + dt
             x = torch.where(token_mask, x, torch.full_like(x, PAD_ID))
         rows = x.cpu().numpy()
-        if terminal_logits is None:
+        if not enumerate_siblings or terminal_logits is None:
             return rows, [[] for _ in range(len(rows))]
         try:
             logits_np = terminal_logits.cpu().numpy()
@@ -2111,6 +2127,422 @@ class Optimizer:
             output.append(siblings)
         return output
 
+    def _checkpoint_surrogate_means(
+            self, smiles: Sequence[str],
+            models: Dict[str, Dict[str, Any]],
+            weights: Dict[str, float]) -> Optional[np.ndarray]:
+        """Score free inner-search candidates with the inherited GP mean.
+
+        This deliberately is not an acquisition function: there is no
+        uncertainty bonus, credible-set filter, kernel change, or new model.
+        The beam merely uses the already-fitted likelihood-weighted posterior
+        mean as a pseudo-label before the unchanged LogEI/k-DPP stage.
+        """
+        if not smiles or not models or not weights:
+            return None
+        total = 0.0
+        mean = np.zeros(len(smiles), dtype=np.float64)
+        for kind, model in models.items():
+            weight = float(weights.get(kind, 0.0))
+            if weight <= 0.0:
+                continue
+            predicted = self.gp_predict_model(model, smiles)
+            if predicted is None:
+                continue
+            component_mean, _component_variance = predicted
+            mean += weight * np.asarray(component_mean, dtype=np.float64)
+            total += weight
+        if total <= 0.0:
+            return None
+        return mean / total
+
+    def checkpoint_beam(
+            self, roots: Sequence[Dict[str, Any]], forbidden: set
+            ) -> Tuple[Dict[int, List[str]], Dict[str, Any]]:
+        """Run an RNG-isolated, root-local repeated flow-refinement beam.
+
+        Each protected endpoint owns its checkpoints and receives the same
+        generate/score/refine schedule.  Scores never compare checkpoints from
+        different roots, so a high-surrogate mode cannot consume another mode's
+        terminal-sibling slot.  Returned candidates are only alternatives for
+        the caller's original second sibling; this method never edits the pool.
+        """
+        root_count = len(roots)
+        eligible = sum(1 for root in roots if len(root.get("branches", ())) >= 2)
+        component_restored = {
+            "python_instance": True,
+            "python_global": True,
+            "numpy_instance": True,
+            "numpy_global": True,
+            "torch_cpu": True,
+            "torch_cuda": True,
+            "dpp_numpy": True,
+        }
+        stats: Dict[str, Any] = {
+            "beam_roots_total": int(root_count),
+            "beam_roots_eligible": int(eligible),
+            "beam_roots_searched": 0,
+            "beam_roots_with_candidate": 0,
+            "beam_generated": 0,
+            "beam_valid": 0,
+            "beam_core_rejected": 0,
+            "beam_forbidden_or_duplicate": 0,
+            "beam_pseudo_queries": 0,
+            "beam_original_second_scored": 0,
+            "beam_surrogate_improver_roots": 0,
+            "beam_trajectory_target": int(
+                root_count * CHECKPOINT_BEAM_BRANCHES
+                * (1 + CHECKPOINT_BEAM_WIDTH * (CHECKPOINT_BEAM_DEPTH - 1))
+            ),
+            "beam_depth_attempts": 0,
+            "beam_depth_attempted_min": 0,
+            "beam_depth_attempted_max": 0,
+            "beam_depth_success_min": 0,
+            "beam_depth_success_max": 0,
+            "beam_checkpoint_width_max": 0,
+            "beam_sampling_errors": 0,
+            "beam_root_locality_ok": True,
+            "beam_rng_restored": True,
+            "beam_rng_components": component_restored,
+        }
+        empty = {index: [] for index in range(root_count)}
+        if not roots or self.model is None or self.vocab is None \
+                or self.torch is None:
+            return empty, stats
+        try:
+            models = self.fit_gp_models()
+            weights = dict(self.gp_last_weights)
+        except Exception as exc:             # bounded original-sibling fallback
+            log("run: checkpoint-beam surrogate fit failed (%r); using siblings" %
+                (exc,))
+            stats["beam_sampling_errors"] += 1
+            return empty, stats
+        if not models or not weights:
+            return empty, stats
+
+        # The original second sibling is the local incumbent for its slot.  A
+        # generated candidate must beat that incumbent under the same inherited
+        # posterior mean; otherwise the one-for-one fallback is strictly safer.
+        incumbent_entries: List[Tuple[int, str]] = []
+        for root_index, root in enumerate(roots):
+            decoded = root.get("decoded_branches", ())
+            if len(decoded) < 2:
+                continue
+            second = decoded[1]
+            smi = second.get("smiles")
+            if smi is not None and bool(second.get("core_valid", True)):
+                incumbent_entries.append((root_index, smi))
+        incumbent_scores: Dict[int, float] = {}
+        if incumbent_entries:
+            incumbent_means = self._checkpoint_surrogate_means(
+                [value[1] for value in incumbent_entries], models, weights
+            )
+            stats["beam_pseudo_queries"] += len(incumbent_entries)
+            stats["beam_original_second_scored"] = len(incumbent_entries)
+            if incumbent_means is not None:
+                for (root_index, _smi), value in zip(incumbent_entries,
+                                                     incumbent_means):
+                    if math.isfinite(float(value)):
+                        incumbent_scores[root_index] = float(value)
+
+        def state_equal(left: Any, right: Any) -> bool:
+            if isinstance(left, np.ndarray) or isinstance(right, np.ndarray):
+                try:
+                    return bool(np.array_equal(np.asarray(left), np.asarray(right)))
+                except Exception:
+                    return False
+            if isinstance(left, dict) and isinstance(right, dict):
+                return left.keys() == right.keys() and all(
+                    state_equal(left[key], right[key]) for key in left
+                )
+            if isinstance(left, (tuple, list)) and isinstance(right, (tuple, list)):
+                return len(left) == len(right) and all(
+                    state_equal(a, b) for a, b in zip(left, right)
+                )
+            try:
+                return bool(left == right)
+            except Exception:
+                return False
+
+        parent_rng = self.rng
+        parent_np_rng = self.np_rng
+        parent_rng_state = parent_rng.getstate()
+        parent_np_state = copy.deepcopy(parent_np_rng.bit_generator.state)
+        dpp_state = copy.deepcopy(self.dpp_rng.bit_generator.state)
+        global_python_state = random.getstate()
+        global_numpy_state = copy.deepcopy(np.random.get_state())
+        try:
+            torch_cpu_state = self.torch.get_rng_state().clone()
+        except Exception as exc:
+            component_restored["torch_cpu"] = False
+            stats["beam_rng_restored"] = False
+            stats["beam_sampling_errors"] += 1
+            log("run: checkpoint-beam CPU RNG snapshot failed (%r); using siblings" %
+                (exc,))
+            return empty, stats
+        cuda_states: List[Any] = []
+        if self.torch.cuda.is_available():
+            try:
+                cuda_states = [state.clone()
+                               for state in self.torch.cuda.get_rng_state_all()]
+            except Exception as exc:
+                component_restored["torch_cuda"] = False
+                stats["beam_rng_restored"] = False
+                stats["beam_sampling_errors"] += 1
+                log("run: checkpoint-beam CUDA RNG snapshot failed (%r); using siblings" %
+                    (exc,))
+                return empty, stats
+
+        seed_material = "%d:%d:root-local-checkpoint-beam" % (
+            self.seed, self.batch_index
+        )
+        beam_seed = int.from_bytes(
+            hashlib.blake2b(seed_material.encode("utf-8"), digest_size=8).digest(),
+            "little",
+        ) & ((1 << 63) - 1)
+        beam_steps = self.flow_steps()
+        searched_roots: set = set()
+        attempted_depth = [0 for _ in roots]
+        successful_depth = [0 for _ in roots]
+        root_seen: Dict[int, set] = {
+            index: {root.get("smiles")} for index, root in enumerate(roots)
+        }
+        checkpoints: Dict[int, List[np.ndarray]] = {
+            index: [np.asarray(root["row"], dtype=np.int64).copy()]
+            for index, root in enumerate(roots)
+        }
+        archives: Dict[int, List[Tuple[float, int, str, np.ndarray, int]]] = {
+            index: [] for index in range(root_count)
+        }
+        serial = 0
+
+        try:
+            # Replace both instance-local RNGs so the ordinary proposal stream is
+            # unchanged even if this internal population is enlarged later.
+            self.rng = random.Random(beam_seed)
+            self.np_rng = np.random.default_rng(beam_seed)
+            random.seed(beam_seed)
+            np.random.seed(beam_seed & 0xFFFFFFFF)
+            self.torch.manual_seed(beam_seed)
+            if self.torch.cuda.is_available():
+                self.torch.cuda.manual_seed_all(beam_seed)
+
+            lo, hi = self.t_window()
+            for depth in range(1, CHECKPOINT_BEAM_DEPTH + 1):
+                specs: List[Dict[str, Any]] = []
+                owners: List[int] = []
+                for root_index, root in enumerate(roots):
+                    local_checkpoints = checkpoints.get(root_index, ())
+                    if not local_checkpoints:
+                        continue
+                    searched_roots.add(root_index)
+                    attempted_depth[root_index] = depth
+                    for checkpoint in local_checkpoints:
+                        ids = [int(value) for value in checkpoint
+                               if int(value) != PAD_ID]
+                        if not ids:
+                            continue
+                        for _ in range(CHECKPOINT_BEAM_BRANCHES):
+                            length = max(
+                                12,
+                                min(self.block,
+                                    len(ids) + self.rng.randint(-4, 4)),
+                            )
+                            spec: Dict[str, Any] = {
+                                "length": length,
+                                "data": ids,
+                                "keep_t": lo + (hi - lo) * self.rng.random(),
+                                "source": "checkpoint_beam",
+                            }
+                            root_prompt = root.get("spec", {}).get("prompt")
+                            if root_prompt:
+                                # Preserve a constrained root's connected core;
+                                # the decoded result is independently checked too.
+                                spec["prompt"] = list(root_prompt)
+                            specs.append(spec)
+                            owners.append(root_index)
+                stats["beam_depth_attempts"] += len(specs)
+                if not specs:
+                    break
+
+                candidates: List[Tuple[int, str, np.ndarray]] = []
+                for start in range(0, len(specs), CHECKPOINT_BEAM_CHUNK):
+                    chunk_specs = specs[start:start + CHECKPOINT_BEAM_CHUNK]
+                    chunk_owners = owners[start:start + CHECKPOINT_BEAM_CHUNK]
+                    try:
+                        rows, _unused_siblings = self._generate(
+                            chunk_specs,
+                            noise=1.0,
+                            temperature=1.0,
+                            steps_override=beam_steps,
+                            enumerate_siblings=False,
+                        )
+                    except Exception as exc:
+                        stats["beam_sampling_errors"] += 1
+                        log("run: checkpoint-beam refinement failed (%r); "
+                            "retaining root fallbacks" % (exc,))
+                        continue
+                    produced = min(len(rows), len(chunk_owners))
+                    stats["beam_generated"] += int(produced)
+                    for row, root_index in zip(rows[:produced],
+                                               chunk_owners[:produced]):
+                        ids = [int(value) for value in row
+                               if int(value) != PAD_ID]
+                        smi = decode_sequence(ids, self.vocab)
+                        if smi is None:
+                            continue
+                        query = roots[root_index].get("spec", {}).get("core_query")
+                        if query is not None and not self.core_ok(smi, query):
+                            stats["beam_core_rejected"] += 1
+                            continue
+                        stats["beam_valid"] += 1
+                        if smi in forbidden or smi in self.seen \
+                                or smi in root_seen[root_index]:
+                            stats["beam_forbidden_or_duplicate"] += 1
+                            continue
+                        root_seen[root_index].add(smi)
+                        candidates.append((root_index, smi, row.copy()))
+
+                if not candidates:
+                    continue
+                candidate_smiles = [candidate[1] for candidate in candidates]
+                means = self._checkpoint_surrogate_means(
+                    candidate_smiles, models, weights
+                )
+                stats["beam_pseudo_queries"] += len(candidate_smiles)
+                if means is None:
+                    continue
+                roots_succeeded: set = set()
+                for (root_index, smi, row), value in zip(candidates, means):
+                    score = float(value)
+                    if not math.isfinite(score):
+                        continue
+                    archives[root_index].append(
+                        (score, serial, smi, row.copy(), depth)
+                    )
+                    serial += 1
+                    roots_succeeded.add(root_index)
+                for root_index in roots_succeeded:
+                    successful_depth[root_index] = depth
+                for root_index, archive in archives.items():
+                    if not archive:
+                        continue
+                    ranked = sorted(
+                        archive, key=lambda value: (-value[0], value[1], value[2])
+                    )
+                    checkpoints[root_index] = [
+                        value[3].copy()
+                        for value in ranked[:CHECKPOINT_BEAM_WIDTH]
+                    ]
+                    stats["beam_checkpoint_width_max"] = max(
+                        stats["beam_checkpoint_width_max"],
+                        len(checkpoints[root_index]),
+                    )
+        except Exception as exc:             # original siblings remain available
+            stats["beam_sampling_errors"] += 1
+            log("run: checkpoint-beam failed (%r); using root-local fallbacks" %
+                (exc,))
+        finally:
+            # Restoration is deliberately explicit for every RNG family used by
+            # the process.  The subsequent parent proposal and DPP draw therefore
+            # see exactly the state they would have seen without the inner beam.
+            self.rng = parent_rng
+            self.np_rng = parent_np_rng
+            try:
+                random.setstate(global_python_state)
+            except Exception:
+                component_restored["python_global"] = False
+            try:
+                np.random.set_state(global_numpy_state)
+            except Exception:
+                component_restored["numpy_global"] = False
+            try:
+                self.torch.set_rng_state(torch_cpu_state)
+            except Exception:
+                component_restored["torch_cpu"] = False
+            if cuda_states:
+                try:
+                    self.torch.cuda.set_rng_state_all(cuda_states)
+                except Exception:
+                    component_restored["torch_cuda"] = False
+
+            component_restored["python_instance"] = (
+                component_restored["python_instance"]
+                and parent_rng.getstate() == parent_rng_state
+            )
+            component_restored["numpy_instance"] = (
+                component_restored["numpy_instance"]
+                and state_equal(parent_np_rng.bit_generator.state, parent_np_state)
+            )
+            component_restored["dpp_numpy"] = (
+                component_restored["dpp_numpy"]
+                and state_equal(self.dpp_rng.bit_generator.state, dpp_state)
+            )
+            component_restored["python_global"] = (
+                component_restored["python_global"]
+                and random.getstate() == global_python_state
+            )
+            component_restored["numpy_global"] = (
+                component_restored["numpy_global"]
+                and state_equal(np.random.get_state(), global_numpy_state)
+            )
+            try:
+                component_restored["torch_cpu"] = (
+                    component_restored["torch_cpu"]
+                    and bool(self.torch.equal(self.torch.get_rng_state(),
+                                              torch_cpu_state))
+                )
+            except Exception:
+                component_restored["torch_cpu"] = False
+            if cuda_states:
+                try:
+                    current_cuda = self.torch.cuda.get_rng_state_all()
+                    component_restored["torch_cuda"] = (
+                        component_restored["torch_cuda"]
+                        and len(current_cuda) == len(cuda_states)
+                        and all(bool(self.torch.equal(a, b))
+                                for a, b in zip(current_cuda, cuda_states))
+                    )
+                except Exception:
+                    component_restored["torch_cuda"] = False
+
+        ranked_results: Dict[int, List[str]] = {}
+        for root_index, archive in archives.items():
+            ranked = sorted(
+                archive, key=lambda value: (-value[0], value[1], value[2])
+            )
+            incumbent = incumbent_scores.get(root_index, -math.inf)
+            ranked_results[root_index] = [
+                value[2] for value in ranked if value[0] > incumbent
+            ]
+        attempted_nonzero = [value for value in attempted_depth if value > 0]
+        successful_nonzero = [value for value in successful_depth if value > 0]
+        stats["beam_roots_searched"] = int(len(searched_roots))
+        stats["beam_roots_with_candidate"] = int(sum(
+            1 for values in ranked_results.values() if values
+        ))
+        stats["beam_surrogate_improver_roots"] = int(
+            stats["beam_roots_with_candidate"]
+        )
+        stats["beam_depth_attempted_min"] = int(
+            min(attempted_nonzero) if attempted_nonzero else 0
+        )
+        stats["beam_depth_attempted_max"] = int(
+            max(attempted_nonzero) if attempted_nonzero else 0
+        )
+        stats["beam_depth_success_min"] = int(
+            min(successful_nonzero) if successful_nonzero else 0
+        )
+        stats["beam_depth_success_max"] = int(
+            max(successful_nonzero) if successful_nonzero else 0
+        )
+        stats["beam_root_locality_ok"] = bool(
+            stats["beam_checkpoint_width_max"] <= CHECKPOINT_BEAM_WIDTH
+            and all(0 <= root_index < root_count for root_index in ranked_results)
+        )
+        stats["beam_rng_restored"] = bool(all(component_restored.values()))
+        return ranked_results, stats
+
     # -- proposal construction --------------------------------------------
 
     def mixture(self, regime: str, has_core: bool) -> Dict[str, float]:
@@ -2186,12 +2618,17 @@ class Optimizer:
         pool_sources: List[str] = []
         pool_set: set = set()
         pool_fps: List[Any] = []
-        sibling_queue: List[Tuple[np.ndarray, Dict[str, Any], str]] = []
+        # Keep terminal siblings grouped with the protected endpoint that paid
+        # for their flow trajectory.  This root identity is the hard locality
+        # boundary for the checkpoint beam.
+        root_queue: List[Dict[str, Any]] = []
         kinds: collections.Counter = collections.Counter()
         # candidates from the constrained channel that lost the clamped core are
         # deferred, not thrown away: they enter the funnel only if the broad pool
         # cannot be filled with core-preserving proposals.
-        deferred: List[Tuple[str, List[np.ndarray], Dict[str, Any]]] = []
+        deferred: List[
+            Tuple[str, np.ndarray, List[np.ndarray], Dict[str, Any]]
+        ] = []
         deferred_used = 0
 
         def offer(smi: Optional[str], source: str, fallback: bool, cap: float,
@@ -2238,10 +2675,17 @@ class Optimizer:
                 st["sibling_pool"] += 1
             return True
 
-        def queue_branches(branches: Sequence[np.ndarray], spec: Dict[str, Any],
-                           source: str) -> None:
-            for branch in branches:
-                sibling_queue.append((branch, dict(spec), source))
+        def queue_root(row: np.ndarray, smi: str,
+                       branches: Sequence[np.ndarray], spec: Dict[str, Any],
+                       source: str) -> None:
+            root_queue.append({
+                "row": np.asarray(row, dtype=np.int64).copy(),
+                "smiles": smi,
+                "branches": [np.asarray(branch, dtype=np.int64).copy()
+                             for branch in branches],
+                "spec": dict(spec),
+                "source": source,
+            })
 
         def screen_branches(count: int) -> None:
             st["screened_out"] += int(count)
@@ -2261,7 +2705,8 @@ class Optimizer:
                 if query is not None and smi is not None and not self.core_ok(smi, query):
                     st["core_rejected"] += 1
                     if len(deferred) < MAX_DEFERRED:
-                        deferred.append((smi, list(branches), dict(spec)))
+                        deferred.append((smi, row.copy(), list(branches),
+                                         dict(spec)))
                     else:
                         st["screened_out"] += 1
                         screen_branches(len(branches))
@@ -2273,7 +2718,7 @@ class Optimizer:
                 accepted = offer(smi, source, fallback,
                                  CORE_SIM_CAP if query is not None else cap)
                 if accepted:
-                    queue_branches(branches, spec, source)
+                    queue_root(row, smi, branches, spec, source)
                 else:
                     screen_branches(len(branches))
             # Terminal alternatives belonging to an unexamined base row never
@@ -2306,13 +2751,14 @@ class Optimizer:
         # core-losing constrained candidates are still valid flow proposals: use
         # them before falling back to the unconditional prior.
         while len(pool) < PRESCREEN_POOL and deferred_used < len(deferred):
-            smi, branches, origin_spec = deferred[deferred_used]
+            smi, row, branches, origin_spec = deferred[deferred_used]
             deferred_used += 1
             accepted = offer(smi, "constrained_offcore", False, SIM_CAP)
             if accepted:
                 offcore_spec = dict(origin_spec)
                 offcore_spec.pop("core_query", None)
-                queue_branches(branches, offcore_spec, "constrained_offcore")
+                queue_root(row, smi, branches, offcore_spec,
+                           "constrained_offcore")
             else:
                 screen_branches(len(branches))
 
@@ -2368,27 +2814,137 @@ class Optimizer:
 
         # Deferred baselines and their already-enumerated branches that were never
         # needed never entered the validation funnel.
-        for _smi, branches, _spec in deferred[deferred_used:]:
+        for _smi, _row, branches, _spec in deferred[deferred_used:]:
             st["screened_out"] += 1
             screen_branches(len(branches))
 
-        # The complete parent pool is now protected.  Only after it has been
-        # assembled do counterfactual terminal branches enter the same canonical
-        # validation funnel.  They are a single bounded hop: siblings are never
-        # queued again or surrogate-steered during this proposal; any sibling that
-        # is actually evaluated joins later feedback through the inherited path.
+        # The complete endpoint pool is immutable.  Decode the original terminal
+        # siblings up front so the inner search can reserve every one of their
+        # canonical identities.  A beam result therefore cannot make an original
+        # sibling from another root collide merely because it was processed first.
         protected_pool = len(pool)
-        for branch, origin_spec, base_source in sibling_queue:
-            ids = [int(value) for value in branch if int(value) != PAD_ID]
-            smi = decode_sequence(ids, self.vocab) if self.vocab is not None else None
-            query = origin_spec.get("core_query")
-            if query is not None and smi is not None and not self.core_ok(smi, query):
-                st["sibling_core_rejected"] += 1
-                screen_branches(1)
-                continue
+        protected_snapshot = list(pool)
+        protected_source_snapshot = list(pool_sources)
+        reserved_original = set(pool_set)
+        for root in root_queue:
+            query = root["spec"].get("core_query")
+            decoded: List[Dict[str, Any]] = []
+            for branch in root["branches"]:
+                ids = [int(value) for value in branch if int(value) != PAD_ID]
+                smi = decode_sequence(ids, self.vocab) \
+                    if self.vocab is not None else None
+                core_valid = not (
+                    query is not None and smi is not None
+                    and not self.core_ok(smi, query)
+                )
+                decoded.append({"smiles": smi, "core_valid": core_valid})
+                if smi is not None:
+                    reserved_original.add(smi)
+            root["decoded_branches"] = decoded
+
+        beam_candidates, beam_stats = self.checkpoint_beam(
+            root_queue, reserved_original
+        )
+
+        # ``shadow_set`` is the exact pool the parent would have constructed from
+        # its original siblings.  We account each original slot exactly as before,
+        # but for an admissible second slot append either its root-local beam winner
+        # or the original molecule.  Reserving all original identities above makes
+        # actual and shadow cardinalities advance in lockstep even when two roots'
+        # original siblings coincide.
+        shadow_set = set(pool_set)
+        beam_pool_smiles: set = set()
+        for root_index, root in enumerate(root_queue):
+            base_source = root["source"]
             sibling_source = "sibling_" + base_source
             fallback_sibling = base_source in FALLBACK_SOURCES
-            offer(smi, sibling_source, fallback_sibling, 1.0, sibling=True)
+            decoded = root.get("decoded_branches", ())
+            if decoded:
+                st["beam_first_sibling_slots"] += 1
+            if len(decoded) >= 2:
+                st["beam_second_sibling_slots"] += 1
+            for branch_index, branch_info in enumerate(decoded):
+                smi = branch_info["smiles"]
+                if not branch_info["core_valid"]:
+                    st["sibling_core_rejected"] += 1
+                    screen_branches(1)
+                    if branch_index == 1:
+                        st["beam_original_second_unavailable"] += 1
+                    continue
+
+                # Reproduce the original cap=1.0 funnel against the shadow pool.
+                st["raw"] += 1
+                st["sibling_raw"] += 1
+                if fallback_sibling:
+                    st["fb_raw"] += 1
+                shadow_admitted = False
+                if smi is None:
+                    st["invalid"] += 1
+                    st["sibling_invalid"] += 1
+                elif smi in self.seen:
+                    st["previously_seen"] += 1
+                    st["sibling_seen"] += 1
+                elif smi in shadow_set:
+                    st["within_batch"] += 1
+                    st["sibling_duplicate"] += 1
+                else:
+                    shadow_set.add(smi)
+                    shadow_admitted = True
+
+                if not shadow_admitted:
+                    if branch_index == 1:
+                        st["beam_original_second_unavailable"] += 1
+                    continue
+
+                chosen = smi
+                if branch_index == 0:
+                    st["beam_first_sibling_admitted"] += 1
+                elif branch_index == 1:
+                    chosen = None
+                    query = root["spec"].get("core_query")
+                    for candidate in beam_candidates.get(root_index, ()):
+                        if candidate in pool_set or candidate in self.seen \
+                                or candidate in reserved_original:
+                            continue
+                        if query is not None and not self.core_ok(candidate, query):
+                            continue
+                        chosen = candidate
+                        break
+                    if chosen is None:
+                        chosen = smi
+                        st["beam_second_sibling_fallbacks"] += 1
+                    else:
+                        st["beam_replacements"] += 1
+                        beam_pool_smiles.add(chosen)
+
+                # This is the admission half of the already-accounted original
+                # sibling slot.  No extra raw/oracle candidate is created.
+                if chosen in pool_set:       # defensive; cardinality remains safe
+                    st["beam_cardinality_guard"] += 1
+                    if branch_index == 1 and smi not in pool_set:
+                        beam_pool_smiles.discard(chosen)
+                        chosen = smi
+                        st["beam_replacements"] -= 1
+                        st["beam_second_sibling_fallbacks"] += 1
+                    else:
+                        continue
+                pool.append(chosen)
+                pool_sources.append(sibling_source)
+                pool_set.add(chosen)
+                st["sibling_pool"] += 1
+
+        counterfactual_pool = len(shadow_set)
+        beam_pool_cardinality_ok = (len(pool) == counterfactual_pool)
+        beam_endpoints_untouched = bool(
+            pool[:protected_pool] == protected_snapshot
+            and pool_sources[:protected_pool] == protected_source_snapshot
+        )
+        beam_slot_invariant_ok = bool(
+            st["beam_second_sibling_slots"]
+            == st["beam_replacements"]
+            + st["beam_second_sibling_fallbacks"]
+            + st["beam_original_second_unavailable"]
+        )
 
         selected = self.prescreen(pool)
         emitted = [pool[index] for index in selected]
@@ -2402,6 +2958,26 @@ class Optimizer:
         )
         sibling_selected = sum(
             count for src, count in sources.items() if src.startswith("sibling_")
+        )
+        beam_selected = sum(
+            1 for index in selected if pool[index] in beam_pool_smiles
+        )
+        beam_root_coverage = (
+            float(beam_stats["beam_roots_searched"])
+            / max(1, int(beam_stats["beam_roots_total"]))
+        )
+        beam_root_coverage_ok = bool(
+            not beam_stats["beam_roots_total"]
+            or beam_stats["beam_roots_searched"]
+            == beam_stats["beam_roots_total"]
+        )
+        beam_depth_coverage_ok = bool(
+            not beam_stats["beam_roots_total"]
+            or beam_stats["beam_depth_attempted_min"] == CHECKPOINT_BEAM_DEPTH
+        )
+        beam_root_slot_match = bool(
+            beam_stats["beam_roots_eligible"]
+            == st["beam_second_sibling_slots"]
         )
         bucket_sum = (st["invalid"] + st["within_batch"] + st["previously_seen"]
                       + st["prescreened_out"] + len(emitted))
@@ -2426,6 +3002,39 @@ class Optimizer:
         for key in sibling_fields:
             self.cum[key] += int(st[key])
         self.cum["sibling_selected"] += int(sibling_selected)
+        beam_counter_fields = (
+            "beam_roots_total", "beam_roots_eligible", "beam_roots_searched",
+            "beam_roots_with_candidate", "beam_generated", "beam_valid",
+            "beam_core_rejected", "beam_forbidden_or_duplicate",
+            "beam_pseudo_queries", "beam_depth_attempts",
+            "beam_original_second_scored", "beam_surrogate_improver_roots",
+            "beam_sampling_errors",
+        )
+        for key in beam_counter_fields:
+            self.cum[key] += int(beam_stats[key])
+        beam_slot_fields = (
+            "beam_first_sibling_slots", "beam_first_sibling_admitted",
+            "beam_second_sibling_slots", "beam_replacements",
+            "beam_second_sibling_fallbacks",
+            "beam_original_second_unavailable", "beam_cardinality_guard",
+        )
+        for key in beam_slot_fields:
+            self.cum[key] += int(st[key])
+        self.cum["beam_selected"] += int(beam_selected)
+        self.cum["beam_rng_restore_failures"] += int(
+            not beam_stats["beam_rng_restored"]
+        )
+        self.cum["beam_pool_cardinality_failures"] += int(
+            not beam_pool_cardinality_ok
+        )
+        self.cum["beam_slot_invariant_failures"] += int(
+            not beam_slot_invariant_ok
+        )
+        self.cum["beam_endpoint_mutations"] += int(
+            not beam_endpoints_untouched
+        )
+        for component, restored in beam_stats["beam_rng_components"].items():
+            self.cum["beam_rng_failure_" + component] += int(not restored)
         self.batch_index += 1
         # Keep the parent's adaptive flow-noise signal protected as well.  Local
         # collisions among appended siblings should not silently retune the next
@@ -2478,6 +3087,96 @@ class Optimizer:
                 st["sibling_enumerated"]
                 == st["sibling_raw"] + st["sibling_screened"]
             ),
+            "beam_roots_total": int(beam_stats["beam_roots_total"]),
+            "beam_roots_eligible": int(beam_stats["beam_roots_eligible"]),
+            "beam_roots_searched": int(beam_stats["beam_roots_searched"]),
+            "beam_roots_with_candidate": int(
+                beam_stats["beam_roots_with_candidate"]
+            ),
+            "beam_root_coverage": round(beam_root_coverage, 6),
+            "beam_generated": int(beam_stats["beam_generated"]),
+            "beam_trajectory_target": int(beam_stats["beam_trajectory_target"]),
+            "beam_generated_per_root": round(
+                float(beam_stats["beam_generated"])
+                / max(1, int(beam_stats["beam_roots_total"])), 3
+            ),
+            "beam_valid": int(beam_stats["beam_valid"]),
+            "beam_core_rejected": int(beam_stats["beam_core_rejected"]),
+            "beam_forbidden_or_duplicate": int(
+                beam_stats["beam_forbidden_or_duplicate"]
+            ),
+            "beam_pseudo_queries": int(beam_stats["beam_pseudo_queries"]),
+            "beam_original_second_scored": int(
+                beam_stats["beam_original_second_scored"]
+            ),
+            "beam_surrogate_improver_roots": int(
+                beam_stats["beam_surrogate_improver_roots"]
+            ),
+            "beam_depth_configured": int(CHECKPOINT_BEAM_DEPTH),
+            "beam_depth_attempts": int(beam_stats["beam_depth_attempts"]),
+            "beam_depth_attempted_range": [
+                int(beam_stats["beam_depth_attempted_min"]),
+                int(beam_stats["beam_depth_attempted_max"]),
+            ],
+            "beam_depth_success_range": [
+                int(beam_stats["beam_depth_success_min"]),
+                int(beam_stats["beam_depth_success_max"]),
+            ],
+            "beam_checkpoint_width_max": int(
+                beam_stats["beam_checkpoint_width_max"]
+            ),
+            "beam_sampling_errors": int(beam_stats["beam_sampling_errors"]),
+            "beam_first_sibling_slots": int(st["beam_first_sibling_slots"]),
+            "beam_first_sibling_admitted": int(
+                st["beam_first_sibling_admitted"]
+            ),
+            "beam_second_sibling_slots": int(st["beam_second_sibling_slots"]),
+            "beam_replacements": int(st["beam_replacements"]),
+            "beam_second_sibling_fallbacks": int(
+                st["beam_second_sibling_fallbacks"]
+            ),
+            "beam_original_second_unavailable": int(
+                st["beam_original_second_unavailable"]
+            ),
+            "beam_selected": int(beam_selected),
+            "beam_protected_pool_size": int(protected_pool),
+            "beam_counterfactual_pool_size": int(counterfactual_pool),
+            "beam_final_pool_size": int(len(pool)),
+            "beam_pool_cardinality_ok": bool(beam_pool_cardinality_ok),
+            "beam_slot_invariant_ok": bool(beam_slot_invariant_ok),
+            "beam_root_slot_match": bool(beam_root_slot_match),
+            "beam_root_coverage_ok": bool(beam_root_coverage_ok),
+            "beam_depth_coverage_ok": bool(beam_depth_coverage_ok),
+            "beam_endpoints_untouched": bool(beam_endpoints_untouched),
+            "beam_root_locality_ok": bool(beam_stats["beam_root_locality_ok"]),
+            "beam_rng_restored": bool(beam_stats["beam_rng_restored"]),
+            "beam_rng_components": dict(beam_stats["beam_rng_components"]),
+            "cumulative_beam": {
+                key: int(self.cum[key])
+                for key in beam_counter_fields + beam_slot_fields
+            } | {
+                "beam_selected": int(self.cum["beam_selected"]),
+                "beam_root_coverage": round(
+                    float(self.cum["beam_roots_searched"])
+                    / max(1, int(self.cum["beam_roots_total"])), 6
+                ),
+                "beam_rng_restore_failures": int(
+                    self.cum["beam_rng_restore_failures"]
+                ),
+                "beam_pool_cardinality_failures": int(
+                    self.cum["beam_pool_cardinality_failures"]
+                ),
+                "beam_slot_invariant_failures": int(
+                    self.cum["beam_slot_invariant_failures"]
+                ),
+                "beam_endpoint_mutations": int(
+                    self.cum["beam_endpoint_mutations"]
+                ),
+                "rng_component_failures": {
+                    component: int(self.cum["beam_rng_failure_" + component])
+                    for component in beam_stats["beam_rng_components"]
+                },
+            },
             "invariant_ok": bool(bucket_sum == st["raw"]),
             "prescreen_pool": int(len(pool)),
             "pool_sources": {k: int(v) for k, v in sorted(all_sources.items())},
