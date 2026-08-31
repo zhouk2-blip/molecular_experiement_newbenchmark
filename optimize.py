@@ -62,6 +62,15 @@ Method (InVirtuoGen family, arXiv:2509.26405 / github.com/invirtuolabs/InVirtuoG
   selects all ten calls jointly.  Thus the flow remains the proposal generator
   while score feedback directly decides which of its generated molecules are
   evaluated.
+* Adaptation ........ the inherited parent model always builds its complete
+  candidate pool.  Two RNG-isolated live challengers learn from that same full
+  task-local label stream while maintaining independently reconfigurable
+  archives, channel mixtures, and re-noise depths.  A decayed beta posterior
+  over incumbent-record arrivals combines held-out surrogate rank agreement,
+  ties, scale-free score-tail/record-gain shape, and elite collapse to restructure
+  only the challengers.  Every distinct model/archive configuration that creates
+  a record is snapshotted before feedback and remains an immutable candidate
+  source, so neither a restart nor later fine-tuning can erase a solved path.
 * Fallback .......... if the flow cannot fill a batch, the bounded fallback is
   prior sampling from the same flow at a raised temperature; the last resort is
   attachment-typed recombination of fragments taken from the scored molecules,
@@ -94,6 +103,7 @@ import random
 import re
 import sys
 import time
+from types import MappingProxyType
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
@@ -135,6 +145,11 @@ MAX_FALLBACK_PASSES = 4
 MAX_RECOMBINATIONS = 400
 PRESCREEN_POOL = 64             # broad flow pool ranked before ten oracle calls
 SIBLINGS_PER_STATE = 2          # bounded alternative terminal branches per endpoint
+BANK_LIVE_CHALLENGERS = 2       # parent remains a third, full-capacity live lane
+BANK_CHALLENGER_POOL = 24       # additive endpoints from each live challenger
+BANK_RECORD_POOL = 6            # additive endpoints per immutable record source
+BANK_CONTROLLER_WINDOW = 7      # exponentially smoothed record-arrival evidence
+BANK_MIN_CONTROLLER_ROUND = 3   # initial labels plus three returned batches
 GP_NOISE = 0.10                 # observation variance in standardized-score space
 GP_JITTER = 1e-6
 GP_FINGERPRINTS = ("ecfp", "fcfp", "rdk", "atom_pair", "torsion", "maccs")
@@ -1170,6 +1185,62 @@ class Observation:
         self.frag_keys: List[Tuple[str, int, int]] = []
 
 
+class SearchLane:
+    """One RNG-isolated live generator lane in the non-destructive bank.
+
+    The parent lane owns the original model, archive behavior, and pool size.
+    Challenger lanes have independent models and random streams but are updated
+    from the complete task-local label history, never only from labels selected
+    from their own candidates.
+    """
+
+    def __init__(self, name: str, seed: int, model, optimizer,
+                 mode: str = "parent"):
+        self.name = str(name)
+        self.seed = int(seed)
+        self.model = model
+        self.opt = optimizer
+        self.rng = random.Random(seed)
+        self.np_rng = np.random.default_rng(seed)
+        self.mode = str(mode)
+        self.archive_keys: set = set()
+        self.mixture: Dict[str, float] = {}
+        self.t_range: Tuple[float, float] = (0.20, 0.80)
+        self.noise = 0.55
+        self.temperature = 1.0
+        self.dup_rate = 0.0
+        self.degenerate_last = False
+        self.torch_counter = 0
+        self.reseed_count = 0
+        self.generated = 0
+        self.selected = 0
+
+
+class FrozenRecordSource:
+    """Immutable generator/archive configuration that produced a new record."""
+
+    def __init__(self, index: int, seed: int, state: Dict[str, Any],
+                 archive_keys: Sequence[str], mixture: Dict[str, float],
+                 t_range: Tuple[float, float], noise: float,
+                 temperature: float, incumbent: float, origin: str):
+        self.index = int(index)
+        self.name = "record_%02d" % self.index
+        self.seed = int(seed)
+        self.state = MappingProxyType(dict(state))
+        self.archive_keys = frozenset(archive_keys)
+        self.mixture = MappingProxyType(dict(mixture))
+        self.t_range = (float(t_range[0]), float(t_range[1]))
+        self.noise = float(noise)
+        self.temperature = float(temperature)
+        self.incumbent = float(incumbent)
+        self.origin = str(origin)
+        self.rng = random.Random(seed)
+        self.np_rng = np.random.default_rng(seed)
+        self.torch_counter = 0
+        self.generated = 0
+        self.selected = 0
+
+
 class Optimizer:
     def __init__(self, artifact_dir: str, device: str, seed: int):
         self.started = time.monotonic()
@@ -1190,6 +1261,10 @@ class Optimizer:
         self.dev = None
         self.opt = None
         self.anchor = None
+        self.flow_model_class = None
+        self.flow_model_shape: Optional[Tuple[int, int, int]] = None
+        self.base_model_state: Optional[Dict[str, Any]] = None
+        self.record_model = None
 
         cfg: Optional[Dict[str, Any]] = None
         try:
@@ -1239,11 +1314,25 @@ class Optimizer:
                 self.model = model
                 self.opt = self.torch.optim.AdamW(model.parameters(), lr=1e-4,
                                                   betas=(0.9, 0.98), weight_decay=0.0)
+                self.flow_model_class = FlowNet
+                self.flow_model_shape = (
+                    int(cfg["dim"]), int(cfg["layers"]), int(cfg["heads"])
+                )
+                # The pretrained source remains an immutable reseed origin.
+                # Tensors loaded with map_location=cpu are already independent
+                # of the live CUDA model; clone to make that ownership explicit.
+                self.base_model_state = {
+                    key: value.detach().cpu().clone()
+                    for key, value in state.items()
+                }
                 anchor = np.load(os.path.join(artifact_dir, "anchor.npy"))
                 self.anchor = self.torch.from_numpy(anchor.astype(np.int64))
             except Exception as exc:        # pragma: no cover - degraded path
                 self.model = None
                 self.opt = None
+                self.flow_model_class = None
+                self.flow_model_shape = None
+                self.base_model_state = None
                 self.anchor = None
                 log("run: flow model unavailable (%r); fragment recombination only" % (exc,))
 
@@ -1278,6 +1367,44 @@ class Optimizer:
         self.dup_rate = 0.0
         self.optimizer_seconds = 0.0
 
+        # Non-destructive champion--challenger bank.  The parent lane aliases
+        # exactly the inherited live model and keeps the inherited full pool;
+        # challengers are additive candidate sources.  No controller action can
+        # replace or roll back this lane.
+        self.parent_lane = SearchLane(
+            "parent", seed, self.model, self.opt, mode="parent"
+        )
+        # Preserve the exact RNG objects that the parent implementation created.
+        self.parent_lane.rng = self.rng
+        self.parent_lane.np_rng = self.np_rng
+        self.live_lanes: List[SearchLane] = [self.parent_lane]
+        self.record_sources: List[FrozenRecordSource] = []
+        self._active_lane: Any = self.parent_lane
+        self._lane_stack: List[Tuple[Any, ...]] = []
+        self.bank_initialized = False
+        self.pending_lane_by_smiles: Dict[str, str] = {}
+        self.pending_config_by_smiles: Dict[str, Dict[str, Any]] = {}
+        self.last_lane_configs: Dict[str, Dict[str, Any]] = {}
+
+        # Score-stream controller state.  Every signal below is computed from
+        # this Objective Session's labels or held-out GP predictions only.
+        self.record_events: List[bool] = []
+        self.record_gains: List[float] = []
+        self.incumbent_history: List[float] = []
+        self.rank_agreement_history: List[float] = []
+        self.last_rank_agreement: Optional[float] = None
+        self.last_batch_tie_fraction = 0.0
+        self.last_global_tie_fraction = 0.0
+        self.last_elite_collapse = 0.0
+        self.posterior_record_rate = 0.5
+        self.posterior_remaining_record = 1.0
+        self.controller_pressure = 0.0
+        self.controller_state = "bootstrap"
+        self.controller_action = "initialize_parent"
+        self.saturation_protected = False
+        self.last_record_round = 0
+        self.last_controller_reseed_round = -1000
+
     # -- budget helpers ----------------------------------------------------
 
     def elapsed(self) -> float:
@@ -1296,6 +1423,431 @@ class Optimizer:
 
     def pool_size(self) -> int:
         return (48, 32, 16)[self.pressure()]
+
+    # -- non-destructive champion--challenger bank -----------------------
+
+    def _clone_model_state(self, model) -> Dict[str, Any]:
+        return {
+            key: value.detach().cpu().clone()
+            for key, value in model.state_dict().items()
+        }
+
+    def _new_model(self, state: Dict[str, Any]):
+        if self.flow_model_class is None or self.flow_model_shape is None:
+            return None
+        dim, layers, heads = self.flow_model_shape
+        model = self.flow_model_class(
+            self.vocab.size, dim, layers, heads
+        ).to(self.dev)
+        model.load_state_dict(state)
+        model.eval()
+        return model
+
+    def _new_optimizer(self, model):
+        if model is None or self.torch is None:
+            return None
+        return self.torch.optim.AdamW(
+            model.parameters(), lr=1e-4, betas=(0.9, 0.98), weight_decay=0.0
+        )
+
+    def _seed_active_torch(self, lane: Any) -> None:
+        if self.torch is None:
+            return
+        counter = int(getattr(lane, "torch_counter", 0))
+        local_seed = (int(lane.seed) + 1000003 * counter) & 0x7fffffff
+        lane.torch_counter = counter + 1
+        self.torch.manual_seed(local_seed)
+        if self.dev is not None and self.dev.type == "cuda":
+            self.torch.cuda.manual_seed_all(local_seed)
+
+    def _record_scratch_model(self, source: FrozenRecordSource):
+        if self.record_model is None:
+            self.record_model = self._new_model(source.state)
+        else:
+            self.record_model.load_state_dict(source.state)
+            self.record_model.eval()
+        return self.record_model
+
+    def _push_lane(self, lane: Any) -> None:
+        """Activate a lane without allowing its RNG/model to perturb another."""
+        self._lane_stack.append((
+            self.model, self.opt, self.rng, self.np_rng, self._active_lane,
+            self.degenerate_last,
+        ))
+        if isinstance(lane, FrozenRecordSource):
+            self.model = self._record_scratch_model(lane)
+            self.opt = None
+        else:
+            self.model = lane.model
+            self.opt = lane.opt
+        self.rng = lane.rng
+        self.np_rng = lane.np_rng
+        self._active_lane = lane
+        self._seed_active_torch(lane)
+
+    def _pop_lane(self) -> None:
+        (self.model, self.opt, self.rng, self.np_rng, self._active_lane,
+         self.degenerate_last) = self._lane_stack.pop()
+
+    def active_observations(self) -> List[Observation]:
+        lane = self._active_lane
+        if lane is self.parent_lane or getattr(lane, "mode", "") == "parent":
+            return self.observations
+        keys = getattr(lane, "archive_keys", set())
+        active = [obs for obs in self.observations if obs.smiles in keys]
+        return active if active else self.observations
+
+    def score_shape(self) -> Dict[str, float]:
+        values = np.asarray(self.scores(), dtype=np.float64)
+        if values.size == 0:
+            return {"span": 0.0, "upper_tail": 1.0, "tail_gap": 0.0}
+        q05, q50, q75, q95 = np.quantile(values, [0.05, 0.50, 0.75, 0.95])
+        span = max(float(q95 - q05), float(np.ptp(values)), 1e-12)
+        return {
+            "span": span,
+            "upper_tail": float(np.clip((q95 - q75) / span, 0.0, 1.0)),
+            "tail_gap": float(np.clip((float(values.max()) - q95) / span,
+                                      0.0, 4.0)),
+            "median_position": float(np.clip((q50 - q05) / span, 0.0, 1.0)),
+        }
+
+    def material_record_floor(self, incumbent: float) -> float:
+        shape = self.score_shape()
+        ulp = abs(float(np.spacing(max(1.0, abs(float(incumbent)))))) * 8.0
+        return max(ulp, shape["span"] * 1e-9)
+
+    def elite_collapse(self) -> float:
+        ranked = sorted(self.observations, key=lambda obs: obs.score,
+                        reverse=True)[:16]
+        fps = [self.fingerprint(obs.smiles) for obs in ranked]
+        fps = [fp for fp in fps if fp is not None]
+        if len(fps) < 2:
+            return 0.0
+        nearest: List[float] = []
+        for index, fp in enumerate(fps):
+            others = fps[:index] + fps[index + 1:]
+            nearest.append(max(DataStructs.BulkTanimotoSimilarity(fp, others)))
+        return float(np.clip(np.mean(nearest), 0.0, 1.0))
+
+    def _rank_values(self, values: Sequence[float]) -> np.ndarray:
+        arr = np.asarray(values, dtype=np.float64)
+        order = np.argsort(arr, kind="mergesort")
+        ranks = np.empty(arr.size, dtype=np.float64)
+        start = 0
+        while start < arr.size:
+            stop = start + 1
+            while stop < arr.size and arr[order[stop]] == arr[order[start]]:
+                stop += 1
+            ranks[order[start:stop]] = 0.5 * (start + stop - 1)
+            start = stop
+        return ranks
+
+    def surrogate_rank_agreement(self,
+                                 labeled: Sequence[Tuple[str, float]]) -> Optional[float]:
+        """Held-out rank agreement of the unchanged pre-batch GP ensemble."""
+        if len(labeled) < 3 or not self.gp_models:
+            return None
+        smiles = [smi for smi, _score in labeled]
+        actual = np.asarray([score for _smi, score in labeled], dtype=np.float64)
+        weights = self.gp_last_weights or self.gp_weights(self.gp_models)
+        prediction = np.zeros(len(smiles), dtype=np.float64)
+        total = 0.0
+        for kind, model in self.gp_models.items():
+            weight = float(weights.get(kind, 0.0))
+            predicted = self.gp_predict_model(model, smiles)
+            if weight <= 0.0 or predicted is None:
+                continue
+            prediction += weight * predicted[0]
+            total += weight
+        if total <= 0.0 or len(set(actual.tolist())) < 2 \
+                or len(set(prediction.tolist())) < 2:
+            return None
+        observed_rank = self._rank_values(actual)
+        predicted_rank = self._rank_values(prediction / total)
+        agreement = np.corrcoef(observed_rank, predicted_rank)[0, 1]
+        return float(agreement) if math.isfinite(float(agreement)) else None
+
+    def posterior_record_arrival(self) -> Tuple[float, float]:
+        """Decayed beta posterior and posterior-predictive remaining-hit chance."""
+        alpha = 1.0
+        beta = 1.0
+        count = len(self.record_events)
+        for index, event in enumerate(self.record_events):
+            age = count - index - 1
+            weight = math.exp(-age / float(BANK_CONTROLLER_WINDOW))
+            alpha += weight * float(bool(event))
+            beta += weight * float(not event)
+        rate = alpha / (alpha + beta)
+        remaining = max(0, self.total_rounds - self.round)
+        no_record = 1.0
+        for step in range(remaining):
+            no_record *= (beta + step) / (alpha + beta + step)
+        return float(rate), float(np.clip(1.0 - no_record, 0.0, 1.0))
+
+    def _diverse_archive(self, limit: int = ELITE_K) -> set:
+        ranked = sorted(self.observations, key=lambda obs: obs.score, reverse=True)
+        if len(ranked) <= limit:
+            return {obs.smiles for obs in ranked}
+        # Protect the leading tail, then greedily retain structurally distinct
+        # evidence.  This changes challenger anchors, not the global GP history.
+        chosen = ranked[: min(12, limit)]
+        candidates = ranked[min(12, limit):]
+        chosen_fps = [self.fingerprint(obs.smiles) for obs in chosen]
+        while candidates and len(chosen) < limit:
+            best_index = 0
+            best_novelty = -1.0
+            for index, obs in enumerate(candidates):
+                fp = self.fingerprint(obs.smiles)
+                if fp is None or not any(value is not None for value in chosen_fps):
+                    novelty = 1.0
+                else:
+                    valid = [value for value in chosen_fps if value is not None]
+                    novelty = 1.0 - max(DataStructs.BulkTanimotoSimilarity(fp, valid))
+                if novelty > best_novelty:
+                    best_novelty = novelty
+                    best_index = index
+            obs = candidates.pop(best_index)
+            chosen.append(obs)
+            chosen_fps.append(self.fingerprint(obs.smiles))
+        return {obs.smiles for obs in chosen}
+
+    def _checkpoint_archive(self) -> set:
+        ranked = sorted(self.observations, key=lambda obs: obs.score, reverse=True)
+        keys = {obs.smiles for obs in ranked[:ELITE_K]}
+        if self.record_sources:
+            keys.update(self.record_sources[-1].archive_keys)
+        return keys
+
+    def configure_lane(self, lane: SearchLane, mode: str) -> None:
+        """Jointly reconfigure archive, channels, and refinement depth."""
+        lane.mode = mode
+        if mode == "prior_fork":
+            lane.archive_keys = self._diverse_archive()
+            lane.mixture = {"prior": 0.62, "renoise": 0.28,
+                            "constrained": 0.10}
+            lane.t_range = (0.12, 0.68)
+            lane.noise = 0.90
+            lane.temperature = 1.08
+        elif mode == "checkpoint_fork":
+            lane.archive_keys = self._checkpoint_archive()
+            lane.mixture = {"prior": 0.08, "renoise": 0.57,
+                            "constrained": 0.35}
+            lane.t_range = (0.58, 0.90)
+            lane.noise = 0.28
+            lane.temperature = 0.96
+        else:                               # posterior bridge
+            lane.archive_keys = self._diverse_archive()
+            lane.mixture = {"prior": 0.25, "renoise": 0.50,
+                            "constrained": 0.25}
+            lane.t_range = (0.30, 0.82)
+            lane.noise = 0.55
+            lane.temperature = 1.00
+
+    def initialize_bank(self) -> None:
+        if self.bank_initialized:
+            return
+        self.bank_initialized = True
+        if self.base_model_state is None or self.model is None:
+            return
+        for index, mode in enumerate(("prior_fork", "checkpoint_fork"), 1):
+            lane_seed = ((self.seed + 1) * 1000003
+                         + index * 104729) & 0x7fffffff
+            model = self._new_model(self.base_model_state)
+            lane = SearchLane(
+                "challenger_%d" % index, lane_seed, model,
+                self._new_optimizer(model), mode=mode,
+            )
+            self.configure_lane(lane, mode)
+            self.live_lanes.append(lane)
+        if self.observations:
+            self.incumbent_history = [max(self.scores())]
+        jlog({
+            "event": "population_bank_initialized",
+            "live_lanes": [lane.name for lane in self.live_lanes],
+            "parent_full_pool": PRESCREEN_POOL,
+            "shared_label_learning": True,
+        })
+
+    def reseed_lane(self, lane: SearchLane, mode: str) -> None:
+        """Restart only a challenger; parent and record sources are untouched."""
+        if lane is self.parent_lane or self.base_model_state is None:
+            return
+        state = self.base_model_state
+        if mode == "checkpoint_fork" and self.record_sources:
+            state = self.record_sources[-1].state
+        lane.model.load_state_dict(state)
+        lane.model.eval()
+        lane.opt = self._new_optimizer(lane.model)
+        lane.reseed_count += 1
+        reseed_seed = (lane.seed + self.round * 32452843
+                       + lane.reseed_count * 49979687) & 0x7fffffff
+        lane.rng = random.Random(reseed_seed)
+        lane.np_rng = np.random.default_rng(reseed_seed)
+        lane.torch_counter = 0
+        self.configure_lane(lane, mode)
+
+    def scale_relative_saturation(self) -> bool:
+        """Protect diminishing, supported record trajectories without score scale."""
+        if len(self.observations) < 60 or not self.record_gains:
+            return False
+        span = self.score_shape()["span"]
+        normalized = [gain / span for gain in self.record_gains if gain > 0.0]
+        if not normalized:
+            return False
+        recent = normalized[-1]
+        reference = float(np.median(normalized[:-1] or normalized))
+        supported_tail = self.last_elite_collapse >= 0.72
+        diminishing = recent <= max(1e-9, 0.25 * reference)
+        recently_productive = (self.round - self.last_record_round) <= 4
+        return bool(supported_tail and diminishing and recently_productive)
+
+    def update_controller(self) -> None:
+        self.posterior_record_rate, self.posterior_remaining_record = \
+            self.posterior_record_arrival()
+        self.last_elite_collapse = self.elite_collapse()
+        self.saturation_protected = self.scale_relative_saturation()
+        if self.round < BANK_MIN_CONTROLLER_ROUND or len(self.live_lanes) < 3:
+            self.controller_state = "bootstrap"
+            self.controller_action = "hold_independent_forks"
+            return
+
+        agreement = self.last_rank_agreement
+        rank_disagrees = agreement is not None and agreement <= 0.10
+        rank_supports_local = agreement is not None and agreement >= 0.25
+        shape = self.score_shape()
+        normalized_gains = [gain / shape["span"] for gain in self.record_gains]
+        if normalized_gains:
+            gain_reference = float(np.median(normalized_gains))
+            gain_exhaustion = 1.0 - float(np.clip(
+                normalized_gains[-1] / max(gain_reference, 1e-12), 0.0, 1.0
+            ))
+        else:
+            gain_exhaustion = 1.0
+        rank_pressure = 0.5 if agreement is None else float(np.clip(
+            0.5 * (1.0 - agreement), 0.0, 1.0
+        ))
+        self.controller_pressure = float(np.clip(
+            0.28 * (1.0 - self.posterior_remaining_record)
+            + 0.16 * self.last_batch_tie_fraction
+            + 0.14 * rank_pressure
+            + 0.14 * (1.0 - shape["upper_tail"])
+            + 0.14 * gain_exhaustion
+            + 0.14 * self.last_elite_collapse,
+            0.0, 1.0,
+        ))
+        record_plateau = 0
+        for event in reversed(self.record_events):
+            if event:
+                break
+            record_plateau += 1
+        evidence_stalled = (
+            record_plateau >= 4
+            and (
+                self.controller_pressure >= 0.56
+                or (self.last_elite_collapse >= 0.82 and rank_disagrees)
+                or record_plateau >= 7
+            )
+        )
+        if self.saturation_protected:
+            self.controller_state = "scale_relative_protection"
+            self.controller_action = "preserve_records_and_focus_checkpoint_fork"
+            self.configure_lane(self.live_lanes[1], "posterior_bridge")
+            self.configure_lane(self.live_lanes[2], "checkpoint_fork")
+        elif evidence_stalled:
+            self.controller_state = "posterior_stagnation_restructure"
+            can_reseed = (
+                self.round >= 8
+                and self.round - self.last_controller_reseed_round >= 5
+            )
+            if can_reseed:
+                self.controller_action = "reseed_prior_and_checkpoint_forks"
+                self.reseed_lane(self.live_lanes[1], "prior_fork")
+                self.reseed_lane(
+                    self.live_lanes[2],
+                    "checkpoint_fork" if self.record_sources
+                    else "posterior_bridge",
+                )
+                self.last_controller_reseed_round = self.round
+            else:
+                self.controller_action = "hold_nondestructive_bank_until_cooldown"
+                self.configure_lane(self.live_lanes[1], "prior_fork")
+                self.configure_lane(
+                    self.live_lanes[2],
+                    "checkpoint_fork" if self.record_sources
+                    else "posterior_bridge",
+                )
+        elif rank_supports_local and self.score_shape()["upper_tail"] > 0.08:
+            self.controller_state = "rank_supported_refinement"
+            self.controller_action = "bridge_and_checkpoint_archives"
+            self.configure_lane(self.live_lanes[1], "posterior_bridge")
+            self.configure_lane(self.live_lanes[2], "checkpoint_fork")
+        else:
+            self.controller_state = "balanced_bank"
+            self.controller_action = "refresh_prior_and_bridge_archives"
+            self.configure_lane(self.live_lanes[1], "prior_fork")
+            self.configure_lane(self.live_lanes[2], "posterior_bridge")
+
+    def freeze_record_source(self, record_smiles: Sequence[str], score: float
+                             ) -> None:
+        smiles = str(record_smiles[-1])
+        config = dict(self.pending_config_by_smiles.get(smiles, {}))
+        origin = str(self.pending_lane_by_smiles.get(smiles, "parent"))
+        existing = next((source for source in self.record_sources
+                         if source.name == origin), None)
+        lane = next((value for value in self.live_lanes
+                     if value.name == origin), self.parent_lane)
+        if existing is not None:
+            # The model state is immutable and may be shared by a later record
+            # source; its augmented archive is a distinct productive config.
+            state = existing.state
+            default_archive = existing.archive_keys
+            default_mixture = existing.mixture
+            default_range = existing.t_range
+            default_noise = existing.noise
+            default_temperature = existing.temperature
+        else:
+            state = self._clone_model_state(lane.model)
+            default_archive = (self.observations if lane is self.parent_lane
+                               else lane.archive_keys)
+            if lane is self.parent_lane:
+                record_regime, record_elites = self.regime()
+                record_has_core = bool(record_elites) and record_regime in (
+                    "gated", "dense"
+                ) and self.vocab is not None
+                default_mixture = self.mixture(record_regime, record_has_core)
+            else:
+                default_mixture = lane.mixture
+            default_range = (self.t_window() if lane is self.parent_lane
+                             else lane.t_range)
+            default_noise = (0.3 + 0.5 * min(1.0, self.dup_rate)
+                             if lane is self.parent_lane else lane.noise)
+            default_temperature = 1.0 if lane is self.parent_lane \
+                else lane.temperature
+        archive_keys = config.get("archive_keys", default_archive)
+        archive_keys = [value.smiles if isinstance(value, Observation) else value
+                        for value in archive_keys]
+        archive_keys = list(dict.fromkeys(list(archive_keys) + list(record_smiles)))
+        source = FrozenRecordSource(
+            len(self.record_sources) + 1,
+            (self.seed + 2654435761 * (len(self.record_sources) + 1)) & 0x7fffffff,
+            state,
+            archive_keys,
+            config.get("mixture", default_mixture),
+            tuple(config.get("t_range", default_range)),
+            float(config.get("noise", default_noise)),
+            float(config.get("temperature", default_temperature)),
+            score,
+            origin,
+        )
+        self.record_sources.append(source)
+        jlog({
+            "event": "record_source_frozen",
+            "record_source": source.name,
+            "origin": origin,
+            "round": self.round,
+            "incumbent": float(score),
+            "frozen_sources": len(self.record_sources),
+        })
 
     # -- observation bookkeeping ------------------------------------------
 
@@ -1323,8 +1875,10 @@ class Optimizer:
     def scores(self) -> List[float]:
         return [o.score for o in self.observations]
 
-    def modal(self) -> Tuple[float, float]:
-        scores = self.scores()
+    def modal(self, observations: Optional[Sequence[Observation]] = None
+              ) -> Tuple[float, float]:
+        scores = ([obs.score for obs in observations]
+                  if observations is not None else self.scores())
         if not scores:
             return 0.0, 1.0
         counts = collections.Counter(scores)
@@ -1335,8 +1889,9 @@ class Optimizer:
 
     def regime(self) -> Tuple[str, List[Observation]]:
         """Return (regime, elite pool).  Purely rank/tie based -- never an epsilon."""
-        modal_v, tie_frac = self.modal()
-        usable = [o for o in self.observations if o.encodings]
+        active = self.active_observations()
+        modal_v, tie_frac = self.modal(active)
+        usable = [o for o in active if o.encodings]
         if not usable:
             return "blind", []
         if tie_frac >= 0.5:
@@ -1908,6 +2463,9 @@ class Optimizer:
     # -- t schedule --------------------------------------------------------
 
     def t_window(self) -> Tuple[float, float]:
+        lane = self._active_lane
+        if lane is not self.parent_lane and hasattr(lane, "t_range"):
+            return tuple(float(value) for value in lane.t_range)
         p = min(1.0, self.round / max(1.0, self.total_rounds))
         lo = 0.35 + 0.15 * p
         hi = 0.70 + 0.15 * p
@@ -2114,6 +2672,16 @@ class Optimizer:
     # -- proposal construction --------------------------------------------
 
     def mixture(self, regime: str, has_core: bool) -> Dict[str, float]:
+        lane = self._active_lane
+        if lane is not self.parent_lane and getattr(lane, "mixture", None):
+            if regime == "blind":
+                return {"prior": 1.0}
+            base = dict(lane.mixture)
+            if not has_core:
+                base["renoise"] = (base.get("renoise", 0.0)
+                                     + base.pop("constrained", 0.0))
+            total = sum(base.values())
+            return {key: value / total for key, value in base.items()}
         if regime == "blind":
             return {"prior": 1.0}
         if self.degenerate_last:
@@ -2177,13 +2745,27 @@ class Optimizer:
 
     def propose(self) -> List[str]:
         t_begin = time.monotonic()
+        self.initialize_bank()
+        self._active_lane = self.parent_lane
+        self._seed_active_torch(self.parent_lane)
         regime, elites = self.regime()
         has_core = bool(elites) and regime in ("gated", "dense") and self.vocab is not None
         force_prior = (regime == "blind")
+        parent_mixture = self.mixture(regime, has_core)
+        self.last_lane_configs = {
+            "parent": {
+                "archive_keys": [obs.smiles for obs in self.observations],
+                "mixture": dict(parent_mixture),
+                "t_range": tuple(self.t_window()),
+                "noise": 0.3 + 0.5 * min(1.0, self.dup_rate),
+                "temperature": 1.0,
+            }
+        }
 
         st: collections.Counter = collections.Counter()
         pool: List[str] = []
         pool_sources: List[str] = []
+        pool_lanes: List[str] = []
         pool_set: set = set()
         pool_fps: List[Any] = []
         sibling_queue: List[Tuple[np.ndarray, Dict[str, Any], str]] = []
@@ -2195,25 +2777,38 @@ class Optimizer:
         deferred_used = 0
 
         def offer(smi: Optional[str], source: str, fallback: bool, cap: float,
-                  allow_seen: bool = False, sibling: bool = False) -> bool:
+                  allow_seen: bool = False, sibling: bool = False,
+                  lane_name: Optional[str] = None) -> bool:
             """Push one raw candidate through the local validation funnel."""
+            resolved_lane = (
+                lane_name or str(getattr(self._active_lane, "name", "parent"))
+            )
+            parent_baseline = resolved_lane == "parent" and not sibling
             st["raw"] += 1
+            if parent_baseline:
+                st["parent_baseline_raw"] += 1
             if fallback:
                 st["fb_raw"] += 1
             if sibling:
                 st["sibling_raw"] += 1
             if smi is None:
                 st["invalid"] += 1
+                if parent_baseline:
+                    st["parent_baseline_invalid"] += 1
                 if sibling:
                     st["sibling_invalid"] += 1
                 return False
             if smi in self.seen and not allow_seen:
                 st["previously_seen"] += 1
+                if parent_baseline:
+                    st["parent_baseline_seen"] += 1
                 if sibling:
                     st["sibling_seen"] += 1
                 return False
             if smi in pool_set:
                 st["within_batch"] += 1
+                if parent_baseline:
+                    st["parent_baseline_duplicate"] += 1
                 if sibling:
                     st["sibling_duplicate"] += 1
                 return False
@@ -2223,6 +2818,8 @@ class Optimizer:
                     if max(DataStructs.BulkTanimotoSimilarity(fp, pool_fps)) > cap:
                         st["within_batch"] += 1
                         st["near_duplicate"] += 1
+                        if parent_baseline:
+                            st["parent_baseline_duplicate"] += 1
                         if sibling:
                             st["sibling_duplicate"] += 1
                         return False
@@ -2233,6 +2830,7 @@ class Optimizer:
                     pool_fps.append(fp)
             pool.append(smi)
             pool_sources.append(source)
+            pool_lanes.append(resolved_lane)
             pool_set.add(smi)
             if sibling:
                 st["sibling_pool"] += 1
@@ -2247,10 +2845,11 @@ class Optimizer:
             st["screened_out"] += int(count)
             st["sibling_screened"] += int(count)
 
-        def consume(rows, terminal_siblings, specs, fallback: bool, cap: float) -> int:
+        def consume(rows, terminal_siblings, specs, fallback: bool, cap: float,
+                    limit: int = PRESCREEN_POOL) -> int:
             examined = 0
             for row_index, (row, spec) in enumerate(zip(rows, specs)):
-                if len(pool) >= PRESCREEN_POOL:
+                if len(pool) >= limit:
                     break
                 examined += 1
                 branches = terminal_siblings[row_index] \
@@ -2271,7 +2870,8 @@ class Optimizer:
                     kinds[spec.get("core_kind", "core")] += 1
                 source = "fallback" if fallback else spec["source"]
                 accepted = offer(smi, source, fallback,
-                                 CORE_SIM_CAP if query is not None else cap)
+                                 CORE_SIM_CAP if query is not None else cap,
+                                 lane_name=spec.get("_lane_name"))
                 if accepted:
                     queue_branches(branches, spec, source)
                 else:
@@ -2331,6 +2931,79 @@ class Optimizer:
             if self.elapsed() > 3400:
                 break
 
+        # The inherited parent lane has now received its complete original
+        # generation capacity.  Challenger and record sources are strictly
+        # additive: they can enlarge the union seen by the unchanged selector,
+        # but can never take a generation slot or model update away from parent.
+        parent_endpoint_pool = len(pool)
+
+        def append_bank_source(lane: Any, target: int) -> None:
+            if target <= 0 or self.pressure() >= 2:
+                return
+            start = len(pool)
+            self._push_lane(lane)
+            try:
+                lane_regime, lane_elites = self.regime()
+                lane_has_core = bool(lane_elites) and lane_regime in (
+                    "gated", "dense"
+                ) and self.vocab is not None
+                lane_force_prior = lane_regime == "blind"
+                lane_mixture = self.mixture(lane_regime, lane_has_core)
+                lane_noise = float(getattr(lane, "noise", 0.55))
+                lane_temperature = float(getattr(lane, "temperature", 1.0))
+                self.last_lane_configs[lane.name] = {
+                    "archive_keys": list(getattr(lane, "archive_keys", set())),
+                    "mixture": dict(lane_mixture),
+                    "t_range": tuple(self.t_window()),
+                    "noise": lane_noise,
+                    "temperature": lane_temperature,
+                }
+                passes_local = 0
+                limit = start + target
+                while len(pool) < limit and passes_local < 3:
+                    missing = limit - len(pool)
+                    spec_count = max(8, min(target, missing + 8))
+                    specs = self.make_specs(
+                        spec_count, lane_regime, lane_elites, lane_has_core,
+                        lane_force_prior,
+                    )
+                    for spec in specs:
+                        base_source = str(spec.get("source", "prior"))
+                        spec["source"] = lane.name + "/" + base_source
+                        spec["_lane_name"] = lane.name
+                    st["core_specs"] += sum(
+                        1 for spec in specs if spec.get("core_query") is not None
+                    )
+                    rows, terminal_siblings = self.generate(
+                        specs,
+                        noise=1.0 if lane_force_prior else lane_noise,
+                        temperature=lane_temperature,
+                    )
+                    st["sibling_enumerated"] += sum(
+                        len(value) for value in terminal_siblings
+                    )
+                    passes_local += 1
+                    if len(rows) == 0:
+                        break
+                    examined = consume(
+                        rows, terminal_siblings, specs, False, SIM_CAP, limit=limit
+                    )
+                    st["screened_out"] += max(0, len(rows) - examined)
+                    if self.elapsed() > 3200:
+                        break
+                lane.generated += max(0, len(pool) - start)
+                st["bank_passes"] += passes_local
+            finally:
+                self._pop_lane()
+
+        for lane in self.live_lanes[1:]:
+            append_bank_source(lane, BANK_CHALLENGER_POOL)
+        # Every distinct productive configuration remains scheduled as an
+        # immutable source; sources are never evicted in favor of a newer one.
+        for source in self.record_sources:
+            append_bank_source(source, BANK_RECORD_POOL)
+        bank_endpoint_pool = max(0, len(pool) - parent_endpoint_pool)
+
         # method-compatible last resort: attachment-typed recombination of the
         # fragments carried by the scored molecules (same fragment representation,
         # constructed, never a corpus row).
@@ -2377,7 +3050,8 @@ class Optimizer:
         # validation funnel.  They are a single bounded hop: siblings are never
         # queued again or surrogate-steered during this proposal; any sibling that
         # is actually evaluated joins later feedback through the inherited path.
-        protected_pool = len(pool)
+        pre_sibling_pool = len(pool)
+        protected_pool = parent_endpoint_pool
         for branch, origin_spec, base_source in sibling_queue:
             ids = [int(value) for value in branch if int(value) != PAD_ID]
             smi = decode_sequence(ids, self.vocab) if self.vocab is not None else None
@@ -2387,12 +3061,28 @@ class Optimizer:
                 screen_branches(1)
                 continue
             sibling_source = "sibling_" + base_source
-            fallback_sibling = base_source in FALLBACK_SOURCES
-            offer(smi, sibling_source, fallback_sibling, 1.0, sibling=True)
+            fallback_sibling = base_source.split("/")[-1] in FALLBACK_SOURCES
+            offer(
+                smi, sibling_source, fallback_sibling, 1.0, sibling=True,
+                lane_name=origin_spec.get("_lane_name", "parent"),
+            )
 
         selected = self.prescreen(pool)
         emitted = [pool[index] for index in selected]
         selected_sources = [pool_sources[index] for index in selected]
+        selected_lanes = [pool_lanes[index] for index in selected]
+        self.pending_lane_by_smiles = {
+            smi: lane_name for smi, lane_name in zip(emitted, selected_lanes)
+        }
+        self.pending_config_by_smiles = {
+            smi: dict(self.last_lane_configs.get(lane_name, {}))
+            for smi, lane_name in zip(emitted, selected_lanes)
+        }
+        lane_selected = collections.Counter(selected_lanes)
+        for lane in self.live_lanes:
+            lane.selected += int(lane_selected.get(lane.name, 0))
+        for source in self.record_sources:
+            source.selected += int(lane_selected.get(source.name, 0))
         sources = collections.Counter(selected_sources)
         all_sources = collections.Counter(pool_sources)
         st["prescreened_out"] = max(0, len(pool) - len(emitted))
@@ -2430,10 +3120,9 @@ class Optimizer:
         # Keep the parent's adaptive flow-noise signal protected as well.  Local
         # collisions among appended siblings should not silently retune the next
         # uniform-source pass; only their oracle labels may influence later flow.
-        baseline_raw = st["raw"] - st["sibling_raw"]
+        baseline_raw = st["parent_baseline_raw"]
         baseline_duplicates = (
-            st["previously_seen"] - st["sibling_seen"]
-            + st["within_batch"] - st["sibling_duplicate"]
+            st["parent_baseline_seen"] + st["parent_baseline_duplicate"]
         )
         self.dup_rate = baseline_duplicates / max(1, baseline_raw)
         self.optimizer_seconds += time.monotonic() - t_begin
@@ -2457,6 +3146,44 @@ class Optimizer:
             "near_duplicate": int(st["near_duplicate"]),
             "emitted_fallback": int(fb_emitted),
             "protected_pool": int(protected_pool),
+            "parent_endpoint_pool": int(parent_endpoint_pool),
+            "parent_full_capacity": bool(parent_endpoint_pool >= PRESCREEN_POOL),
+            "bank_endpoint_pool": int(bank_endpoint_pool),
+            "pre_sibling_pool": int(pre_sibling_pool),
+            "bank_live_lanes": [lane.name for lane in self.live_lanes],
+            "bank_record_sources": [source.name for source in self.record_sources],
+            "bank_selected_lanes": {
+                key: int(value) for key, value in sorted(lane_selected.items())
+            },
+            "bank_controller_state": self.controller_state,
+            "bank_controller_action": self.controller_action,
+            "posterior_record_rate": round(self.posterior_record_rate, 6),
+            "posterior_remaining_record": round(
+                self.posterior_remaining_record, 6
+            ),
+            "bank_controller_pressure": round(self.controller_pressure, 6),
+            "surrogate_oracle_rank_agreement": (
+                round(self.last_rank_agreement, 6)
+                if self.last_rank_agreement is not None else None
+            ),
+            "batch_tie_fraction": round(self.last_batch_tie_fraction, 6),
+            "global_tie_fraction": round(self.last_global_tie_fraction, 6),
+            "elite_collapse": round(self.last_elite_collapse, 6),
+            "scale_relative_saturation_protected": bool(
+                self.saturation_protected
+            ),
+            "bank_lane_configs": {
+                lane.name: {
+                    "mode": lane.mode,
+                    "archive_size": len(lane.archive_keys),
+                    "mixture": {key: round(value, 6)
+                                for key, value in sorted(lane.mixture.items())},
+                    "t_range": [round(value, 6) for value in lane.t_range],
+                    "reseed_count": lane.reseed_count,
+                    "shared_history_size": len(self.observations),
+                }
+                for lane in self.live_lanes[1:]
+            },
             "expanded_pool": int(len(pool)),
             "sibling_enumerated": int(st["sibling_enumerated"]),
             "sibling_raw": int(st["sibling_raw"]),
@@ -2498,8 +3225,23 @@ class Optimizer:
 
     # -- feedback ----------------------------------------------------------
 
+    def finetune_live_bank(self, degenerate: bool,
+                           batch_modal: Optional[float]) -> None:
+        """Give every live lane the same complete task-local label stream."""
+        if self.pressure() >= 2:
+            return
+        for lane in self.live_lanes:
+            self._push_lane(lane)
+            try:
+                self.finetune(degenerate, batch_modal)
+            finally:
+                self._pop_lane()
+
     def observe(self, accepted: List[Dict[str, Any]]) -> None:
         t_begin = time.monotonic()
+        self.initialize_bank()
+        self._active_lane = self.parent_lane
+        previous_best = max(self.scores()) if self.observations else -math.inf
         batch_scores = [float(a["score"]) for a in accepted]
         labeled: List[Tuple[str, float]] = []
         for entry in accepted:
@@ -2509,8 +3251,13 @@ class Optimizer:
                 smi = Chem.MolToSmiles(canon, canonical=True, isomericSmiles=True)
             labeled.append((smi, float(entry["score"])))
 
-        # The fitted models predate this batch, so this is honest predictive
-        # evidence for choosing among complementary molecular representations.
+        # The fitted models predate this batch.  Their held-out rank agreement
+        # drives only the bank controller; the inherited likelihood update and
+        # selector remain unchanged.
+        agreement = self.surrogate_rank_agreement(labeled)
+        self.last_rank_agreement = agreement
+        if agreement is not None:
+            self.rank_agreement_history.append(agreement)
         self.update_gp_likelihood(labeled)
         for smi, score in labeled:
             self.add_observation(smi, score)
@@ -2521,13 +3268,15 @@ class Optimizer:
         if batch_scores:
             counts = collections.Counter(batch_scores)
             batch_modal, modal_n = counts.most_common(1)[0]
-            degenerate = (modal_n / len(batch_scores)) >= 0.6
+            self.last_batch_tie_fraction = modal_n / len(batch_scores)
+            degenerate = self.last_batch_tie_fraction >= 0.6
+        else:
+            self.last_batch_tie_fraction = 0.0
+        _modal, self.last_global_tie_fraction = self.modal()
 
-        regime, _ = self.regime()
-        # tie-fraction guard: bit-identical modal labels never carry advantage, and
-        # a fully uninformative history reverts sampling to prior + length diversity.
-        self.degenerate_last = bool(degenerate and regime == "blind")
-
+        # Keep the parent's original exact-top-ten stagnation behavior intact.
+        # It affects only the inherited parent t schedule; the bank uses strict
+        # incumbent records and never rolls this model back.
         top10 = sorted(self.scores(), reverse=True)[:10]
         if self.best_top10 and top10 == self.best_top10:
             self.stagnation += 1
@@ -2536,8 +3285,75 @@ class Optimizer:
         self.best_top10 = top10
         self.round += 1
 
-        if self.pressure() < 2:
-            self.finetune(degenerate, batch_modal)
+        running_best = previous_best
+        records: List[Tuple[str, float, float]] = []
+        for smi, score in labeled:
+            if not math.isfinite(running_best):
+                running_best = score
+                continue
+            gain = score - running_best
+            if gain > self.material_record_floor(running_best):
+                records.append((smi, score, gain))
+                running_best = score
+        produced_record = bool(records)
+        self.record_events.append(produced_record)
+        record_configs: Dict[str, List[Tuple[str, float]]] = {}
+        for smi, score, gain in records:
+            self.record_gains.append(float(gain))
+            self.last_record_round = self.round
+            origin = self.pending_lane_by_smiles.get(smi, "parent")
+            record_configs.setdefault(origin, []).append((smi, score))
+        # Several members of one oracle batch can set successive records while
+        # sharing exactly one generator/archive configuration.  Freeze that
+        # configuration once, with every record molecule added to its immutable
+        # archive, before any live model consumes the batch.
+        for values in record_configs.values():
+            smiles_group = [smi for smi, _score in values]
+            terminal_score = max(score for _smi, score in values)
+            self.freeze_record_source(smiles_group, terminal_score)
+        if self.observations:
+            self.incumbent_history.append(max(self.scores()))
+
+        regime, _ = self.regime()
+        # tie-fraction guard: bit-identical modal labels never carry advantage, and
+        # a fully uninformative history reverts sampling to prior + length diversity.
+        self.degenerate_last = bool(degenerate and regime == "blind")
+        for lane in self.live_lanes:
+            lane.degenerate_last = self.degenerate_last
+
+        # Structural response precedes learning so a newly reseeded challenger
+        # immediately learns from the complete history, including this batch.
+        self.update_controller()
+        self.finetune_live_bank(degenerate, batch_modal)
+        shape = self.score_shape()
+        jlog({
+            "event": "population_bank_feedback",
+            "batch": self.batch_index,
+            "round": self.round,
+            "records_in_batch": len(records),
+            "frozen_record_sources": len(self.record_sources),
+            "controller_state": self.controller_state,
+            "controller_action": self.controller_action,
+            "posterior_record_rate": self.posterior_record_rate,
+            "posterior_remaining_record": self.posterior_remaining_record,
+            "controller_pressure": self.controller_pressure,
+            "surrogate_oracle_rank_agreement": self.last_rank_agreement,
+            "batch_tie_fraction": self.last_batch_tie_fraction,
+            "global_tie_fraction": self.last_global_tie_fraction,
+            "score_upper_tail_shape": shape["upper_tail"],
+            "score_tail_gap": shape["tail_gap"],
+            "last_scale_relative_record_gain": (
+                self.record_gains[-1] / shape["span"]
+                if self.record_gains else None
+            ),
+            "elite_collapse": self.last_elite_collapse,
+            "scale_relative_saturation_protected": self.saturation_protected,
+            "shared_history_size": len(self.observations),
+            "live_lane_history_sizes": {
+                lane.name: len(self.observations) for lane in self.live_lanes
+            },
+            "parent_model_replaced": False,
+        })
         self.optimizer_seconds += time.monotonic() - t_begin
 
     def advantages(self) -> List[Tuple[Observation, float]]:
@@ -2574,7 +3390,9 @@ class Optimizer:
             weighted = [(o, a) for o, a in weighted if o.score > batch_modal]
         if not weighted:
             jlog({"event": "finetune", "batch": self.batch_index, "steps": 0,
-                  "reason": "zero_advantage"})
+                  "reason": "zero_advantage",
+                  "lane": getattr(self._active_lane, "name", "parent"),
+                  "shared_history_size": len(self.observations)})
             return
         weighted.sort(key=lambda pair: pair[1], reverse=True)
         weighted = weighted[:ELITE_K]
@@ -2651,7 +3469,9 @@ class Optimizer:
         self.model.eval()
         jlog({"event": "finetune", "batch": self.batch_index, "steps": done,
               "elites": len(weighted), "loss": round(losses / max(1, done), 4),
-              "stagnation": self.stagnation})
+              "stagnation": self.stagnation,
+              "lane": getattr(self._active_lane, "name", "parent"),
+              "shared_history_size": len(self.observations)})
 
 
 # ---------------------------------------------------------------------------
@@ -2682,6 +3502,9 @@ def run_loop(args) -> int:
         opt.add_observation(smi, float(entry["score"]))
     budget = int(init.get("budget_remaining", 290))
     opt.total_rounds = max(1, math.ceil(budget / BATCH_SIZE))
+    # Initial fork configuration is derived from this run's ten observed labels;
+    # no task identifier is inspected or retained.
+    opt.initialize_bank()
     log("run: device=%s budget=%d observations=%d flow=%s"
         % (device, budget, len(opt.observations), opt.model is not None))
 
