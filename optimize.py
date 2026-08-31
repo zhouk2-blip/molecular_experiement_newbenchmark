@@ -86,6 +86,7 @@ from __future__ import annotations
 
 import argparse
 import collections
+import copy
 import hashlib
 import json
 import math
@@ -1061,11 +1062,9 @@ def run_prepare(args) -> int:
         dev = torch.device("cuda:0")
         torch.cuda.manual_seed_all(seed)
         dim, layers, heads, batch = 384, 12, 6, 192
-        train_deadline = started + 3050.0
     else:
         dev = torch.device("cpu")
         dim, layers, heads, batch = 192, 4, 4, 64
-        train_deadline = started + 1500.0
 
     model = FlowNet(vocab.size, dim, layers, heads).to(dev)
     n_params = sum(p.numel() for p in model.parameters())
@@ -1074,7 +1073,9 @@ def run_prepare(args) -> int:
     base_lr = 3e-4
     opt = torch.optim.AdamW(model.parameters(), lr=base_lr, betas=(0.9, 0.98),
                             weight_decay=0.01)
-    max_steps = 40000
+    # Hold the inherited prior at its observed 15,800-step training state so
+    # this run-phase experiment is not confounded by filesystem timing.
+    max_steps = 15800
     warmup = 400
     use_amp = dev.type == "cuda"
     amp_dtype = torch.bfloat16 if use_amp else torch.float32
@@ -1083,15 +1084,11 @@ def run_prepare(args) -> int:
     n_rows = data_t.shape[0]
     gen = torch.Generator().manual_seed(seed + 11)
     train_start = time.time()
-    span = max(60.0, train_deadline - train_start)
 
     model.train()
     step = 0
     running = 0.0
     while step < max_steps:
-        now = time.time()
-        if step % 25 == 0 and now > train_deadline:
-            break
         idx = torch.randint(0, n_rows, (batch,), generator=gen)
         x1 = data_t[idx].long().to(dev)
         token_mask = x1 != PAD_ID
@@ -1106,7 +1103,7 @@ def run_prepare(args) -> int:
         xt, _ = sample_path(torch, t, x0, x1)
         xt = torch.where(token_mask, xt, torch.full_like(xt, PAD_ID))
 
-        progress = min(1.0, (now - train_start) / span)
+        progress = min(1.0, step / max(1, max_steps - 1))
         cosine = 0.1 + 0.9 * 0.5 * (1.0 + math.cos(math.pi * progress))
         lr = base_lr * min(1.0, (step + 1) / warmup) * cosine
         for group in opt.param_groups:
@@ -2175,7 +2172,7 @@ class Optimizer:
 
     # -- batch assembly ----------------------------------------------------
 
-    def propose(self) -> List[str]:
+    def propose(self, defer_selection: bool = False) -> List[str]:
         t_begin = time.monotonic()
         regime, elites = self.regime()
         has_core = bool(elites) and regime in ("gated", "dense") and self.vocab is not None
@@ -2390,7 +2387,10 @@ class Optimizer:
             fallback_sibling = base_source in FALLBACK_SOURCES
             offer(smi, sibling_source, fallback_sibling, 1.0, sibling=True)
 
-        selected = self.prescreen(pool)
+        # Inner-search callers can expose every valid endpoint and terminal
+        # sibling before the one campaign selector is allowed to discard any.
+        selected = (list(range(len(pool))) if defer_selection
+                    else self.prescreen(pool))
         emitted = [pool[index] for index in selected]
         selected_sources = [pool_sources[index] for index in selected]
         sources = collections.Counter(selected_sources)
@@ -2479,6 +2479,7 @@ class Optimizer:
                 == st["sibling_raw"] + st["sibling_screened"]
             ),
             "invariant_ok": bool(bucket_sum == st["raw"]),
+            "selection_deferred": bool(defer_selection),
             "prescreen_pool": int(len(pool)),
             "pool_sources": {k: int(v) for k, v in sorted(all_sources.items())},
             "sources": {k: int(v) for k, v in sorted(sources.items())},
@@ -2659,6 +2660,165 @@ class Optimizer:
 # ---------------------------------------------------------------------------
 
 
+def canonical_smiles(smiles: str) -> str:
+    mol = Chem.MolFromSmiles(smiles)
+    if mol is None:
+        return smiles
+    return Chem.MolToSmiles(mol, canonical=True, isomericSmiles=True)
+
+
+class FourRolloutGlobalPool:
+    """One live flow, four isolated construction streams, one selector."""
+
+    def __init__(self, artifact_dir: str, device: str, seed: int,
+                 initial_observations: Sequence[Dict[str, Any]],
+                 total_rounds: int):
+        self.started = time.monotonic()
+        self.seed = int(seed)
+        self.physical_round = 0
+        self.optimizer = Optimizer(artifact_dir, device, seed)
+        for entry in initial_observations:
+            self.optimizer.add_observation(
+                canonical_smiles(entry.get("canonical_smiles")
+                                 or entry["smiles"]),
+                float(entry["score"]),
+            )
+        self.optimizer.total_rounds = max(1, int(total_rounds))
+        self.total_exposed = 0
+        self.total_selected = 0
+        self.cardinality_ok = True
+        self.uniqueness_ok = True
+
+    def _snapshot_rng(self) -> Dict[str, Any]:
+        torch = self.optimizer.torch
+        numpy_state = np.random.get_state()
+        return {
+            "python_global": copy.deepcopy(random.getstate()),
+            "numpy_global": (numpy_state[0], numpy_state[1].copy(),
+                             numpy_state[2], numpy_state[3], numpy_state[4]),
+            "python_local": copy.deepcopy(self.optimizer.rng.getstate()),
+            "numpy_local": copy.deepcopy(
+                self.optimizer.np_rng.bit_generator.state
+            ),
+            "dpp_local": copy.deepcopy(
+                self.optimizer.dpp_rng.bit_generator.state
+            ),
+            "torch_cpu": (torch.get_rng_state().clone()
+                          if torch is not None else None),
+            "torch_cuda": ([state.clone() for state in
+                            torch.cuda.get_rng_state_all()]
+                           if torch is not None and torch.cuda.is_available()
+                           else []),
+        }
+
+    def _seed_rollout(self, rollout: int) -> None:
+        stream_seed = (
+            self.seed ^ ((self.physical_round + 1) * 0x9E3779B1)
+            ^ ((rollout + 1) * 0x45D9F3B)
+        ) & 0x7fffffff
+        random.seed(stream_seed)
+        np.random.seed(stream_seed & 0xffffffff)
+        self.optimizer.rng.seed(stream_seed ^ 0x51ED270B)
+        self.optimizer.np_rng.bit_generator.state = copy.deepcopy(
+            np.random.default_rng(stream_seed ^ 0x6C8E9CF5).bit_generator.state
+        )
+        self.optimizer.dpp_rng.bit_generator.state = copy.deepcopy(
+            np.random.default_rng(stream_seed ^ 0xD33F5EED).bit_generator.state
+        )
+        torch = self.optimizer.torch
+        if torch is not None:
+            torch.manual_seed(stream_seed)
+            if torch.cuda.is_available():
+                torch.cuda.manual_seed_all(stream_seed)
+
+    def _restore_rng(self, snapshot: Dict[str, Any]) -> None:
+        random.setstate(copy.deepcopy(snapshot["python_global"]))
+        state = snapshot["numpy_global"]
+        np.random.set_state((state[0], state[1].copy(), state[2],
+                             state[3], state[4]))
+        self.optimizer.rng.setstate(copy.deepcopy(snapshot["python_local"]))
+        self.optimizer.np_rng.bit_generator.state = copy.deepcopy(
+            snapshot["numpy_local"]
+        )
+        self.optimizer.dpp_rng.bit_generator.state = copy.deepcopy(
+            snapshot["dpp_local"]
+        )
+        torch = self.optimizer.torch
+        if torch is not None and snapshot["torch_cpu"] is not None:
+            torch.set_rng_state(snapshot["torch_cpu"].clone())
+            if snapshot["torch_cuda"] and torch.cuda.is_available():
+                torch.cuda.set_rng_state_all(
+                    [state.clone() for state in snapshot["torch_cuda"]]
+                )
+
+    def propose(self) -> List[str]:
+        union: List[str] = []
+        present: set = set()
+        rollout_sizes: List[int] = []
+        novel_sizes: List[int] = []
+        for rollout in range(4):
+            snapshot = self._snapshot_rng()
+            self._seed_rollout(rollout)
+            try:
+                pool = self.optimizer.propose(defer_selection=True)
+            finally:
+                self._restore_rng(snapshot)
+            rollout_sizes.append(len(pool))
+            before = len(union)
+            for raw in pool:
+                smiles = canonical_smiles(raw)
+                if smiles in present:
+                    continue
+                present.add(smiles)
+                union.append(smiles)
+            novel_sizes.append(len(union) - before)
+
+        indices = self.optimizer.prescreen(union)
+        selected = [union[index] for index in indices[:BATCH_SIZE]]
+        self.optimizer.seen.update(union)
+        self.total_exposed += len(union)
+        self.total_selected += len(selected)
+        self.cardinality_ok = bool(
+            self.cardinality_ok and len(selected) == BATCH_SIZE
+        )
+        self.uniqueness_ok = bool(
+            self.uniqueness_ok and len(selected) == len(set(selected))
+        )
+        jlog({
+            "event": "four_rollout_global_preselection",
+            "physical_batch": self.physical_round + 1,
+            "rollouts": 4,
+            "rollout_rng_isolated": True,
+            "rollout_pool_sizes": rollout_sizes,
+            "rollout_novel_sizes": novel_sizes,
+            "global_pool_size": len(union),
+            "global_selector_calls": 1,
+            "local_selector_calls": 0,
+            "selected": len(selected),
+            "cardinality_ok": self.cardinality_ok,
+            "uniqueness_ok": self.uniqueness_ok,
+        })
+        return selected
+
+    def observe(self, accepted: List[Dict[str, Any]]) -> None:
+        self.optimizer.observe(accepted)
+        self.physical_round += 1
+
+    def final_diagnostics(self) -> Dict[str, Any]:
+        return {
+            "event": "four_rollout_global_preselection_final",
+            "physical_rounds": self.physical_round,
+            "rollouts_per_round": 4,
+            "total_exposed": self.total_exposed,
+            "total_selected": self.total_selected,
+            "one_selector_per_round": True,
+            "shared_flow_model": True,
+            "cardinality_ok": self.cardinality_ok,
+            "uniqueness_ok": self.uniqueness_ok,
+            "fixed_prepare_steps": 15800,
+        }
+
+
 def run_loop(args) -> int:
     reader = sys.stdin
     line = reader.readline()
@@ -2673,22 +2833,19 @@ def run_loop(args) -> int:
     device = init.get("device", args.device) or args.device
     artifact = init.get("artifact_dir") or args.artifact_dir
 
-    opt = Optimizer(artifact, device, seed)
-    for entry in init.get("initial_observations", []):
-        smi = entry["smiles"]
-        mol = Chem.MolFromSmiles(smi)
-        if mol is not None:
-            smi = Chem.MolToSmiles(mol, canonical=True, isomericSmiles=True)
-        opt.add_observation(smi, float(entry["score"]))
     budget = int(init.get("budget_remaining", 290))
-    opt.total_rounds = max(1, math.ceil(budget / BATCH_SIZE))
-    log("run: device=%s budget=%d observations=%d flow=%s"
-        % (device, budget, len(opt.observations), opt.model is not None))
+    controller = FourRolloutGlobalPool(
+        artifact, device, seed, init.get("initial_observations", []),
+        max(1, math.ceil(budget / BATCH_SIZE)),
+    )
+    log("run: device=%s budget=%d observations=%d flow=%s rollouts=4"
+        % (device, budget, len(controller.optimizer.observations),
+           controller.optimizer.model is not None))
 
     oracle_seconds = 0.0
     while True:
         if budget > 0:
-            batch = opt.propose()
+            batch = controller.propose()
             if not batch:
                 break
             sys.stdout.write(json.dumps({"type": "suggest", "smiles": batch},
@@ -2705,15 +2862,18 @@ def run_loop(args) -> int:
             break
         kind = message.get("type")
         if kind == "stop":
-            jlog({"event": "final", "rounds": opt.round,
-                  "optimizer_seconds": round(opt.optimizer_seconds, 1),
+            jlog(controller.final_diagnostics())
+            jlog({"event": "final", "rounds": controller.physical_round,
+                  "optimizer_seconds": round(
+                      controller.optimizer.optimizer_seconds, 1
+                  ),
                   "oracle_seconds": round(oracle_seconds, 1),
-                  "wall_seconds": round(opt.elapsed(), 1),
+                  "wall_seconds": round(time.monotonic() - controller.started, 1),
                   "evaluations_used": message.get("evaluations_used"),
                   "final_best": message.get("final_best")})
             break
         if kind == "observe":
-            opt.observe(message.get("accepted", []))
+            controller.observe(message.get("accepted", []))
             budget = int(message.get("budget_remaining", 0))
         else:
             break
