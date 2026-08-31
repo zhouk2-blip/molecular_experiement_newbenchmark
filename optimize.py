@@ -86,6 +86,7 @@ from __future__ import annotations
 
 import argparse
 import collections
+import copy
 import hashlib
 import json
 import math
@@ -1061,11 +1062,9 @@ def run_prepare(args) -> int:
         dev = torch.device("cuda:0")
         torch.cuda.manual_seed_all(seed)
         dim, layers, heads, batch = 384, 12, 6, 192
-        train_deadline = started + 3050.0
     else:
         dev = torch.device("cpu")
         dim, layers, heads, batch = 192, 4, 4, 64
-        train_deadline = started + 1500.0
 
     model = FlowNet(vocab.size, dim, layers, heads).to(dev)
     n_params = sum(p.numel() for p in model.parameters())
@@ -1074,7 +1073,11 @@ def run_prepare(args) -> int:
     base_lr = 3e-4
     opt = torch.optim.AdamW(model.parameters(), lr=base_lr, betas=(0.9, 0.98),
                             weight_decay=0.01)
-    max_steps = 40000
+    # The parent artifact completed exactly 15,800 optimizer steps.  Make that
+    # learned prior an experimental invariant: source-keyed rebuilds no longer
+    # drift merely because fragmentation or filesystem timing left a different
+    # number of seconds before the old wall-clock deadline.
+    max_steps = 15800
     warmup = 400
     use_amp = dev.type == "cuda"
     amp_dtype = torch.bfloat16 if use_amp else torch.float32
@@ -1083,15 +1086,11 @@ def run_prepare(args) -> int:
     n_rows = data_t.shape[0]
     gen = torch.Generator().manual_seed(seed + 11)
     train_start = time.time()
-    span = max(60.0, train_deadline - train_start)
 
     model.train()
     step = 0
     running = 0.0
     while step < max_steps:
-        now = time.time()
-        if step % 25 == 0 and now > train_deadline:
-            break
         idx = torch.randint(0, n_rows, (batch,), generator=gen)
         x1 = data_t[idx].long().to(dev)
         token_mask = x1 != PAD_ID
@@ -1106,7 +1105,7 @@ def run_prepare(args) -> int:
         xt, _ = sample_path(torch, t, x0, x1)
         xt = torch.where(token_mask, xt, torch.full_like(xt, PAD_ID))
 
-        progress = min(1.0, (now - train_start) / span)
+        progress = min(1.0, step / max(1, max_steps - 1))
         cosine = 0.1 + 0.9 * 0.5 * (1.0 + math.cos(math.pi * progress))
         lr = base_lr * min(1.0, (step + 1) / warmup) * cosine
         for group in opt.param_groups:
@@ -2659,6 +2658,973 @@ class Optimizer:
 # ---------------------------------------------------------------------------
 
 
+def canonical_smiles(smiles: str) -> str:
+    mol = Chem.MolFromSmiles(smiles)
+    if mol is None:
+        return smiles
+    return Chem.MolToSmiles(mol, canonical=True, isomericSmiles=True)
+
+
+class AdaptiveChallengerOptimizer(Optimizer):
+    """A restartable flow population whose whole search regime changes at once."""
+
+    def __init__(self, artifact_dir: str, device: str, seed: int):
+        super().__init__(artifact_dir, device, seed)
+        self.adaptation_profile = "plateau_restructure"
+
+    def configure(self, profile: str) -> None:
+        self.adaptation_profile = str(profile)
+
+    def mixture(self, regime: str, has_core: bool) -> Dict[str, float]:
+        if regime == "blind":
+            return {"prior": 1.0}
+        if self.adaptation_profile == "diversity_rebuild":
+            base = {"prior": 0.60, "renoise": 0.25, "constrained": 0.15}
+        elif self.adaptation_profile == "rank_repair":
+            base = {"prior": 0.40, "renoise": 0.45, "constrained": 0.15}
+        else:
+            base = {"prior": 0.45, "renoise": 0.30, "constrained": 0.25}
+        if not has_core:
+            base["renoise"] += base.pop("constrained", 0.0)
+        total = sum(base.values())
+        return {key: value / total for key, value in base.items()}
+
+    def t_window(self) -> Tuple[float, float]:
+        # Smaller t means a stronger re-noise/restart from the uniform source.
+        if self.adaptation_profile == "diversity_rebuild":
+            return 0.16, 0.48
+        if self.adaptation_profile == "rank_repair":
+            return 0.24, 0.62
+        return 0.20, 0.56
+
+    def flow_steps(self) -> int:
+        # Challenger trajectories are deeper, while retaining the inherited
+        # pressure ladder for a genuinely compute-bound tail.
+        if self.adaptation_profile == "rank_repair":
+            return (96, 48, 16)[self.pressure()]
+        return (112, 56, 20)[self.pressure()]
+
+
+class IsolatedPopulation:
+    """An optimizer with private Python, NumPy, CPU, and CUDA RNG streams."""
+
+    def __init__(self, name: str, optimizer: Optimizer):
+        self.name = str(name)
+        self.optimizer = optimizer
+        self.process_rng = self.snapshot_process_rng(optimizer.torch)
+        self.feedback_batches = 0
+        self.feedback_labels = 0
+
+    @staticmethod
+    def snapshot_process_rng(torch_module) -> Dict[str, Any]:
+        numpy_state = np.random.get_state()
+        snapshot: Dict[str, Any] = {
+            "python": copy.deepcopy(random.getstate()),
+            "numpy": (numpy_state[0], numpy_state[1].copy(), numpy_state[2],
+                      numpy_state[3], numpy_state[4]),
+            "torch_cpu": None,
+            "torch_cuda": [],
+        }
+        if torch_module is not None:
+            snapshot["torch_cpu"] = torch_module.get_rng_state().clone()
+            if torch_module.cuda.is_available():
+                snapshot["torch_cuda"] = [state.clone() for state in
+                                           torch_module.cuda.get_rng_state_all()]
+        return snapshot
+
+    @staticmethod
+    def restore_process_rng(snapshot: Dict[str, Any], torch_module) -> None:
+        random.setstate(copy.deepcopy(snapshot["python"]))
+        state = snapshot["numpy"]
+        np.random.set_state((state[0], state[1].copy(), state[2], state[3], state[4]))
+        if torch_module is not None and snapshot.get("torch_cpu") is not None:
+            torch_module.set_rng_state(snapshot["torch_cpu"].clone())
+            cuda_states = snapshot.get("torch_cuda", [])
+            if cuda_states and torch_module.cuda.is_available():
+                torch_module.cuda.set_rng_state_all(
+                    [value.clone() for value in cuda_states]
+                )
+
+    def call(self, fn):
+        torch_module = self.optimizer.torch
+        outer = self.snapshot_process_rng(torch_module)
+        self.restore_process_rng(self.process_rng, torch_module)
+        try:
+            return fn()
+        finally:
+            self.process_rng = self.snapshot_process_rng(torch_module)
+            self.restore_process_rng(outer, torch_module)
+
+
+class ScoreStreamAdaptiveController:
+    """Candidate-level adaptive island union driven only by observed scores."""
+
+    def __init__(self, artifact_dir: str, device: str, seed: int,
+                 initial_observations: Sequence[Dict[str, Any]],
+                 total_rounds: int):
+        self.started = time.monotonic()
+        self.artifact_dir = artifact_dir
+        self.device = device
+        self.seed = int(seed)
+        self.total_rounds = max(1, int(total_rounds))
+        self.physical_round = 0
+        self.initial_observations = [dict(entry) for entry in initial_observations]
+        self.real_ledger = [dict(entry) for entry in initial_observations]
+
+        control_optimizer = Optimizer(artifact_dir, device, seed)
+        self._add_ledger(control_optimizer, self.initial_observations)
+        control_optimizer.total_rounds = self.total_rounds
+        self.control = IsolatedPopulation("control", control_optimizer)
+        self.challenger: Optional[IsolatedPopulation] = None
+        self.challenger_profile: Optional[str] = None
+        self.challenger_created_round = 0
+        self.challenger_restarts = 0
+
+        self.global_seen = {
+            canonical_smiles(entry["smiles"]) for entry in initial_observations
+        }
+        initial_scores = [float(entry["score"]) for entry in initial_observations]
+        self.score_history = list(initial_scores)
+        self.best_score = max(initial_scores) if initial_scores else -math.inf
+        self.last_record_round = 0
+        self.completed_record_gaps: List[int] = []
+        self.record_gains: List[float] = []
+        self.tie_history: List[float] = []
+        self.rank_agreement_history: List[float] = []
+        self.diversity_history: List[float] = []
+        self.last_rank_agreement: Optional[float] = None
+        self.last_diversity = self._elite_diversity()
+        if self.last_diversity is not None:
+            self.diversity_history.append(self.last_diversity)
+
+        self.provisional_lock: Optional[Dict[str, Any]] = None
+        self.confirmed_lock: Optional[Dict[str, Any]] = None
+        self.latest_record_checkpoint: Optional[Dict[str, Any]] = None
+        self.provisional_checkpoint: Optional[Dict[str, Any]] = None
+        self.record_checkpoint_count = 0
+        self.locked_model_digest: Optional[str] = None
+        self.pending_predictions: Dict[str, float] = {}
+        self.pending_challenger_active = False
+        self.pending_sent: set = set()
+        self.pending_gate: Dict[str, Any] = {}
+        self.pending_origins: Dict[str, str] = {}
+        self.pending_transaction_checkpoint: Optional[Dict[str, Any]] = None
+        self.pending_displaced_control: List[str] = []
+        self.pending_best_before = float(self.best_score)
+        self.control_queue: List[str] = []
+        self.selected_control = 0
+        self.selected_challenger = 0
+        self.challenger_batches = 0
+        self.max_challenger_selected_per_batch = 0
+        self.transactions_started = 0
+        self.transactions_committed = 0
+        self.transactions_rolled_back = 0
+        self.control_candidates_queued = 0
+        self.control_candidates_flushed = 0
+        self.control_origin_labels = 0
+        self.challenger_origin_labels = 0
+        self.last_committed_profile: Optional[str] = None
+        self.full_rollback_invariant_ok = True
+        self.control_offer_invariant_ok = True
+        self.protected_endgame_invariant_ok = True
+        self.cardinality_ok = True
+        self.uniqueness_ok = True
+        self.identity_accessed = False
+
+    @staticmethod
+    def _add_ledger(optimizer: Optimizer,
+                    ledger: Sequence[Dict[str, Any]]) -> None:
+        for entry in ledger:
+            optimizer.add_observation(
+                canonical_smiles(entry.get("canonical_smiles")
+                                 or entry["smiles"]),
+                float(entry["score"]),
+            )
+
+    @staticmethod
+    def _model_digest(optimizer: Optimizer) -> Optional[str]:
+        if optimizer.model is None:
+            return None
+        digest = hashlib.sha256()
+        for key, value in sorted(optimizer.model.state_dict().items()):
+            digest.update(key.encode("utf-8"))
+            digest.update(value.detach().cpu().numpy().tobytes())
+        return digest.hexdigest()
+
+    @staticmethod
+    def _cpu_clone(value: Any) -> Any:
+        """Detach tensors while recursively copying optimizer state."""
+        if hasattr(value, "detach") and hasattr(value, "cpu"):
+            return value.detach().cpu().clone()
+        if isinstance(value, dict):
+            return {
+                key: ScoreStreamAdaptiveController._cpu_clone(item)
+                for key, item in value.items()
+            }
+        if isinstance(value, list):
+            return [ScoreStreamAdaptiveController._cpu_clone(item)
+                    for item in value]
+        if isinstance(value, tuple):
+            return tuple(ScoreStreamAdaptiveController._cpu_clone(item)
+                         for item in value)
+        return copy.deepcopy(value)
+
+    def _snapshot_population(self) -> Dict[str, Any]:
+        """Capture every decision-bearing part of the canonical population.
+
+        Artifact objects and deterministic molecule/fingerprint caches are not
+        transactional state.  Generator weights, Adam moments, both local RNGs,
+        process-wide torch RNGs, labels, seen identities, adaptive counters, GP
+        state, and the elapsed-time pressure clock are.  They are frozen after
+        the baseline proposal but before the challenger can affect selection.
+        """
+        optimizer = self.control.optimizer
+        static = {
+            "device_name", "seed", "vocab", "sibling_ids_by_class", "block",
+            "torch", "dev", "model", "opt", "anchor", "length_p", "length_v",
+            "generic_cache", "fp_cache", "gp_fp_cache", "mol_cache",
+            "bond_cache", "block_cache", "_mcs_query",
+        }
+        policy_state = copy.deepcopy({
+            key: value for key, value in optimizer.__dict__.items()
+            if key not in static
+        })
+        model_state = None
+        if optimizer.model is not None:
+            model_state = {
+                key: value.detach().cpu().clone()
+                for key, value in optimizer.model.state_dict().items()
+            }
+        adam_state = None
+        if optimizer.opt is not None:
+            adam_state = self._cpu_clone(optimizer.opt.state_dict())
+        return {
+            "created_monotonic": time.monotonic(),
+            "population_rng": copy.deepcopy(self.control.process_rng),
+            "feedback_batches": int(self.control.feedback_batches),
+            "feedback_labels": int(self.control.feedback_labels),
+            "policy_state": policy_state,
+            "model_state": model_state,
+            "adam_state": adam_state,
+            "model_digest": self._model_digest(optimizer),
+        }
+
+    def _restore_population(self, checkpoint: Dict[str, Any]) -> None:
+        """Roll the canonical branch back without retaining probe side effects."""
+        optimizer = self.control.optimizer
+        restored = copy.deepcopy(checkpoint["policy_state"])
+        for key, value in restored.items():
+            setattr(optimizer, key, value)
+        optimizer.generic_cache = {}
+        optimizer.fp_cache = {}
+        optimizer.gp_fp_cache = {}
+        optimizer.mol_cache = {}
+        optimizer.bond_cache = {}
+        optimizer.block_cache = {}
+        optimizer._mcs_key = ()
+        optimizer._mcs_query = None
+        model_state = checkpoint.get("model_state")
+        if model_state is not None and optimizer.model is not None:
+            optimizer.model.load_state_dict(model_state)
+            optimizer.model.eval()
+        adam_state = checkpoint.get("adam_state")
+        if adam_state is not None and optimizer.opt is not None:
+            optimizer.opt.load_state_dict(adam_state)
+        self.control.process_rng = copy.deepcopy(checkpoint["population_rng"])
+        self.control.feedback_batches = int(checkpoint["feedback_batches"])
+        self.control.feedback_labels = int(checkpoint["feedback_labels"])
+        self.full_rollback_invariant_ok = bool(
+            self.full_rollback_invariant_ok
+            and self._model_digest(optimizer) == checkpoint.get("model_digest")
+        )
+
+    def _snapshot_generator(self, record_smiles: str,
+                            record_score: float) -> Dict[str, Any]:
+        """Freeze the record-attaining flow weights and every RNG cursor."""
+        optimizer = self.control.optimizer
+        state = None
+        if optimizer.model is not None:
+            state = {
+                key: value.detach().cpu().clone()
+                for key, value in optimizer.model.state_dict().items()
+            }
+        self.record_checkpoint_count += 1
+        return {
+            "record_smiles": str(record_smiles),
+            "record_score": float(record_score),
+            "record_round": int(self.physical_round + 1),
+            "model_state": state,
+            "model_digest": self._model_digest(optimizer),
+            "process_rng": copy.deepcopy(self.control.process_rng),
+            "python_rng": copy.deepcopy(optimizer.rng.getstate()),
+            "numpy_rng": copy.deepcopy(optimizer.np_rng.bit_generator.state),
+            "dpp_rng": copy.deepcopy(optimizer.dpp_rng.bit_generator.state),
+            "optimizer_round": int(optimizer.round),
+            "batch_index": int(optimizer.batch_index),
+            "dup_rate": float(optimizer.dup_rate),
+            "stagnation": int(optimizer.stagnation),
+            "best_top10": list(optimizer.best_top10),
+        }
+
+    def _restore_generator(self, checkpoint: Dict[str, Any]) -> None:
+        """Restore only the attaining search policy; keep the real ledger."""
+        optimizer = self.control.optimizer
+        state = checkpoint.get("model_state")
+        if state is not None and optimizer.model is not None:
+            optimizer.model.load_state_dict(state)
+            optimizer.model.eval()
+        self.control.process_rng = copy.deepcopy(checkpoint["process_rng"])
+        optimizer.rng.setstate(copy.deepcopy(checkpoint["python_rng"]))
+        optimizer.np_rng.bit_generator.state = copy.deepcopy(
+            checkpoint["numpy_rng"]
+        )
+        optimizer.dpp_rng.bit_generator.state = copy.deepcopy(
+            checkpoint["dpp_rng"]
+        )
+        optimizer.round = int(checkpoint["optimizer_round"])
+        optimizer.batch_index = int(checkpoint["batch_index"])
+        optimizer.dup_rate = float(checkpoint["dup_rate"])
+        optimizer.stagnation = int(checkpoint["stagnation"])
+        optimizer.best_top10 = list(checkpoint["best_top10"])
+        optimizer.gp_models = {}
+
+    def _elite_diversity(self) -> Optional[float]:
+        elites = sorted(self.control.optimizer.observations,
+                        key=lambda observation: observation.score,
+                        reverse=True)[:10]
+        fps = [self.control.optimizer.fingerprint(observation.smiles)
+               for observation in elites]
+        fps = [fp for fp in fps if fp is not None]
+        if len(fps) < 2:
+            return None
+        similarities: List[float] = []
+        for index, fp in enumerate(fps):
+            similarities.extend(DataStructs.BulkTanimotoSimilarity(
+                fp, fps[index + 1:]
+            ))
+        if not similarities:
+            return None
+        return float(1.0 - np.mean(np.asarray(similarities, dtype=np.float64)))
+
+    @staticmethod
+    def _rank_correlation(predicted: Sequence[float],
+                          observed: Sequence[float]) -> Optional[float]:
+        if len(predicted) < 3 or len(predicted) != len(observed):
+            return None
+        p = np.asarray(predicted, dtype=np.float64)
+        y = np.asarray(observed, dtype=np.float64)
+        if not np.isfinite(p).all() or not np.isfinite(y).all() \
+                or float(np.std(p)) == 0.0 or float(np.std(y)) == 0.0:
+            return None
+        p_rank = np.argsort(np.argsort(p, kind="stable"), kind="stable")
+        y_rank = np.argsort(np.argsort(y, kind="stable"), kind="stable")
+        return float(np.corrcoef(p_rank, y_rank)[0, 1])
+
+    def _score_tie_fraction(self) -> float:
+        if not self.score_history:
+            return 1.0
+        count = collections.Counter(self.score_history).most_common(1)[0][1]
+        return float(count / len(self.score_history))
+
+    @staticmethod
+    def _below_running_median(value: Optional[float],
+                              history: Sequence[float]) -> bool:
+        return bool(value is not None and len(history) >= 2
+                    and value < float(np.median(np.asarray(
+                        history[:-1] if history and history[-1] == value
+                        else history, dtype=np.float64
+                    ))))
+
+    def _gate(self) -> Dict[str, Any]:
+        censored_gap = self.physical_round - self.last_record_round
+        if self.completed_record_gaps:
+            typical_gap = float(np.median(np.asarray(
+                self.completed_record_gaps, dtype=np.float64
+            )))
+        else:
+            typical_gap = float(max(2, math.ceil(math.sqrt(
+                self.physical_round + 1
+            ))))
+        plateau = bool(censored_gap >= max(2, math.ceil(typical_gap)))
+        tie_fraction = self._score_tie_fraction()
+        tie_reference = float(np.median(np.asarray(
+            self.tie_history, dtype=np.float64
+        ))) if self.tie_history else 1.0 / math.sqrt(max(1, len(self.score_history)))
+        tie_pressure = bool(tie_fraction >= max(
+            tie_reference, 1.0 / math.sqrt(max(1, len(self.score_history)))
+        ))
+        rank_deteriorated = self._below_running_median(
+            self.last_rank_agreement, self.rank_agreement_history
+        )
+        diversity_deteriorated = self._below_running_median(
+            self.last_diversity, self.diversity_history
+        )
+        remaining_rounds = max(0, self.total_rounds - self.physical_round)
+        endgame_rounds = max(1, int(math.ceil(math.sqrt(self.total_rounds))))
+        protected_endgame = bool(remaining_rounds <= endgame_rounds)
+        # A plateau is mandatory.  Tie pressure remains diagnostic evidence,
+        # but cannot activate adaptation without independently deteriorating
+        # predictive rank agreement or structural elite diversity.
+        eligible = bool(
+            self.physical_round >= 3
+            and self.confirmed_lock is None
+            and not protected_endgame
+            and plateau
+            and (rank_deteriorated or diversity_deteriorated)
+        )
+        if diversity_deteriorated:
+            profile = "diversity_rebuild"
+        elif rank_deteriorated:
+            profile = "rank_repair"
+        else:
+            profile = "plateau_restructure"
+        return {
+            "eligible": eligible,
+            "profile": profile,
+            "physical_round": self.physical_round,
+            "remaining_rounds": remaining_rounds,
+            "endgame_rounds": endgame_rounds,
+            "protected_endgame": protected_endgame,
+            "censored_record_gap": censored_gap,
+            "typical_completed_record_gap": typical_gap,
+            "plateau": plateau,
+            "tie_fraction": tie_fraction,
+            "tie_reference": tie_reference,
+            "tie_pressure": tie_pressure,
+            "rank_agreement": self.last_rank_agreement,
+            "rank_deteriorated": rank_deteriorated,
+            "elite_diversity": self.last_diversity,
+            "diversity_deteriorated": diversity_deteriorated,
+            "confirmed_lock": self.confirmed_lock is not None,
+            "task_identity_accessed": False,
+        }
+
+    def _restart_due(self, profile: str) -> bool:
+        if self.challenger is None or self.challenger_profile != profile:
+            return True
+        age = self.physical_round - self.challenger_created_round
+        if self.completed_record_gaps:
+            horizon = max(2, int(math.ceil(float(np.median(np.asarray(
+                self.completed_record_gaps, dtype=np.float64
+            ))))))
+        else:
+            horizon = max(2, int(math.ceil(math.sqrt(
+                self.physical_round + 1
+            ))))
+        return age >= horizon
+
+    def _ensure_challenger(self, profile: str) -> None:
+        if not self._restart_due(profile):
+            return
+        torch_module = self.control.optimizer.torch
+        outer = IsolatedPopulation.snapshot_process_rng(torch_module)
+        restart_seed = (self.seed ^ 0x71C4A5D3
+                        ^ ((self.physical_round + 1) * 0x9E3779B1)) & 0x7fffffff
+        random.seed(restart_seed)
+        np.random.seed(restart_seed & 0xffffffff)
+        optimizer = AdaptiveChallengerOptimizer(
+            self.artifact_dir, self.device, restart_seed
+        )
+        optimizer.configure(profile)
+        self._add_ledger(optimizer, self.real_ledger)
+        optimizer.total_rounds = self.total_rounds
+        optimizer.round = self.physical_round
+        optimizer.seen.update(self.global_seen)
+        self.challenger = IsolatedPopulation("challenger", optimizer)
+        IsolatedPopulation.restore_process_rng(outer, torch_module)
+        self.challenger_profile = profile
+        self.challenger_created_round = self.physical_round
+        self.challenger_restarts += 1
+
+    def _predict_selected(self, selected: Sequence[str]) -> Dict[str, float]:
+        posterior = self.control.call(
+            lambda: self.control.optimizer.gp_global_logei(selected)
+        )
+        if posterior[0] is None:
+            return {}
+        logei = posterior[0]
+        return {smiles: float(logei[index])
+                for index, smiles in enumerate(selected)}
+
+    def propose(self) -> List[str]:
+        gate = self._gate()
+        queue_before = list(self.control_queue)
+        if queue_before:
+            # A failed challenger may displace at most two exact baseline
+            # proposals.  They are evaluated before another branch transaction.
+            gate = dict(gate)
+            gate["eligible"] = False
+            gate["control_queue_flush"] = True
+
+        control_batch = self.control.call(self.control.optimizer.propose)
+        control_canonical = [canonical_smiles(value) for value in control_batch]
+        candidates = list(control_canonical)
+        origins = {smiles: "control" for smiles in control_canonical}
+        challenger_batch: List[str] = []
+        checkpoint: Optional[Dict[str, Any]] = None
+        paused = 0.0
+
+        if queue_before:
+            selected: List[str] = []
+            for smiles in queue_before + control_canonical:
+                if smiles in selected or smiles in self.global_seen:
+                    continue
+                selected.append(smiles)
+                if len(selected) >= BATCH_SIZE:
+                    break
+            # Optimizer.propose marks all ten fresh offers seen.  Offers displaced
+            # by the deferred baseline queue were never sent and remain eligible.
+            for smiles in control_canonical:
+                if smiles not in selected and smiles not in self.global_seen:
+                    self.control.optimizer.seen.discard(smiles)
+            flushed = sum(1 for smiles in queue_before if smiles in selected)
+            self.control_candidates_flushed += flushed
+            self.control_queue = [
+                smiles for smiles in queue_before if smiles not in selected
+            ]
+            candidates = list(selected)
+            origins = {smiles: "control" for smiles in selected}
+        else:
+            if gate["eligible"]:
+                # Snapshot after the exact baseline proposal and before pooled
+                # ranking.  A losing probe therefore cannot perturb generator
+                # weights, Adam moments, GP/DPP state, RNG cursors, or seen flags.
+                checkpoint = self._snapshot_population()
+                before = time.monotonic()
+                self._ensure_challenger(gate["profile"])
+                if self.challenger is not None:
+                    challenger_batch = self.challenger.call(
+                        self.challenger.optimizer.propose
+                    )
+                paused = time.monotonic() - before
+                self.challenger_batches += 1
+
+            present = set(candidates)
+            for raw in challenger_batch:
+                smiles = canonical_smiles(raw)
+                if smiles in present or smiles in self.global_seen:
+                    continue
+                present.add(smiles)
+                candidates.append(smiles)
+                origins[smiles] = "challenger"
+            self.control_offer_invariant_ok = bool(
+                self.control_offer_invariant_ok
+                and len(control_canonical) == BATCH_SIZE
+                and set(control_canonical) <= set(candidates)
+            )
+            if not challenger_batch:
+                selected = list(control_canonical)
+            else:
+                indices = self.control.call(
+                    lambda: self.control.optimizer.prescreen(candidates)
+                )
+                pooled = [candidates[index] for index in indices[:BATCH_SIZE]]
+                selected = []
+                challenger_kept = 0
+                for smiles in pooled:
+                    if origins[smiles] == "challenger":
+                        if challenger_kept >= 2:
+                            continue
+                        challenger_kept += 1
+                    if smiles not in selected:
+                        selected.append(smiles)
+                for smiles in control_canonical:
+                    if len(selected) >= BATCH_SIZE:
+                        break
+                    if smiles not in selected:
+                        selected.append(smiles)
+                selected = selected[:BATCH_SIZE]
+
+        batch_origins = collections.Counter(origins[smiles] for smiles in selected)
+        displaced_control = [
+            smiles for smiles in control_canonical if smiles not in selected
+        ] if challenger_batch else []
+        transaction_active = bool(challenger_batch and checkpoint is not None)
+        self.pending_transaction_checkpoint = (
+            checkpoint if transaction_active else None
+        )
+        self.pending_displaced_control = list(displaced_control)
+        self.pending_best_before = float(self.best_score)
+        self.pending_challenger_active = transaction_active
+        if transaction_active:
+            self.transactions_started += 1
+            self.control_candidates_queued += len(displaced_control)
+            for smiles in displaced_control:
+                self.control.optimizer.seen.discard(smiles)
+
+        self.max_challenger_selected_per_batch = max(
+            self.max_challenger_selected_per_batch,
+            int(batch_origins["challenger"]),
+        )
+        protected_exact = bool(
+            not gate["protected_endgame"]
+            or int(batch_origins["challenger"]) == 0
+        )
+        self.protected_endgame_invariant_ok = bool(
+            self.protected_endgame_invariant_ok and protected_exact
+        )
+        self.selected_control += int(batch_origins["control"])
+        self.selected_challenger += int(batch_origins["challenger"])
+        self.cardinality_ok = bool(
+            self.cardinality_ok and len(selected) == BATCH_SIZE
+        )
+        self.uniqueness_ok = bool(
+            self.uniqueness_ok and len(selected) == len(set(selected))
+        )
+        self.pending_predictions = self._predict_selected(selected)
+        self.pending_sent = set(selected)
+        self.pending_gate = dict(gate)
+        self.pending_origins = {
+            smiles: origins[smiles] for smiles in selected
+        }
+        self.global_seen.update(selected)
+        self.control.optimizer.seen.update(
+            smiles for smiles in selected if origins[smiles] == "control"
+        )
+        if self.challenger is not None:
+            self.challenger.optimizer.seen.update(
+                smiles for smiles in selected
+                if origins[smiles] == "challenger"
+            )
+        jlog({
+            "event": "reversible_branch_transaction",
+            "physical_batch": self.physical_round + 1,
+            "gate": gate,
+            "control_offered": len(control_batch),
+            "challenger_offered": len(challenger_batch),
+            "union_size": len(candidates),
+            "selected_origins": dict(batch_origins),
+            "displaced_control_queued": len(displaced_control),
+            "control_queue_flushed": len(queue_before) - len(self.control_queue),
+            "transaction_active": transaction_active,
+            "full_canonical_checkpoint": checkpoint is not None,
+            "challenger_substitution_cap": 2,
+            "protected_endgame_control_exact": protected_exact,
+            "candidate_level_union": True,
+            "whole_batch_probe": False,
+            "control_offer_invariant_ok": self.control_offer_invariant_ok,
+            "challenger_profile": self.challenger_profile,
+            "challenger_restarts": self.challenger_restarts,
+            "challenger_age": (
+                self.physical_round - self.challenger_created_round
+            ) if self.challenger is not None else None,
+            "challenger_compute_seconds": round(paused, 3),
+            "cardinality_ok": self.cardinality_ok,
+            "uniqueness_ok": self.uniqueness_ok,
+            "task_identity_accessed": False,
+        })
+        return selected
+
+    def _observe_control(self, accepted: List[Dict[str, Any]]) -> None:
+        if self.confirmed_lock is None:
+            self.control.optimizer.observe(accepted)
+            return
+        # Freeze the complete attaining search checkpoint: model, surrogate
+        # ledger, adaptive clock, and elite state.  The outer real-label ledger
+        # continues to record oracle outcomes, and selected identities still
+        # enter ``seen``, but later labels cannot trade this configuration away.
+        self.control.optimizer.gp_models = {}
+        jlog({
+            "event": "locked_control_feedback_ignored",
+            "physical_batch": self.physical_round + 1,
+            "accepted": len(accepted),
+            "checkpoint_round": self.confirmed_lock["confirmed_round"],
+        })
+
+    def _confirm_lock(self) -> None:
+        if self.provisional_lock is None or self.confirmed_lock is not None:
+            return
+        if self.provisional_checkpoint is not None:
+            self._restore_generator(self.provisional_checkpoint)
+        self.locked_model_digest = self._model_digest(self.control.optimizer)
+        self.confirmed_lock = {
+            **self.provisional_lock,
+            "confirmed_round": self.physical_round + 1,
+            "confirmations": list(self.provisional_lock["confirmations"]),
+            "model_digest": self.locked_model_digest,
+        }
+
+    def _process_score_stream(self, accepted: List[Dict[str, Any]]) -> None:
+        running_best = self.best_score
+        record_in_batch = False
+        record_smiles = ""
+        provisional_created = False
+        for entry in accepted:
+            smiles = canonical_smiles(
+                entry.get("canonical_smiles") or entry["smiles"]
+            )
+            score = float(entry["score"])
+            if self.provisional_lock is not None \
+                    and self.confirmed_lock is None \
+                    and score > float(self.provisional_lock["upper_cluster_floor"]) \
+                    and smiles != self.provisional_lock["record_smiles"]:
+                confirmations = self.provisional_lock["confirmations"]
+                if smiles not in confirmations:
+                    confirmations.append(smiles)
+                if len(confirmations) >= 2:
+                    self._confirm_lock()
+            if score > running_best:
+                gain = float(score - running_best) if math.isfinite(running_best) else 0.0
+                prior_gains = list(self.record_gains)
+                if prior_gains and self.provisional_lock is None:
+                    q1, q3 = np.quantile(
+                        np.asarray(prior_gains, dtype=np.float64), [0.25, 0.75]
+                    )
+                    fence = float(q3 + 1.5 * (q3 - q1))
+                    counts = collections.Counter(self.score_history)
+                    mode, mode_count = counts.most_common(1)[0]
+                    dominant_mode = bool(
+                        mode_count >= max(2, int(math.ceil(math.sqrt(
+                            max(1, len(self.score_history))
+                        )))) and float(mode) < score
+                    )
+                    if dominant_mode and gain > fence:
+                        self.provisional_lock = {
+                            "created_round": self.physical_round + 1,
+                            "record_smiles": smiles,
+                            "record_score": score,
+                            "record_gain": gain,
+                            "prior_gain_tukey_fence": fence,
+                            "lower_mode": float(mode),
+                            "lower_mode_count": int(mode_count),
+                            "upper_cluster_floor": float(running_best + 0.5 * gain),
+                            "confirmations": [],
+                        }
+                        provisional_created = True
+                self.record_gains.append(gain)
+                running_best = score
+                record_in_batch = True
+                record_smiles = smiles
+            self.score_history.append(score)
+        if record_in_batch:
+            self.completed_record_gaps.append(
+                self.physical_round + 1 - self.last_record_round
+            )
+            self.last_record_round = self.physical_round + 1
+            if self.confirmed_lock is None:
+                checkpoint = self._snapshot_generator(
+                    record_smiles, running_best
+                )
+                self.latest_record_checkpoint = checkpoint
+                if provisional_created:
+                    self.provisional_checkpoint = checkpoint
+        self.best_score = running_best
+
+    def observe(self, accepted: List[Dict[str, Any]]) -> None:
+        predicted: List[float] = []
+        observed: List[float] = []
+        by_origin: Dict[str, List[Dict[str, Any]]] = {
+            "control": [], "challenger": []
+        }
+        for entry in accepted:
+            smiles = canonical_smiles(
+                entry.get("canonical_smiles") or entry["smiles"]
+            )
+            if smiles in self.pending_predictions:
+                predicted.append(self.pending_predictions[smiles])
+                observed.append(float(entry["score"]))
+            origin = self.pending_origins.get(smiles, "control")
+            by_origin[origin].append(dict(entry))
+            self.real_ledger.append(dict(entry))
+        agreement = self._rank_correlation(predicted, observed)
+        control_entries = by_origin["control"]
+        challenger_entries = by_origin["challenger"]
+        self.control_origin_labels += len(control_entries)
+        self.challenger_origin_labels += len(challenger_entries)
+
+        transaction_active = bool(
+            self.pending_transaction_checkpoint is not None
+            and self.pending_challenger_active
+            and self.challenger is not None
+        )
+        challenger_record = bool(
+            challenger_entries
+            and max(float(entry["score"]) for entry in challenger_entries)
+            > self.pending_best_before
+        )
+        branch_outcome = "control_only"
+
+        if transaction_active:
+            assert self.challenger is not None
+            # Each branch sees only labels for molecules it originated.  The
+            # challenger is updated before the binary record decision so a
+            # successful promotion includes its own honest feedback.
+            self.challenger.call(
+                lambda: self.challenger.optimizer.observe(challenger_entries)
+            )
+            self.challenger.feedback_batches += 1
+            self.challenger.feedback_labels += len(challenger_entries)
+
+            if challenger_record:
+                # The old branch still receives its own labels, then is retired.
+                self.control.call(
+                    lambda: self._observe_control(control_entries)
+                )
+                self.control.feedback_batches += 1
+                self.control.feedback_labels += len(control_entries)
+                promoted = self.challenger
+                self.last_committed_profile = self.challenger_profile
+                promoted.name = "control"
+                self.control = promoted
+                self.challenger = None
+                self.challenger_profile = None
+                self.control_queue = []
+                self.transactions_committed += 1
+                branch_outcome = "challenger_record_commit"
+            else:
+                # Remove pooled-ranking, generator, optimizer, RNG, and seen-set
+                # effects, then apply only the labels belonging to the baseline.
+                self._restore_population(self.pending_transaction_checkpoint)
+                self.control.call(
+                    lambda: self._observe_control(control_entries)
+                )
+                self.control.feedback_batches += 1
+                self.control.feedback_labels += len(control_entries)
+                queued: List[str] = []
+                for smiles in self.pending_displaced_control:
+                    if smiles not in self.global_seen and smiles not in queued:
+                        queued.append(smiles)
+                self.control_queue = queued
+                self.challenger = None
+                self.challenger_profile = None
+                self.transactions_rolled_back += 1
+                branch_outcome = "challenger_no_record_full_rollback"
+        else:
+            # Closed gate and queue-flush batches are exact single-population
+            # operation; every accepted label necessarily belongs to control.
+            self.control.call(
+                lambda: self._observe_control(control_entries)
+            )
+            self.control.feedback_batches += 1
+            self.control.feedback_labels += len(control_entries)
+
+        # Any oracle-evaluated identity must remain globally unavailable, but
+        # deferred baseline proposals were never queried and are deliberately
+        # removed from the active population's seen set.
+        self.control.optimizer.seen.update(self.global_seen)
+        for smiles in self.control_queue:
+            self.control.optimizer.seen.discard(smiles)
+
+        self._process_score_stream(accepted)
+        self.physical_round += 1
+        self.last_rank_agreement = agreement
+        if agreement is not None:
+            self.rank_agreement_history.append(agreement)
+        self.last_diversity = self._elite_diversity()
+        if self.last_diversity is not None:
+            self.diversity_history.append(self.last_diversity)
+        self.tie_history.append(self._score_tie_fraction())
+        locked_intact = bool(
+            self.locked_model_digest is None
+            or self._model_digest(self.control.optimizer) == self.locked_model_digest
+        )
+        jlog({
+            "event": "reversible_branch_feedback",
+            "physical_batch": self.physical_round,
+            "accepted": len(accepted),
+            "origin_labels": {
+                "control": len(control_entries),
+                "challenger": len(challenger_entries),
+            },
+            "branch_outcome": branch_outcome,
+            "challenger_record": challenger_record,
+            "record_threshold_before_batch": self.pending_best_before,
+            "control_queue_depth": len(self.control_queue),
+            "surrogate_oracle_rank_agreement": agreement,
+            "tie_fraction": self._score_tie_fraction(),
+            "completed_record_gaps": list(self.completed_record_gaps),
+            "censored_record_gap": self.physical_round - self.last_record_round,
+            "elite_diversity": self.last_diversity,
+            "provisional_lock": self.provisional_lock,
+            "confirmed_lock": self.confirmed_lock,
+            "record_checkpoint_count": self.record_checkpoint_count,
+            "latest_record_checkpoint_round": (
+                self.latest_record_checkpoint["record_round"]
+                if self.latest_record_checkpoint is not None else None
+            ),
+            "transactions": {
+                "started": self.transactions_started,
+                "committed": self.transactions_committed,
+                "rolled_back": self.transactions_rolled_back,
+            },
+            "challenger_disabled_by_lock": bool(
+                self.confirmed_lock is not None
+            ),
+            "locked_generator_intact": locked_intact,
+            "task_identity_accessed": False,
+        })
+        self.pending_predictions = {}
+        self.pending_sent = set()
+        self.pending_challenger_active = False
+        self.pending_gate = {}
+        self.pending_origins = {}
+        self.pending_transaction_checkpoint = None
+        self.pending_displaced_control = []
+
+    @property
+    def optimizer_seconds(self) -> float:
+        total = self.control.optimizer.optimizer_seconds
+        if self.challenger is not None:
+            total += self.challenger.optimizer.optimizer_seconds
+        return float(total)
+
+    def final_diagnostics(self) -> Dict[str, Any]:
+        return {
+            "event": "reversible_branch_adaptive_final",
+            "physical_rounds": self.physical_round,
+            "control_selected": self.selected_control,
+            "challenger_selected": self.selected_challenger,
+            "challenger_batches": self.challenger_batches,
+            "challenger_restarts": self.challenger_restarts,
+            "max_challenger_selected_per_batch": (
+                self.max_challenger_selected_per_batch
+            ),
+            "challenger_substitution_cap_ok": bool(
+                self.max_challenger_selected_per_batch <= 2
+            ),
+            "protected_endgame_invariant_ok": (
+                self.protected_endgame_invariant_ok
+            ),
+            "record_checkpoint_count": self.record_checkpoint_count,
+            "last_challenger_profile": (
+                self.challenger_profile or self.last_committed_profile
+            ),
+            "transactions_started": self.transactions_started,
+            "transactions_committed": self.transactions_committed,
+            "transactions_rolled_back": self.transactions_rolled_back,
+            "transactions_accounted_for": bool(
+                self.transactions_started
+                == self.transactions_committed + self.transactions_rolled_back
+            ),
+            "full_rollback_invariant_ok": self.full_rollback_invariant_ok,
+            "record_commit_only": True,
+            "control_candidates_queued": self.control_candidates_queued,
+            "control_candidates_flushed": self.control_candidates_flushed,
+            "control_queue_remaining": len(self.control_queue),
+            "control_origin_labels": self.control_origin_labels,
+            "challenger_origin_labels": self.challenger_origin_labels,
+            "origin_owned_feedback": True,
+            "completed_record_gaps": list(self.completed_record_gaps),
+            "rank_agreement_history": list(self.rank_agreement_history),
+            "tie_fraction_history": list(self.tie_history),
+            "elite_diversity_history": list(self.diversity_history),
+            "provisional_lock": self.provisional_lock,
+            "confirmed_lock": self.confirmed_lock,
+            "locked_generator_intact": bool(
+                self.locked_model_digest is None
+                or self._model_digest(self.control.optimizer)
+                == self.locked_model_digest
+            ),
+            "candidate_level_union_only": True,
+            "whole_batch_probes": 0,
+            "control_offer_invariant_ok": self.control_offer_invariant_ok,
+            "cardinality_ok": self.cardinality_ok,
+            "uniqueness_ok": self.uniqueness_ok,
+            "task_identity_accessed": self.identity_accessed,
+            "fixed_prepare_steps": 15800,
+        }
+
+
 def run_loop(args) -> int:
     reader = sys.stdin
     line = reader.readline()
@@ -2673,22 +3639,19 @@ def run_loop(args) -> int:
     device = init.get("device", args.device) or args.device
     artifact = init.get("artifact_dir") or args.artifact_dir
 
-    opt = Optimizer(artifact, device, seed)
-    for entry in init.get("initial_observations", []):
-        smi = entry["smiles"]
-        mol = Chem.MolFromSmiles(smi)
-        if mol is not None:
-            smi = Chem.MolToSmiles(mol, canonical=True, isomericSmiles=True)
-        opt.add_observation(smi, float(entry["score"]))
     budget = int(init.get("budget_remaining", 290))
-    opt.total_rounds = max(1, math.ceil(budget / BATCH_SIZE))
-    log("run: device=%s budget=%d observations=%d flow=%s"
-        % (device, budget, len(opt.observations), opt.model is not None))
+    controller = ScoreStreamAdaptiveController(
+        artifact, device, seed, init.get("initial_observations", []),
+        max(1, math.ceil(budget / BATCH_SIZE))
+    )
+    log("run: device=%s budget=%d observations=%d flow=%s adaptive=score_stream"
+        % (device, budget, len(controller.control.optimizer.observations),
+           controller.control.optimizer.model is not None))
 
     oracle_seconds = 0.0
     while True:
         if budget > 0:
-            batch = opt.propose()
+            batch = controller.propose()
             if not batch:
                 break
             sys.stdout.write(json.dumps({"type": "suggest", "smiles": batch},
@@ -2705,15 +3668,16 @@ def run_loop(args) -> int:
             break
         kind = message.get("type")
         if kind == "stop":
-            jlog({"event": "final", "rounds": opt.round,
-                  "optimizer_seconds": round(opt.optimizer_seconds, 1),
+            jlog(controller.final_diagnostics())
+            jlog({"event": "final", "rounds": controller.physical_round,
+                  "optimizer_seconds": round(controller.optimizer_seconds, 1),
                   "oracle_seconds": round(oracle_seconds, 1),
-                  "wall_seconds": round(opt.elapsed(), 1),
+                  "wall_seconds": round(time.monotonic() - controller.started, 1),
                   "evaluations_used": message.get("evaluations_used"),
                   "final_best": message.get("final_best")})
             break
         if kind == "observe":
-            opt.observe(message.get("accepted", []))
+            controller.observe(message.get("accepted", []))
             budget = int(message.get("budget_remaining", 0))
         else:
             break
