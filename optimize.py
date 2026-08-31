@@ -15,6 +15,15 @@ Method (InVirtuoGen family, arXiv:2509.26405 / github.com/invirtuolabs/InVirtuoG
   the ``x_1`` prediction at *every* position with the reference weighting
   ``1 / (1 - t^2)``.  Consequently every already-placed token stays revisable at
   sampling time -- the model refines rather than completes.
+* Coupling .......... the same transformer body has an inverse source head,
+  jointly trained with data/source cycle losses.  It amortized-inverts every
+  scored SAFE sequence to a deterministic discrete source code whose aggregate
+  marginal is balanced toward uniform.  The code is stored when the observation
+  enters the run and remains paired to that sequence during all later rank
+  updates.  Proposal paths edit whole fragment spans in elite codes with
+  uniform-preserving categorical bijections before the inherited partial
+  re-noising/refinement path, so feedback accumulates in reusable generator
+  coordinates instead of being attached to unrelated fresh noise.
 * Sampler ........... the discrete-flow update of the reference implementation,
   ``p(x_{t+h}^i) = d_{x_t^i} + h / (1 - t) * (p_{1|t}(. | x_t) - d_{x_t^i})``,
   applied to *all* positions simultaneously with Gumbel noise damped by
@@ -140,6 +149,11 @@ GP_JITTER = 1e-6
 GP_FINGERPRINTS = ("ecfp", "fcfp", "rdk", "atom_pair", "torsion", "maccs")
 GP_CREDIBLE_PI = 0.05           # upper 95% credible bound reaches the incumbent
 DPP_EIGEN_TOL = 1e-12
+DATA_CYCLE_WEIGHT = 0.35        # x1 -> inverse source -> x1 coupling
+SOURCE_CYCLE_WEIGHT = 0.15      # uniform source -> x1 distribution -> source
+SOURCE_BALANCE_WEIGHT = 0.10    # aggregate inverse marginal stays uniform
+SOURCE_CONFIDENCE_WEIGHT = 0.01 # stable rather than diffuse source assignments
+SOURCE_BALANCE_ROUNDS = 4
 TOKEN_RE = re.compile(r"(\[[^\]]+\]|Br|Cl|Si|Se|se|As|@@|%\d{2}|.)")
 DUMMY_RE = re.compile(r"\[(\d+)\*\]")
 LAST_RESORT_TAILS = ("O", "N", "OC", "C(=O)O", "C(=O)N", "OCC", "S", "F",
@@ -920,17 +934,54 @@ def make_model_classes(torch):
             self.head = nn.Linear(dim, vocab_size)
             self.head.weight.data.zero_()
             self.head.bias.data.zero_()
+            # The inverse direction shares the complete sequence geometry with
+            # the forward denoiser, but has a distinct condition and categorical
+            # head.  Its output is a distribution over the same uniform source
+            # alphabet used by the forward flow.  Sharing the body is important:
+            # online rank updates cannot move the generator without also seeing
+            # the inverse/cycle losses below.
+            self.source_direction = nn.Parameter(torch.zeros(cond))
+            self.source_head = nn.Linear(dim, vocab_size)
+            nn.init.normal_(self.source_head.weight, mean=0.0, std=0.02)
+            nn.init.zeros_(self.source_head.bias)
 
-        def forward(self, x, t, mask):
-            h = self.embed(x)
-            c = F.silu(self.time(t))
-            rot = self.rotary(x.shape[1], x.device, h.dtype)
+        def _body(self, h, c, mask):
+            rot = self.rotary(h.shape[1], h.device, h.dtype)
             attn = mask[:, None, None, :]
             for block in self.blocks:
                 h = block(h, rot, c, attn)
             shift, scale = self.ada_out(c)[:, None].chunk(2, dim=2)
             h = self.norm_out(h) * (1 + scale) + shift
+            return h
+
+        def forward(self, x, t, mask):
+            h = self.embed(x)
+            c = F.silu(self.time(t))
+            h = self._body(h, c, mask)
             return self.head(h)
+
+        def forward_source_distribution(self, source_distribution, t, mask):
+            """Decode a straight-through source distribution for data cycle loss."""
+            h = source_distribution.to(self.embed.weight.dtype) @ self.embed.weight
+            c = F.silu(self.time(t))
+            h = self._body(h, c, mask)
+            return self.head(h)
+
+        def inverse(self, x1, mask):
+            """Amortized x1 -> x0 map in the shared bidirectional geometry."""
+            h = self.embed(x1)
+            t = torch.ones(x1.shape[0], device=x1.device, dtype=torch.float32)
+            c = F.silu(self.time(t) + self.source_direction[None, :])
+            h = self._body(h, c, mask)
+            return self.source_head(h)
+
+        def inverse_data_distribution(self, data_distribution, mask):
+            """Differentiable data -> source leg used by the reverse cycle."""
+            h = data_distribution.to(self.embed.weight.dtype) @ self.embed.weight
+            t = torch.ones(h.shape[0], device=h.device, dtype=torch.float32)
+            c = F.silu(self.time(t) + self.source_direction[None, :])
+            h = self._body(h, c, mask)
+            return self.source_head(h)
 
     return FlowNet
 
@@ -945,6 +996,72 @@ def time_weight(torch, t):
     """Reference loss weighting 1 / (1 - t^2), normalized to mean one."""
     w = 1.0 / (1.0 - t * t + 0.02)
     return w / w.mean()
+
+
+def balanced_source_codes(torch, source_logits, token_mask, first_content: int,
+                          straight_through: bool = True):
+    """Turn inverse logits into stable, aggregate-uniform discrete source codes.
+
+    The inverse is deterministic: after a small differentiable matrix-balancing
+    pass, each valid position takes its maximum-probability source token.  Column
+    balancing makes the aggregate categorical marginal uniform without assigning
+    an independent random source to each example.  During joint training the hard
+    one-hot has a straight-through gradient, allowing the data reconstruction
+    cycle to teach the inverse which stable code geometry is useful.
+    """
+    content = source_logits[..., first_content:].float()
+    mask = token_mask[..., None].float()
+    raw = torch.softmax(content, dim=-1)
+    valid = mask.sum().clamp_min(1.0)
+    raw_marginal = (raw * mask).sum(dim=(0, 1)) / valid
+    n_codes = int(content.shape[-1])
+    uniform = 1.0 / max(1, n_codes)
+    balance_loss = (
+        raw_marginal * torch.log((raw_marginal / uniform).clamp_min(1e-12))
+    ).sum()
+
+    probabilities = raw
+    # Alternating row/column normalization is a compact Sinkhorn projection.
+    # It is deterministic and keeps local inverse preferences while preventing
+    # one source symbol from becoming the code for every molecule.
+    for _ in range(SOURCE_BALANCE_ROUNDS):
+        usage = (probabilities * mask).sum(dim=(0, 1)) / valid
+        probabilities = probabilities / (usage * n_codes).clamp_min(1e-6)
+        probabilities = probabilities / probabilities.sum(
+            dim=-1, keepdim=True
+        ).clamp_min(1e-12)
+    probabilities = probabilities * mask
+    entropy = -(
+        probabilities.clamp_min(1e-12).log() * probabilities
+    ).sum(dim=-1)
+    confidence_loss = (entropy * token_mask.float()).sum() / valid
+    confidence_loss = confidence_loss / max(math.log(max(2, n_codes)), 1.0)
+
+    local_ids = probabilities.argmax(dim=-1)
+    source_ids = local_ids + int(first_content)
+    source_ids = torch.where(token_mask, source_ids,
+                             torch.full_like(source_ids, PAD_ID))
+    hard = torch.nn.functional.one_hot(local_ids, n_codes).float() * mask
+    if straight_through:
+        content_distribution = hard + probabilities - probabilities.detach()
+    else:
+        content_distribution = hard
+    full_distribution = torch.zeros(
+        (*content_distribution.shape[:-1], source_logits.shape[-1]),
+        device=source_logits.device,
+        dtype=content_distribution.dtype,
+    )
+    full_distribution[..., first_content:] = content_distribution
+    return source_ids, full_distribution, balance_loss, confidence_loss
+
+
+def straight_through_tokens(torch, logits, token_mask):
+    """Deterministic straight-through categorical data tokens for a cycle leg."""
+    probabilities = torch.softmax(logits.float(), dim=-1)
+    ids = probabilities.argmax(dim=-1)
+    hard = torch.nn.functional.one_hot(ids, logits.shape[-1]).float()
+    distribution = hard + probabilities - probabilities.detach()
+    return distribution * token_mask[..., None].float()
 
 
 # ---------------------------------------------------------------------------
@@ -1088,6 +1205,10 @@ def run_prepare(args) -> int:
     model.train()
     step = 0
     running = 0.0
+    running_flow = 0.0
+    running_data_cycle = 0.0
+    running_source_cycle = 0.0
+    running_balance = 0.0
     while step < max_steps:
         now = time.time()
         if step % 25 == 0 and now > train_deadline:
@@ -1102,9 +1223,6 @@ def run_prepare(args) -> int:
         u0 = torch.rand(1, device=dev)
         offs = torch.arange(1, batch + 1, device=dev, dtype=torch.float32) / batch
         t = ((u0 + offs) % 1.0) * 0.98
-        x0 = torch.randint(vocab.first_content, vocab.size, x1.shape, device=dev)
-        xt, _ = sample_path(torch, t, x0, x1)
-        xt = torch.where(token_mask, xt, torch.full_like(xt, PAD_ID))
 
         progress = min(1.0, (now - train_start) / span)
         cosine = 0.1 + 0.9 * 0.5 * (1.0 + math.cos(math.pi * progress))
@@ -1112,22 +1230,95 @@ def run_prepare(args) -> int:
         for group in opt.param_groups:
             group["lr"] = lr
         with torch.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
+            inverse_logits = model.inverse(x1, token_mask)
+            x0, source_distribution, balance_loss, confidence_loss = \
+                balanced_source_codes(
+                    torch, inverse_logits, token_mask, vocab.first_content,
+                    straight_through=True,
+                )
+            xt, _ = sample_path(torch, t, x0, x1)
+            xt = torch.where(token_mask, xt, torch.full_like(xt, PAD_ID))
             logits = model(xt, t, token_mask)
-        loss_tok = torch.nn.functional.cross_entropy(
-            logits.float().transpose(1, 2), x1, reduction="none"
-        )
-        weight = time_weight(torch, t)
-        loss = (loss_tok * token_mask.float() * weight[:, None]).sum() / token_mask.sum()
+            loss_tok = torch.nn.functional.cross_entropy(
+                logits.float().transpose(1, 2), x1, reduction="none"
+            )
+            weight = time_weight(torch, t)
+            flow_loss = (
+                loss_tok * token_mask.float() * weight[:, None]
+            ).sum() / token_mask.sum()
+
+            # Data cycle: the hard inverse code is the actual source consumed by
+            # the generator, while the straight-through distribution lets the
+            # reconstruction objective train both directions jointly.
+            zero_t = torch.zeros(batch, device=dev, dtype=torch.float32)
+            cycle_logits = model.forward_source_distribution(
+                source_distribution, zero_t, token_mask
+            )
+            cycle_tok = torch.nn.functional.cross_entropy(
+                cycle_logits.float().transpose(1, 2), x1, reduction="none"
+            )
+            data_cycle_loss = (
+                cycle_tok * token_mask.float()
+            ).sum() / token_mask.sum()
+
+            # Reverse cycle periodically verifies that a genuinely uniform
+            # source can travel through the forward model and be recovered by
+            # the amortized inverse.  Alternating this heavier leg preserves the
+            # corpus-scale number of ordinary flow updates under the fixed
+            # preparation deadline.
+            if step % 4 == 0:
+                uniform_source = torch.randint(
+                    vocab.first_content, vocab.size, x1.shape, device=dev
+                )
+                uniform_source = torch.where(
+                    token_mask, uniform_source,
+                    torch.full_like(uniform_source, PAD_ID),
+                )
+                decoded_logits = model(uniform_source, zero_t, token_mask)
+                decoded_distribution = straight_through_tokens(
+                    torch, decoded_logits, token_mask
+                )
+                recovered_logits = model.inverse_data_distribution(
+                    decoded_distribution, token_mask
+                )
+                reverse_tok = torch.nn.functional.cross_entropy(
+                    recovered_logits.float().transpose(1, 2), uniform_source,
+                    reduction="none",
+                )
+                source_cycle_loss = (
+                    reverse_tok * token_mask.float()
+                ).sum() / token_mask.sum()
+            else:
+                source_cycle_loss = flow_loss.new_zeros(())
+
+            loss = (
+                flow_loss
+                + DATA_CYCLE_WEIGHT * data_cycle_loss
+                + SOURCE_CYCLE_WEIGHT * source_cycle_loss
+                + SOURCE_BALANCE_WEIGHT * balance_loss
+                + SOURCE_CONFIDENCE_WEIGHT * confidence_loss
+            )
         opt.zero_grad(set_to_none=True)
         loss.backward()
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
         opt.step()
         running += float(loss.detach())
+        running_flow += float(flow_loss.detach())
+        running_data_cycle += float(data_cycle_loss.detach())
+        running_source_cycle += float(source_cycle_loss.detach())
+        running_balance += float(balance_loss.detach())
         step += 1
         if step % 500 == 0:
-            log("prepare: step %d loss %.4f lr %.2e elapsed %.0fs"
-                % (step, running / 500.0, lr, time.time() - started))
+            log("prepare: step %d loss %.4f flow %.4f data_cycle %.4f "
+                "source_cycle %.4f balance %.4f lr %.2e elapsed %.0fs"
+                % (step, running / 500.0, running_flow / 500.0,
+                   running_data_cycle / 500.0, running_source_cycle / 125.0,
+                   running_balance / 500.0, lr, time.time() - started))
             running = 0.0
+            running_flow = 0.0
+            running_data_cycle = 0.0
+            running_source_cycle = 0.0
+            running_balance = 0.0
 
     log("prepare: trained %d steps (%.1fs)" % (step, time.time() - started))
 
@@ -1145,6 +1336,8 @@ def run_prepare(args) -> int:
                 "block": BLOCK,
                 "max_frags": MAX_FRAGS,
                 "device": device,
+                "bidirectional_source_flow": True,
+                "source_balance_rounds": SOURCE_BALANCE_ROUNDS,
                 "train_steps": step,
                 "train_rows": int(n_rows),
                 "seed": seed,
@@ -1161,12 +1354,16 @@ def run_prepare(args) -> int:
 
 
 class Observation:
-    __slots__ = ("smiles", "score", "encodings", "frag_keys")
+    __slots__ = ("smiles", "score", "encodings", "source_codes", "frag_keys")
 
     def __init__(self, smiles: str, score: float):
         self.smiles = smiles
         self.score = score
         self.encodings: List[List[int]] = []
+        # One immutable amortized inverse code for each SAFE augmentation.  Codes
+        # are assigned when the score enters this run and deliberately survive
+        # later rank updates, making an elite a reusable generative coordinate.
+        self.source_codes: List[List[int]] = []
         self.frag_keys: List[Tuple[str, int, int]] = []
 
 
@@ -1277,6 +1474,9 @@ class Optimizer:
         self.batch_index = 0
         self.dup_rate = 0.0
         self.optimizer_seconds = 0.0
+        self.inverse_calls = 0
+        self.inverted_sequences = 0
+        self.source_token_counts: collections.Counter = collections.Counter()
 
     # -- budget helpers ----------------------------------------------------
 
@@ -1319,6 +1519,66 @@ class Optimizer:
         self.by_smiles[smiles] = obs
         self.seen.add(smiles)
         return obs
+
+    def invert_observations(self, observations: Sequence[Observation]) -> None:
+        """Assign each newly scored SAFE encoding one persistent source code.
+
+        All pending augmentations are inverted together so the differentiable
+        balancing projection sees a useful empirical marginal.  Once stored, a
+        code is never recomputed after online updates: the molecule/code coupling
+        is the memory that the one-way parent lacked.
+        """
+        if self.model is None or self.vocab is None or self.torch is None:
+            return
+        pending: List[Tuple[Observation, int, List[int]]] = []
+        for obs in observations:
+            for index in range(len(obs.source_codes), len(obs.encodings)):
+                row = obs.encodings[index]
+                if row:
+                    pending.append((obs, index, row))
+        if not pending:
+            return
+        torch = self.torch
+        width = min(self.block, max(len(row) for _, _, row in pending))
+        x1 = torch.zeros((len(pending), width), dtype=torch.long)
+        for row_index, (_obs, _encoding_index, row) in enumerate(pending):
+            segment = row[:width]
+            x1[row_index, :len(segment)] = torch.tensor(segment, dtype=torch.long)
+        x1 = x1.to(self.dev)
+        token_mask = x1 != PAD_ID
+        use_amp = self.dev.type == "cuda"
+        amp_dtype = torch.bfloat16 if use_amp else torch.float32
+        self.model.eval()
+        with torch.no_grad():
+            with torch.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
+                inverse_logits = self.model.inverse(x1, token_mask)
+                source_ids, _distribution, _balance, _confidence = \
+                    balanced_source_codes(
+                        torch, inverse_logits, token_mask,
+                        self.vocab.first_content, straight_through=False,
+                    )
+        source_rows = source_ids.cpu().numpy()
+        for row_index, (obs, encoding_index, row) in enumerate(pending):
+            code = [int(value) for value in source_rows[row_index, :len(row)]]
+            # Pending indices are appended in encoding order; do not permit a
+            # later inverse pass to overwrite an already-established coupling.
+            if encoding_index == len(obs.source_codes):
+                obs.source_codes.append(code)
+                self.source_token_counts.update(code)
+                self.inverted_sequences += 1
+        self.inverse_calls += 1
+
+    def source_pair(self, obs: Observation) -> Optional[Tuple[List[int], List[int]]]:
+        """Choose one aligned SAFE/data and persistent inverse-source pair."""
+        count = min(len(obs.encodings), len(obs.source_codes))
+        if count <= 0:
+            return None
+        index = self.rng.randrange(count)
+        data = obs.encodings[index]
+        source = obs.source_codes[index]
+        if not data or len(data) != len(source):
+            return None
+        return list(data), list(source)
 
     def scores(self) -> List[float]:
         return [o.score for o in self.observations]
@@ -1875,7 +2135,8 @@ class Optimizer:
         tail_tokens = fragments_to_tokens(others) if others else []
         tail = self.vocab.encode(tail_tokens) if tail_tokens else None
         return {"prompt": prompt, "tail": tail, "kind": kind,
-                "query": core_query(mol, core), "core_atoms": len(core)}
+                "query": core_query(mol, core), "core_atoms": len(core),
+                "parent": parent}
 
     def core_ok(self, smiles: str, query) -> bool:
         """Does a candidate still carry the clamped core?"""
@@ -1919,6 +2180,90 @@ class Optimizer:
     def sample_length(self, n: int) -> np.ndarray:
         return self.np_rng.choice(self.length_v, size=n, p=self.length_p)
 
+    def edit_source_code(self, data_ids: Sequence[int], source_ids: Sequence[int],
+                         length: int, mode: str,
+                         protected_prefix: int = 0) -> Tuple[List[int], int]:
+        """Apply a fragment-structured, uniform-preserving elite-code edit.
+
+        The inverse coordinate is categorical, so adding numeric noise would not
+        define a meaningful neighborhood.  Instead, edits select whole SAFE
+        fragment spans, rotate positions within a span, and apply a bijection of
+        the uniform source alphabet to a contiguous subspan.  Local refinement
+        changes one fragment; the de-novo channel changes several.  Both remain
+        coupled to the same elite coordinate before the inherited x_t partial
+        re-noising and simultaneous refinement begin.
+        """
+        if self.vocab is None:
+            return list(source_ids[:length]), 0
+        length = max(1, min(self.block, int(length)))
+        first = self.vocab.first_content
+        n_codes = self.vocab.size - first
+        if n_codes <= 1:
+            return list(source_ids[:length]), 0
+
+        code = np.empty(length, dtype=np.int64)
+        copied = min(length, len(source_ids))
+        if copied:
+            values = np.asarray(source_ids[:copied], dtype=np.int64)
+            valid = (values >= first) & (values < self.vocab.size)
+            replacement = self.np_rng.integers(
+                first, self.vocab.size, size=copied, dtype=np.int64
+            )
+            code[:copied] = np.where(valid, values, replacement)
+        if copied < length:
+            code[copied:] = self.np_rng.integers(
+                first, self.vocab.size, size=length - copied, dtype=np.int64
+            )
+
+        sep_id = self.vocab.stoi.get(SEP, -1)
+        boundaries = [0]
+        for position, token in enumerate(data_ids[:length]):
+            if int(token) == sep_id:
+                boundaries.append(position + 1)
+        boundaries.append(length)
+        spans: List[Tuple[int, int]] = []
+        for left, right in zip(boundaries[:-1], boundaries[1:]):
+            left = max(int(protected_prefix), left)
+            if right > left:
+                spans.append((left, right))
+        if not spans and protected_prefix < length:
+            spans = [(int(protected_prefix), length)]
+        if not spans:
+            return code.tolist(), 0
+
+        if mode == "de_novo":
+            n_selected = min(len(spans), max(2, (len(spans) + 1) // 2))
+        else:
+            n_selected = 1
+        chosen = self.rng.sample(spans, k=min(n_selected, len(spans)))
+        changed: set = set()
+        for left, right in chosen:
+            span_width = right - left
+            if span_width <= 0:
+                continue
+            if mode == "de_novo":
+                edit_width = max(1, int(math.ceil(0.65 * span_width)))
+            elif mode == "constrained":
+                edit_width = max(1, int(math.ceil(0.45 * span_width)))
+            else:
+                edit_width = max(1, int(math.ceil(0.30 * span_width)))
+            edit_width = min(span_width, edit_width)
+            offset = self.rng.randrange(max(1, span_width - edit_width + 1))
+            start = left + offset
+            stop = start + edit_width
+            alphabet_shift = self.rng.randrange(1, n_codes)
+            code[start:stop] = (
+                first + (code[start:stop] - first + alphabet_shift) % n_codes
+            )
+            changed.update(range(start, stop))
+            # A positional rotation is a second measure-preserving operation and
+            # makes a whole-fragment edit more than independent token mutation.
+            if span_width > 2 and (mode == "de_novo" or self.rng.random() < 0.5):
+                roll = self.rng.randrange(1, span_width)
+                code[left:right] = np.roll(code[left:right], roll)
+                changed.update(range(left, right))
+        return code.tolist(), len(changed)
+
     # -- flow sampling -----------------------------------------------------
 
     def generate(self, specs: List[Dict[str, Any]], noise: float, temperature: float):
@@ -1952,6 +2297,20 @@ class Optimizer:
             length = max(12, min(width, int(spec["length"])))
             maskn[i, :length] = True
             n_data = 0
+            # Coupled paths start from the persistent elite coordinate after a
+            # structured edit.  Independent uniform initialization remains only
+            # for the genuine unconditional-prior/blind fallback channel.
+            source_code = spec.get("source_code")
+            if source_code:
+                source = np.asarray(source_code[:length], dtype=np.int64)
+                m_source = int(source.shape[0])
+                if m_source:
+                    valid_source = (
+                        (source >= self.vocab.first_content) & (source < V)
+                    )
+                    xn[i, :m_source] = np.where(
+                        valid_source, source, xn[i, :m_source]
+                    )
             data_ids = spec.get("data")
             if data_ids:
                 arr = np.asarray(data_ids[:length], dtype=np.int64)
@@ -2117,11 +2476,11 @@ class Optimizer:
         if regime == "blind":
             return {"prior": 1.0}
         if self.degenerate_last:
-            base = {"prior": 0.6, "constrained": 0.25, "renoise": 0.15}
+            base = {"code_edit": 0.6, "constrained": 0.25, "renoise": 0.15}
         elif regime == "gated":
-            base = {"constrained": 0.55, "renoise": 0.35, "prior": 0.10}
+            base = {"constrained": 0.55, "renoise": 0.35, "code_edit": 0.10}
         else:
-            base = {"renoise": 0.50, "constrained": 0.30, "prior": 0.20}
+            base = {"renoise": 0.50, "constrained": 0.30, "code_edit": 0.20}
         if not has_core:
             base["renoise"] = base.get("renoise", 0.0) + base.pop("constrained", 0.0)
         total = sum(base.values())
@@ -2155,18 +2514,44 @@ class Optimizer:
                                             "source": "constrained",
                                             "core_query": con["query"],
                                             "core_kind": con["kind"]}
+                    pair = self.source_pair(con["parent"])
+                    if pair is not None:
+                        data_ids, source_ids = pair
+                        edited, changes = self.edit_source_code(
+                            data_ids, source_ids, length, "constrained",
+                            protected_prefix=len(prompt),
+                        )
+                        spec["source_code"] = edited
+                        spec["source_code_edits"] = changes
                     if tail:
                         spec["tail_data"] = tail
                         spec["tail_keep"] = lo + (hi - lo) * self.rng.random()
                     specs.append(spec)
                     continue
             parent = self.pick_parent(elites)
-            ids = self.rng.choice(parent.encodings)
-            t_keep = lo + (hi - lo) * self.rng.random()
+            pair = self.source_pair(parent)
+            if pair is None:
+                # Only a damaged/missing bidirectional artifact reaches this
+                # bounded degradation; the normal hot path always has a stable
+                # inverse code for every eligible observation.
+                specs.append({"length": int(lengths[i]), "source": "prior"})
+                continue
+            ids, source_ids = pair
             jitter = self.rng.randint(-6, 6)
             length = max(12, min(self.block, len(ids) + jitter))
+            edit_mode = "de_novo" if source == "code_edit" else "local"
+            edited, changes = self.edit_source_code(
+                ids, source_ids, length, edit_mode
+            )
+            # Even the wide code-edit channel retains a sparse subset of the
+            # elite sequence before inherited partial re-noising/refinement; it
+            # is de novo in source geometry, not an unrelated endpoint draw.
+            t_keep = (max(0.05, 0.25 * lo) if source == "code_edit"
+                      else lo + (hi - lo) * self.rng.random())
             specs.append({"length": length, "data": ids, "keep_t": t_keep,
-                          "source": "renoise"})
+                          "source_code": edited,
+                          "source_code_edits": changes,
+                          "source": source})
         return specs
 
     def prior_specs(self, n: int) -> List[Dict[str, Any]]:
@@ -2291,6 +2676,12 @@ class Optimizer:
             specs = self.make_specs(self.pool_size(), regime, elites, has_core,
                                     force_prior)
             st["core_specs"] += sum(1 for s in specs if s.get("core_query") is not None)
+            st["source_code_specs"] += sum(
+                1 for spec in specs if spec.get("source_code")
+            )
+            st["source_code_edits"] += sum(
+                int(spec.get("source_code_edits", 0)) for spec in specs
+            )
             rows, terminal_siblings = self.generate(
                 specs, noise=1.0 if force_prior else noise, temperature=1.0
             )
@@ -2426,6 +2817,8 @@ class Optimizer:
         for key in sibling_fields:
             self.cum[key] += int(st[key])
         self.cum["sibling_selected"] += int(sibling_selected)
+        self.cum["source_code_specs"] += int(st["source_code_specs"])
+        self.cum["source_code_edits"] += int(st["source_code_edits"])
         self.batch_index += 1
         # Keep the parent's adaptive flow-noise signal protected as well.  Local
         # collisions among appended siblings should not silently retune the next
@@ -2437,6 +2830,20 @@ class Optimizer:
         )
         self.dup_rate = baseline_duplicates / max(1, baseline_raw)
         self.optimizer_seconds += time.monotonic() - t_begin
+        n_source_tokens = sum(self.source_token_counts.values())
+        if n_source_tokens > 0 and self.vocab is not None:
+            source_probabilities = np.asarray([
+                self.source_token_counts[token]
+                for token in range(self.vocab.first_content, self.vocab.size)
+            ], dtype=np.float64) / n_source_tokens
+            nonzero_source = source_probabilities[source_probabilities > 0.0]
+            source_entropy = -float(np.sum(
+                nonzero_source * np.log(nonzero_source)
+            )) / max(1.0, math.log(max(2, len(source_probabilities))))
+            source_coverage = float(np.mean(source_probabilities > 0.0))
+        else:
+            source_entropy = 0.0
+            source_coverage = 0.0
         jlog({
             "event": "generation_stats",
             "batch": self.batch_index,
@@ -2453,6 +2860,18 @@ class Optimizer:
             "core_kinds": {k: int(v) for k, v in sorted(kinds.items())},
             "mcs_available": bool(self._mcs_query is not None),
             "n_elites": len(elites),
+            "inverse_calls": int(self.inverse_calls),
+            "inverted_sequences": int(self.inverted_sequences),
+            "source_code_specs": int(st["source_code_specs"]),
+            "source_code_edits": int(st["source_code_edits"]),
+            "cumulative_source_code_specs": int(
+                self.cum["source_code_specs"]
+            ),
+            "cumulative_source_code_edits": int(
+                self.cum["source_code_edits"]
+            ),
+            "source_code_marginal_entropy": round(source_entropy, 6),
+            "source_code_marginal_coverage": round(source_coverage, 6),
             "degenerate_previous": bool(self.degenerate_last),
             "near_duplicate": int(st["near_duplicate"]),
             "emitted_fallback": int(fb_emitted),
@@ -2512,8 +2931,12 @@ class Optimizer:
         # The fitted models predate this batch, so this is honest predictive
         # evidence for choosing among complementary molecular representations.
         self.update_gp_likelihood(labeled)
+        newly_coded: List[Observation] = []
         for smi, score in labeled:
-            self.add_observation(smi, score)
+            obs = self.add_observation(smi, score)
+            if len(obs.source_codes) < len(obs.encodings):
+                newly_coded.append(obs)
+        self.invert_observations(newly_coded)
         self.gp_models = {}
 
         degenerate = False
@@ -2591,14 +3014,26 @@ class Optimizer:
         amp_dtype = torch.bfloat16 if use_amp else torch.float32
         self.model.train()
         losses = 0.0
+        flow_losses = 0.0
+        data_cycle_losses = 0.0
+        inverse_cycle_losses = 0.0
+        balance_losses = 0.0
         done = 0
         try:
             for _ in range(steps):
                 rows: List[List[int]] = []
+                source_rows: List[List[int]] = []
                 w: List[float] = []
                 for obs, adv in weighted:
-                    rows.append(self.rng.choice(obs.encodings))
+                    pair = self.source_pair(obs)
+                    if pair is None:
+                        continue
+                    row, source_row = pair
+                    rows.append(row)
+                    source_rows.append(source_row)
                     w.append(adv)
+                if not rows:
+                    break
                 width = max(len(r) for r in rows)
                 anchor_rows = None
                 if anchor_n:
@@ -2608,9 +3043,14 @@ class Optimizer:
                 width = max(8, min(width, self.block))
                 b = len(rows) + anchor_n
                 x1 = torch.zeros((b, width), dtype=torch.long)
+                stored_x0 = torch.zeros((len(rows), width), dtype=torch.long)
                 for i, row in enumerate(rows):
                     seg = row[:width]
                     x1[i, : len(seg)] = torch.tensor(seg, dtype=torch.long)
+                    source_seg = source_rows[i][:width]
+                    stored_x0[i, :len(source_seg)] = torch.tensor(
+                        source_seg, dtype=torch.long
+                    )
                 if anchor_n:
                     x1[len(rows):] = anchor_rows[:, :width]
                 weights = torch.tensor(w + [lam] * anchor_n, dtype=torch.float32)
@@ -2625,32 +3065,104 @@ class Optimizer:
                 bb = int(x1.shape[0])
                 if bb == 0:
                     break
+
+                # Infer temporary codes for corpus anchors, then overwrite every
+                # labeled row with the immutable code assigned when its oracle
+                # score entered the run.  Thus rank updates preserve, rather than
+                # redraw, the molecule/source coupling.
+                self.model.eval()
+                with torch.no_grad():
+                    with torch.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
+                        initial_inverse = self.model.inverse(x1, token_mask)
+                        x0, _source_distribution, _balance, _confidence = \
+                            balanced_source_codes(
+                                torch, initial_inverse, token_mask,
+                                self.vocab.first_content,
+                                straight_through=False,
+                            )
+                stored_x0 = stored_x0.to(dev)
+                x0[:len(rows)] = torch.where(
+                    token_mask[:len(rows)], stored_x0, x0[:len(rows)]
+                )
+                self.model.train()
                 u0 = torch.rand(1, device=dev)
                 offs = torch.arange(1, bb + 1, device=dev, dtype=torch.float32) / bb
                 t = ((u0 + offs) % 1.0) * 0.98
-                x0 = torch.randint(self.vocab.first_content, self.vocab.size,
-                                   x1.shape, device=dev)
                 xt, _ = sample_path(torch, t, x0, x1)
                 xt = torch.where(token_mask, xt, torch.full_like(xt, PAD_ID))
                 with torch.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
                     logits = self.model(xt, t, token_mask)
-                loss_tok = torch.nn.functional.cross_entropy(
-                    logits.float().transpose(1, 2), x1, reduction="none")
-                tw = time_weight(torch, t)
-                per_seq = (loss_tok * token_mask.float()).sum(dim=1) / \
-                    token_mask.float().sum(dim=1).clamp_min(1.0)
-                loss = (per_seq * weights * tw).sum() / weights.sum().clamp_min(1e-6)
+                    loss_tok = torch.nn.functional.cross_entropy(
+                        logits.float().transpose(1, 2), x1, reduction="none"
+                    )
+                    tw = time_weight(torch, t)
+                    denominators = token_mask.float().sum(dim=1).clamp_min(1.0)
+                    per_seq = (loss_tok * token_mask.float()).sum(dim=1) \
+                        / denominators
+                    flow_loss = (
+                        per_seq * weights * tw
+                    ).sum() / weights.sum().clamp_min(1e-6)
+
+                    zero_t = torch.zeros(bb, device=dev, dtype=torch.float32)
+                    cycle_logits = self.model(x0, zero_t, token_mask)
+                    cycle_tok = torch.nn.functional.cross_entropy(
+                        cycle_logits.float().transpose(1, 2), x1,
+                        reduction="none",
+                    )
+                    cycle_per_seq = (
+                        cycle_tok * token_mask.float()
+                    ).sum(dim=1) / denominators
+                    data_cycle_loss = (
+                        cycle_per_seq * weights
+                    ).sum() / weights.sum().clamp_min(1e-6)
+
+                    inverse_logits = self.model.inverse(x1, token_mask)
+                    inverse_tok = torch.nn.functional.cross_entropy(
+                        inverse_logits.float().transpose(1, 2), x0,
+                        reduction="none",
+                    )
+                    inverse_per_seq = (
+                        inverse_tok * token_mask.float()
+                    ).sum(dim=1) / denominators
+                    inverse_cycle_loss = (
+                        inverse_per_seq * weights
+                    ).sum() / weights.sum().clamp_min(1e-6)
+                    _inferred, _distribution, balance_loss, confidence_loss = \
+                        balanced_source_codes(
+                            torch, inverse_logits, token_mask,
+                            self.vocab.first_content,
+                            straight_through=True,
+                        )
+                    loss = (
+                        flow_loss
+                        + DATA_CYCLE_WEIGHT * data_cycle_loss
+                        + SOURCE_CYCLE_WEIGHT * inverse_cycle_loss
+                        + SOURCE_BALANCE_WEIGHT * balance_loss
+                        + SOURCE_CONFIDENCE_WEIGHT * confidence_loss
+                    )
                 self.opt.zero_grad(set_to_none=True)
                 loss.backward()
                 torch.nn.utils.clip_grad_norm_(self.model.parameters(), 1.0)
                 self.opt.step()
                 losses += float(loss.detach())
+                flow_losses += float(flow_loss.detach())
+                data_cycle_losses += float(data_cycle_loss.detach())
+                inverse_cycle_losses += float(inverse_cycle_loss.detach())
+                balance_losses += float(balance_loss.detach())
                 done += 1
         except Exception as exc:             # pragma: no cover - degraded path
             log("run: fine-tuning failed (%r); continuing with the frozen flow" % (exc,))
         self.model.eval()
         jlog({"event": "finetune", "batch": self.batch_index, "steps": done,
               "elites": len(weighted), "loss": round(losses / max(1, done), 4),
+              "flow_loss": round(flow_losses / max(1, done), 4),
+              "data_cycle_loss": round(data_cycle_losses / max(1, done), 4),
+              "inverse_cycle_loss": round(inverse_cycle_losses / max(1, done), 4),
+              "source_balance_loss": round(balance_losses / max(1, done), 6),
+              "persistent_pairs": sum(
+                  min(len(obs.encodings), len(obs.source_codes))
+                  for obs, _advantage in weighted
+              ),
               "stagnation": self.stagnation})
 
 
@@ -2680,6 +3192,7 @@ def run_loop(args) -> int:
         if mol is not None:
             smi = Chem.MolToSmiles(mol, canonical=True, isomericSmiles=True)
         opt.add_observation(smi, float(entry["score"]))
+    opt.invert_observations(opt.observations)
     budget = int(init.get("budget_remaining", 290))
     opt.total_rounds = max(1, math.ceil(budget / BATCH_SIZE))
     log("run: device=%s budget=%d observations=%d flow=%s"
