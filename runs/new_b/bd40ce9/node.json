@@ -1,0 +1,241 @@
+{
+  "artifact_sha": "bd40ce9",
+  "edge_type": "research_root",
+  "effects": {
+    "analyzer_verdict": "inconclusive",
+    "expected_effects": [
+      {
+        "direction": "increase",
+        "metric": "val_score",
+        "minimum_effect": 0.01
+      },
+      {
+        "direction": "increase",
+        "metric": "sample_efficiency_auc",
+        "minimum_effect": 0.005
+      }
+    ],
+    "mechanism_verdict": "inconclusive",
+    "observed_effects": [
+      {
+        "current": 0.469953623711333,
+        "delta": null,
+        "direction": "increase",
+        "metric": "val_score",
+        "minimum_effect": 0.01,
+        "outcome": "inconclusive",
+        "parent": null
+      },
+      {
+        "current": 0.3659672420015613,
+        "delta": null,
+        "direction": "increase",
+        "metric": "sample_efficiency_auc",
+        "minimum_effect": 0.005,
+        "outcome": "inconclusive",
+        "parent": null
+      }
+    ],
+    "overall_outcome": "no_parent_baseline",
+    "schema_version": 1,
+    "val_score_delta": null
+  },
+  "evaluation_status": "ok",
+  "finalized_at": "2026-08-29T10:22:09.113570+00:00",
+  "finding": "inconclusive — The valid parentless draft has no comparator, so the registered +0.01 val_score and +0.005 sample-efficiency-AUC effects and all five Top-1 deltas are untestable; absolute val_score was 0.469953623711333 and macro AUC 0.3659672420015613 (Top-1: zaleplon 0.423990, deco 0.561387, DRD2 0.908961, median_2 0.171061, sitagliptin 0.284368), with zero evaluator duplicates/invalids in 355.65 seconds. Exact inversion, GP/Thompson subspace search, adaptive splitting, and bounded fill executed in 5/5 runs and all 145 batches, including 1,500 exact reconstructions and 13 splits, although the 64- and 128-dimensional stages executed in 0/5 runs; CUDA routed correctly to logical cuda:0 with passing profile checks and no evident resource breach.",
+  "hypothesis": "Training a 128-dimensional task-agnostic SELFIES-VAE on unlabeled GuacaMol, exactly round-trip inverting every task-local scored molecule, and after each 10-label update fitting a standardized-score Matérn-5/2 GP in a seeded BAxUS 4→8→16→32→64→128 nested sign embedding will let three anchors chosen by incumbent value plus reachable posterior potential generate de novo Thompson candidates inside an adaptive latent trust region; halving the radius after two non-improving batches and irreversibly splitting the embedding when it falls below 0.10, while capping each batch at 1,536 subspace decodes and filling shortages from at most 4,096 fresh unconditional VAE decodes, will avoid the prior fixed-region pool-starvation loop and raise val_score by at least 0.01.",
+  "lifecycle_status": "finalized",
+  "method_references": [
+    {
+      "kind": "paper",
+      "supports": "base method: exact reconstruction of evaluated molecules in latent space and potential-aware selection of local trust-region anchors",
+      "title": "Inversion-based Latent Bayesian Optimization",
+      "url": "https://arxiv.org/abs/2411.05330"
+    },
+    {
+      "kind": "code",
+      "supports": "base method: official implementation of the InvBO inversion and local latent Bayesian-optimization loop",
+      "title": "mlvlab/InvBO",
+      "url": "https://github.com/mlvlab/InvBO"
+    },
+    {
+      "kind": "paper",
+      "supports": "improvement: adaptive nested random subspaces that begin low-dimensional and expand without permanently excluding relevant coordinates",
+      "title": "Increasing the Scope as You Learn: Adaptive Bayesian Optimization in Nested Subspaces",
+      "url": "https://arxiv.org/abs/2304.11468"
+    },
+    {
+      "kind": "code",
+      "supports": "improvement: official nested-subspace construction, failure-driven scope adaptation, and Thompson-sampling components",
+      "title": "lpapenme/BAxUS",
+      "url": "https://github.com/lpapenme/BAxUS"
+    }
+  ],
+  "method_tags": {
+    "acquisition_mechanism": [
+      "potential-aware-anchor",
+      "subspace-thompson-sampling"
+    ],
+    "base_method": "invbo",
+    "change_tags": [
+      "baxus-nested-latent-subspaces",
+      "failure-triggered-dimension-expansion",
+      "batch-safe-generative-fill"
+    ],
+    "learning_mechanism": [
+      "decoder-inversion",
+      "nested-random-subspaces",
+      "task-local-gp"
+    ],
+    "paradigm": "latent-bo",
+    "proposal_mechanism": "nested-subspace-trust-region",
+    "representation": "selfies-vae"
+  },
+  "metrics": {
+    "accepted_attempts": 1450,
+    "budget_full_attempts": 0,
+    "duplicate_attempts": 0,
+    "duplicate_rate": 0.0,
+    "invalid_attempts": 0,
+    "method_novelty": 0.8604651162790697,
+    "oracle_seconds": 9.55876212194562,
+    "parent_improvement": 0.0,
+    "parent_improvement_applicable": false,
+    "per_task": {
+      "deco_hop": {
+        "auc": 0.5554870586054808,
+        "final_top1": 0.5613869400971399,
+        "oracle_seconds": 5.1370954206213355,
+        "validity": 1.0,
+        "wall_seconds": 75.01374342292547
+      },
+      "drd2_docking": {
+        "auc": 0.45512396023564455,
+        "final_top1": 0.9089608718973168,
+        "oracle_seconds": 1.6682847018819302,
+        "validity": 1.0,
+        "wall_seconds": 70.4356135299895
+      },
+      "median_2": {
+        "auc": 0.16909554100403817,
+        "final_top1": 0.17106143261991325,
+        "oracle_seconds": 0.3967204983346164,
+        "validity": 1.0,
+        "wall_seconds": 77.79721680399962
+      },
+      "sitagliptin_mpo": {
+        "auc": 0.24023544776725292,
+        "final_top1": 0.2843684406026641,
+        "oracle_seconds": 1.27644621161744,
+        "validity": 1.0,
+        "wall_seconds": 62.26696375501342
+      },
+      "zaleplon_mpo": {
+        "auc": 0.40989420239538993,
+        "final_top1": 0.4239904333396317,
+        "oracle_seconds": 1.0802152894902974,
+        "validity": 1.0,
+        "wall_seconds": 69.85550229996443
+      }
+    },
+    "proposal_acceptance_efficiency": 1.0,
+    "proposal_attempts": 1450,
+    "sample_efficiency_auc": 0.3659672420015613,
+    "val_score": 0.469953623711333,
+    "validity": 1.0,
+    "wall_seconds": 355.64716637693346
+  },
+  "node_sha": "bd40ce9b40a0e3a05154de54e9c040cef161542b",
+  "operator": "draft",
+  "pair": "InvBO latent Bayesian optimization + BAxUS nested-subspace SELFIES-VAE trust-region generation",
+  "research_parent": null,
+  "resource_audit": {
+    "allocation": {
+      "acquired_at": "2026-08-29T10:05:33.657813+00:00",
+      "cpu_cores": 6,
+      "device": "cuda",
+      "enforcement": "slurm-step",
+      "gpu_count": 1,
+      "gpu_id": null,
+      "gpu_memory_mb": 46068,
+      "gpu_pool_id": "3",
+      "memory_mb": 16000,
+      "resource_id": "cuda-3",
+      "resource_index": 3,
+      "run_tag": "new_b",
+      "schema_version": 1,
+      "slot": 0
+    },
+    "compliance_only": true,
+    "device": "cuda",
+    "usage": {
+      "cpu_cores": 6,
+      "cuda_visible_devices": "0",
+      "device": "cuda",
+      "hostname": "agc08",
+      "platform": "Linux-4.18.0-553.148.1.el8_10.x86_64-x86_64-with-glibc2.28",
+      "task_workers": 1,
+      "wall_seconds": 355.64716637693346
+    }
+  },
+  "schema_version": 2,
+  "selection": {
+    "evidence": {
+      "method_novelty": 0.8604651162790697
+    },
+    "focus_anchor_node": null,
+    "focus_id": null,
+    "human_feedback_ids": [],
+    "human_intervention_ids": [],
+    "intent": {
+      "change_tags": [
+        "baxus-nested-latent-subspaces",
+        "failure-triggered-dimension-expansion",
+        "batch-safe-generative-fill"
+      ],
+      "expected_effects": [
+        {
+          "direction": "increase",
+          "metric": "val_score",
+          "minimum_effect": 0.01
+        },
+        {
+          "direction": "increase",
+          "metric": "sample_efficiency_auc",
+          "minimum_effect": 0.005
+        }
+      ],
+      "focus_id": null,
+      "hypothesis": "Training a 128-dimensional task-agnostic SELFIES-VAE on unlabeled GuacaMol, exactly round-trip inverting every task-local scored molecule, and after each 10-label update fitting a standardized-score Matérn-5/2 GP in a seeded BAxUS 4→8→16→32→64→128 nested sign embedding will let three anchors chosen by incumbent value plus reachable posterior potential generate de novo Thompson candidates inside an adaptive latent trust region; halving the radius after two non-improving batches and irreversibly splitting the embedding when it falls below 0.10, while capping each batch at 1,536 subspace decodes and filling shortages from at most 4,096 fresh unconditional VAE decodes, will avoid the prior fixed-region pool-starvation loop and raise val_score by at least 0.01.",
+      "intent_signature": "6927756df2bc237863ab8ec5abf8a11a4af3095cb5688847bd0c386547844594",
+      "method_references": [],
+      "pair": "InvBO latent Bayesian optimization + BAxUS nested-subspace SELFIES-VAE trust-region generation",
+      "parent_node": "",
+      "required_methods": {}
+    },
+    "phase": "regular",
+    "policy_revision": 2,
+    "policy_snapshot_hash": "6a68b040a81070332f53017df448fb4f1543befcc8aa9b69408970d78639e2ed",
+    "policy_version": "graph-policy-v2",
+    "reason": "autonomous portfolio novelty exploration; bound highest-novelty eligible idea (0.860465)",
+    "round": 23,
+    "selected_parent": null,
+    "shortlist": [],
+    "super_cycle": 12,
+    "ticket_id": "r0023-novel_method-1",
+    "ticket_role": "novel_method"
+  },
+  "standard": true,
+  "target_sha": null,
+  "total_oracle_evaluations": 1500,
+  "validation": {
+    "candidate_fingerprint": "f2c17e03eea9bd1889c8b51f101bfc022ac70963a04d436304e779641a63a40f",
+    "evaluation_contract_error": null,
+    "evaluation_contract_valid": true,
+    "replica_index": 1,
+    "sample_efficiency_auc_std": 0.0,
+    "successful_replica_count": 1,
+    "trusted_execution": true,
+    "val_score_std": 0.0
+  }
+}

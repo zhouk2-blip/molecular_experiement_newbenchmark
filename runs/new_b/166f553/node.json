@@ -1,0 +1,253 @@
+{
+  "artifact_sha": "166f553",
+  "edge_type": "research_root",
+  "effects": {
+    "analyzer_verdict": "inconclusive",
+    "expected_effects": [
+      {
+        "direction": "increase",
+        "metric": "val_score",
+        "minimum_effect": 0.01
+      },
+      {
+        "direction": "increase",
+        "metric": "sample_efficiency_auc",
+        "minimum_effect": 0.005
+      }
+    ],
+    "mechanism_verdict": "inconclusive",
+    "observed_effects": [
+      {
+        "current": 0.435468606566999,
+        "delta": null,
+        "direction": "increase",
+        "metric": "val_score",
+        "minimum_effect": 0.01,
+        "outcome": "inconclusive",
+        "parent": null
+      },
+      {
+        "current": 0.35730246490836903,
+        "delta": null,
+        "direction": "increase",
+        "metric": "sample_efficiency_auc",
+        "minimum_effect": 0.005,
+        "outcome": "inconclusive",
+        "parent": null
+      }
+    ],
+    "overall_outcome": "no_parent_baseline",
+    "schema_version": 1,
+    "val_score_delta": null
+  },
+  "evaluation_status": "ok",
+  "finalized_at": "2026-08-27T10:02:11.299778+00:00",
+  "finding": "inconclusive — The parentless draft completed 5/5 runs at val_score 0.435469 and macro AUC 0.357302 (final Top-1: zaleplon 0.356647, deco 0.598858, DRD2 0.822356, median 0.191589, sitagliptin 0.207893), with zero duplicate or invalid attempts in 812 seconds on correctly routed CUDA; however, correlation-aware GIBBON pCN executed in 0/5 runs while all 145 batches used the greedy GIBBON fallback in 5/5, so neither preregistered improvement is attributable.",
+  "hypothesis": "After every accepted batch, refitting a task-local Tanimoto GP and replacing COWBOYS' independent LogPI targets with one ten-latent GIBBON log density—five Gumbel max-value samples for per-molecule information gain plus the half-log-determinant of the GP posterior correlation matrix—will let prior-preserving pCN jointly generate diverse de novo molecules from a frozen SELFIES-VAE without corpus reranking, increasing terminal val_score within 300 calls.",
+  "lifecycle_status": "finalized",
+  "method_references": [
+    {
+      "kind": "paper",
+      "supports": "base method: decoupled SELFIES-VAE generation and molecular structure GP combined as a GP-tilted prior sampled through pCN",
+      "title": "Return of the Latent Space COWBOYS: Re-thinking the use of VAEs for Bayesian Optimisation of Structured Spaces",
+      "url": "https://proceedings.mlr.press/v267/moss25a.html"
+    },
+    {
+      "kind": "code",
+      "supports": "base method: official implementation of COWBOYS' task-local Tanimoto GP and prior-preserving de novo pCN sampler",
+      "title": "ROTLSC",
+      "url": "https://github.com/henrymoss/ROTLSC"
+    },
+    {
+      "kind": "paper",
+      "supports": "improvement: computationally lightweight max-value information gain for joint batch Bayesian optimization in non-Euclidean structured spaces, including molecular search, with a posterior-correlation diversity term",
+      "title": "GIBBON: General-purpose Information-Based Bayesian Optimisation",
+      "url": "https://jmlr.org/papers/v22/21-0120.html"
+    }
+  ],
+  "method_tags": {
+    "acquisition_mechanism": [
+      "max-value-information-gain",
+      "batch-correlation-penalty"
+    ],
+    "base_method": "cowboys",
+    "change_tags": [
+      "logpi-to-gibbon",
+      "joint-batch-acquisition",
+      "correlation-aware-pcn"
+    ],
+    "learning_mechanism": [
+      "decoupled-vae-gp",
+      "online-tanimoto-gp"
+    ],
+    "paradigm": "latent-bo",
+    "proposal_mechanism": "gibbon-joint-batch-pcn",
+    "representation": "selfies-vae-tanimoto-fingerprint"
+  },
+  "metrics": {
+    "accepted_attempts": 1450,
+    "budget_full_attempts": 0,
+    "duplicate_attempts": 0,
+    "duplicate_rate": 0.0,
+    "invalid_attempts": 0,
+    "method_novelty": 0.854054054054054,
+    "oracle_seconds": 5.938571603561286,
+    "parent_improvement": 0.0,
+    "parent_improvement_applicable": false,
+    "per_task": {
+      "deco_hop": {
+        "auc": 0.5846852115378859,
+        "final_top1": 0.598857914773425,
+        "oracle_seconds": 3.438265962060541,
+        "validity": 1.0,
+        "wall_seconds": 164.49100433295825
+      },
+      "drd2_docking": {
+        "auc": 0.5249544077743328,
+        "final_top1": 0.8223562292836762,
+        "oracle_seconds": 0.946836145943962,
+        "validity": 1.0,
+        "wall_seconds": 161.09099280904047
+      },
+      "median_2": {
+        "auc": 0.17467408669522927,
+        "final_top1": 0.19158901118370336,
+        "oracle_seconds": 0.22327123599825427,
+        "validity": 1.0,
+        "wall_seconds": 160.63453295396175
+      },
+      "sitagliptin_mpo": {
+        "auc": 0.15632859900302917,
+        "final_top1": 0.20789260957622438,
+        "oracle_seconds": 0.7132881553261541,
+        "validity": 1.0,
+        "wall_seconds": 160.28742040903307
+      },
+      "zaleplon_mpo": {
+        "auc": 0.34587001953136803,
+        "final_top1": 0.3566472680179669,
+        "oracle_seconds": 0.6169101042323746,
+        "validity": 1.0,
+        "wall_seconds": 165.34185137000168
+      }
+    },
+    "proposal_acceptance_efficiency": 1.0,
+    "proposal_attempts": 1450,
+    "sample_efficiency_auc": 0.35730246490836903,
+    "val_score": 0.435468606566999,
+    "validity": 1.0,
+    "wall_seconds": 812.0323589409818
+  },
+  "node_sha": "166f553587bf36fc7bafd6546259c3fb25aef1cb",
+  "operator": "draft",
+  "pair": "COWBOYS latent Bayesian optimization + GIBBON joint batch-information-tilted SELFIES-VAE pCN generation",
+  "research_parent": null,
+  "resource_audit": {
+    "allocation": {
+      "acquired_at": "2026-08-27T09:41:32.717534+00:00",
+      "cpu_cores": 6,
+      "device": "cuda",
+      "enforcement": "slurm-step",
+      "gpu_count": 1,
+      "gpu_id": null,
+      "gpu_memory_mb": 46068,
+      "gpu_pool_id": "0",
+      "memory_mb": 16000,
+      "resource_id": "cuda-0",
+      "resource_index": 0,
+      "run_tag": "new_b",
+      "schema_version": 1,
+      "slot": 2
+    },
+    "compliance_only": true,
+    "device": "cuda",
+    "usage": {
+      "cpu_cores": 6,
+      "cuda_visible_devices": "0",
+      "device": "cuda",
+      "hostname": "agc07",
+      "platform": "Linux-4.18.0-553.148.1.el8_10.x86_64-x86_64-with-glibc2.28",
+      "task_workers": 1,
+      "wall_seconds": 812.0323589409818
+    }
+  },
+  "schema_version": 2,
+  "selection": {
+    "evidence": {
+      "method_novelty": 0.854054054054054
+    },
+    "focus_anchor_node": null,
+    "focus_id": null,
+    "human_feedback_ids": [],
+    "human_intervention_ids": [],
+    "intent": {
+      "change_tags": [
+        "logpi-to-gibbon",
+        "joint-batch-acquisition",
+        "correlation-aware-pcn"
+      ],
+      "expected_effects": [
+        {
+          "direction": "increase",
+          "metric": "val_score",
+          "minimum_effect": 0.01
+        },
+        {
+          "direction": "increase",
+          "metric": "sample_efficiency_auc",
+          "minimum_effect": 0.005
+        }
+      ],
+      "focus_id": null,
+      "hypothesis": "After every accepted batch, refitting a task-local Tanimoto GP and replacing COWBOYS' independent LogPI targets with one ten-latent GIBBON log density—five Gumbel max-value samples for per-molecule information gain plus the half-log-determinant of the GP posterior correlation matrix—will let prior-preserving pCN jointly generate diverse de novo molecules from a frozen SELFIES-VAE without corpus reranking, increasing terminal val_score within 300 calls.",
+      "intent_signature": "39e68df5eb0096609d9ad9b0f530812c966754fb90c0828729a23f7287d3f8d0",
+      "method_references": [
+        {
+          "kind": "paper",
+          "supports": "base method: decoupled SELFIES-VAE generation and molecular structure GP combined as a GP-tilted prior sampled through pCN",
+          "title": "Return of the Latent Space COWBOYS: Re-thinking the use of VAEs for Bayesian Optimisation of Structured Spaces",
+          "url": "https://proceedings.mlr.press/v267/moss25a.html"
+        },
+        {
+          "kind": "code",
+          "supports": "base method: official implementation of COWBOYS' task-local Tanimoto GP and prior-preserving de novo pCN sampler",
+          "title": "ROTLSC",
+          "url": "https://github.com/henrymoss/ROTLSC"
+        },
+        {
+          "kind": "paper",
+          "supports": "improvement: computationally lightweight max-value information gain for joint batch Bayesian optimization in non-Euclidean structured spaces, including molecular search, with a posterior-correlation diversity term",
+          "title": "GIBBON: General-purpose Information-Based Bayesian Optimisation",
+          "url": "https://jmlr.org/papers/v22/21-0120.html"
+        }
+      ],
+      "pair": "COWBOYS latent Bayesian optimization + GIBBON joint batch-information-tilted SELFIES-VAE pCN generation",
+      "parent_node": "",
+      "required_methods": {}
+    },
+    "phase": "regular",
+    "policy_revision": 0,
+    "policy_snapshot_hash": "14129fbadca7ca11b123b2c62bc7d12a0e89652c8ce93ebd06eb6967c2cffdf5",
+    "policy_version": "graph-policy-v2",
+    "reason": "autonomous portfolio novelty exploration; bound highest-novelty eligible idea (0.854054)",
+    "round": 3,
+    "selected_parent": null,
+    "shortlist": [],
+    "super_cycle": 2,
+    "ticket_id": "r0003-novel_method-1",
+    "ticket_role": "novel_method"
+  },
+  "standard": true,
+  "target_sha": null,
+  "total_oracle_evaluations": 1500,
+  "validation": {
+    "candidate_fingerprint": "3ca73aacfa1ad3caafcc18ae5c697abe27553004494d5794c31f871376cb9a80",
+    "evaluation_contract_error": null,
+    "evaluation_contract_valid": true,
+    "replica_index": 1,
+    "sample_efficiency_auc_std": 0.0,
+    "successful_replica_count": 1,
+    "trusted_execution": true,
+    "val_score_std": 0.0
+  }
+}

@@ -1,0 +1,272 @@
+{
+  "artifact_sha": "50f6cd2",
+  "edge_type": "research_parent",
+  "effects": {
+    "analyzer_verdict": "refuted",
+    "expected_effects": [
+      {
+        "direction": "increase",
+        "metric": "val_score",
+        "minimum_effect": 0.01
+      },
+      {
+        "direction": "increase",
+        "metric": "sample_efficiency_auc",
+        "minimum_effect": 0.005
+      }
+    ],
+    "mechanism_verdict": "refuted",
+    "observed_effects": [
+      {
+        "current": 0.331493451996791,
+        "delta": -0.138460171714542,
+        "direction": "increase",
+        "metric": "val_score",
+        "minimum_effect": 0.01,
+        "outcome": "refuted",
+        "parent": 0.469953623711333
+      },
+      {
+        "current": 0.3019810701593034,
+        "delta": -0.06398617184225786,
+        "direction": "increase",
+        "metric": "sample_efficiency_auc",
+        "minimum_effect": 0.005,
+        "outcome": "refuted",
+        "parent": 0.3659672420015613
+      }
+    ],
+    "overall_outcome": "not_improved",
+    "schema_version": 1,
+    "val_score_delta": -0.138460171714542
+  },
+  "evaluation_status": "ok",
+  "finalized_at": "2026-08-29T12:17:44.807488+00:00",
+  "finding": "refuted — The valid node reduced val_score from 0.469953623711333 to 0.331493451996791 (delta -0.138460171714542) and macro sample-efficiency AUC from 0.3659672420015613 to 0.3019810701593034 (delta -0.06398617184225786), missing both registered gains; Top-1 changed by +0.022609 zaleplon, +0.002291 deco, -0.831733 DRD2, +0.006680 median_2, and +0.107852 sitagliptin, so the severe DRD2 collapse outweighed four improvements, while duplicate and invalid rates remained zero and wall time increased from 355.65 to 402.41 seconds. The starvation mechanism executed in 5/5 runs through 17 exact-yield-triggered expansions, replacing all 440 parent unconditional selections with subspace selections; CUDA was correctly routed to logical cuda:0 and all fixed-profile checks passed without an evident resource breach.",
+  "hypothesis": "The parent's score-only controller requires eight consecutive non-improving batches to open each nested BAxUS scope even after the decoder's current local image is exhausted (48/145 batches produced fewer than ten canonical unseen local molecules, forcing 440/1,450 unconditional selections, while 64-D and 128-D never ran); using exact canonical local yield as a second persistent scope trigger that, within the same suggest call, irreversibly advances, refits, and regenerates through larger nested dimensions before permitting bounded unconditional fill will replace starved prior calls with task-conditioned Thompson candidates from newly exposed latent coordinates and increase val_score by at least 0.01.",
+  "lifecycle_status": "finalized",
+  "method_references": [
+    {
+      "kind": "paper",
+      "supports": "base method: exact reconstruction of evaluated molecules in latent space and potential-aware selection of local trust-region anchors",
+      "title": "Inversion-based Latent Bayesian Optimization",
+      "url": "https://arxiv.org/abs/2411.05330"
+    },
+    {
+      "kind": "code",
+      "supports": "base method: official implementation of the InvBO inversion and local latent Bayesian-optimization loop",
+      "title": "mlvlab/InvBO",
+      "url": "https://github.com/mlvlab/InvBO"
+    },
+    {
+      "kind": "paper",
+      "supports": "improvement: adaptive nested random subspaces that begin low-dimensional and expand without permanently excluding relevant coordinates",
+      "title": "Increasing the Scope as You Learn: Adaptive Bayesian Optimization in Nested Subspaces",
+      "url": "https://arxiv.org/abs/2304.11468"
+    },
+    {
+      "kind": "code",
+      "supports": "improvement: official nested-subspace construction, failure-driven scope adaptation, and Thompson-sampling components",
+      "title": "lpapenme/BAxUS",
+      "url": "https://github.com/lpapenme/BAxUS"
+    }
+  ],
+  "method_tags": {
+    "acquisition_mechanism": [
+      "potential-aware-anchor",
+      "subspace-thompson-sampling"
+    ],
+    "base_method": "invbo",
+    "change_tags": [
+      "decoder-support-triggered-baxus-expansion",
+      "within-batch-nested-subspace-starvation-recovery"
+    ],
+    "learning_mechanism": [
+      "decoder-inversion",
+      "nested-random-subspaces",
+      "task-local-gp"
+    ],
+    "paradigm": "latent-bo",
+    "proposal_mechanism": "nested-subspace-trust-region",
+    "representation": "selfies-vae"
+  },
+  "metrics": {
+    "accepted_attempts": 1450,
+    "budget_full_attempts": 0,
+    "duplicate_attempts": 0,
+    "duplicate_rate": 0.0,
+    "invalid_attempts": 0,
+    "method_novelty": 0.4588235294117647,
+    "oracle_seconds": 10.575804830295965,
+    "parent_improvement": -0.138460171714542,
+    "parent_improvement_applicable": true,
+    "per_task": {
+      "deco_hop": {
+        "auc": 0.5566701672979151,
+        "final_top1": 0.5636782044007314,
+        "oracle_seconds": 6.004748514853418,
+        "validity": 1.0,
+        "wall_seconds": 82.98381772800349
+      },
+      "drd2_docking": {
+        "auc": 0.05355713388263025,
+        "final_top1": 0.0772281035982232,
+        "oracle_seconds": 1.75139315193519,
+        "validity": 1.0,
+        "wall_seconds": 96.3662813869305
+      },
+      "median_2": {
+        "auc": 0.17329171243046854,
+        "final_top1": 0.17774120927429976,
+        "oracle_seconds": 0.41712413798086345,
+        "validity": 1.0,
+        "wall_seconds": 84.55760864308104
+      },
+      "sitagliptin_mpo": {
+        "auc": 0.3207532770392415,
+        "final_top1": 0.39222030315181927,
+        "oracle_seconds": 1.259795701596886,
+        "validity": 1.0,
+        "wall_seconds": 69.05017632618546
+      },
+      "zaleplon_mpo": {
+        "auc": 0.40563306014626155,
+        "final_top1": 0.4465994395588833,
+        "oracle_seconds": 1.1427433239296079,
+        "validity": 1.0,
+        "wall_seconds": 69.26420977711678
+      }
+    },
+    "proposal_acceptance_efficiency": 1.0,
+    "proposal_attempts": 1450,
+    "sample_efficiency_auc": 0.3019810701593034,
+    "val_score": 0.331493451996791,
+    "validity": 1.0,
+    "wall_seconds": 402.41211451007985
+  },
+  "node_sha": "50f6cd2d87cc7c471cd95a23b1385d2364024ceb",
+  "operator": "improve",
+  "pair": "InvBO latent Bayesian optimization + BAxUS nested-subspace SELFIES-VAE trust-region generation",
+  "research_parent": "bd40ce9b40a0e3a05154de54e9c040cef161542b",
+  "resource_audit": {
+    "allocation": {
+      "acquired_at": "2026-08-29T11:58:48.121970+00:00",
+      "cpu_cores": 6,
+      "device": "cuda",
+      "enforcement": "slurm-step",
+      "gpu_count": 1,
+      "gpu_id": null,
+      "gpu_memory_mb": 46068,
+      "gpu_pool_id": "0",
+      "memory_mb": 16000,
+      "resource_id": "cuda-0",
+      "resource_index": 0,
+      "run_tag": "new_b",
+      "schema_version": 1,
+      "slot": 1
+    },
+    "compliance_only": true,
+    "device": "cuda",
+    "usage": {
+      "cpu_cores": 6,
+      "cuda_visible_devices": "0",
+      "device": "cuda",
+      "hostname": "agc08",
+      "platform": "Linux-4.18.0-553.148.1.el8_10.x86_64-x86_64-with-glibc2.28",
+      "task_workers": 1,
+      "wall_seconds": 402.41211451007985
+    }
+  },
+  "schema_version": 2,
+  "selection": {
+    "evidence": {
+      "balance_bonus": 1.0,
+      "compensation_score": 0.8409860871133998,
+      "effective_lineage_load": 0,
+      "historical_load": 0,
+      "lineage_best_val_score": 0.469953623711333,
+      "lineage_compensation_weights": {
+        "balance": 0.7,
+        "val_score": 0.3
+      },
+      "lineage_min_val_score": 0.35,
+      "maximum_eligible_lineage_load": 34,
+      "provisional_active_round_reservations": 0,
+      "selected_candidate_sha": "bd40ce9b40a0e3a05154de54e9c040cef161542b",
+      "selected_fingerprint": "f2c17e03eea9bd1889c8b51f101bfc022ac70963a04d436304e779641a63a40f",
+      "selected_lineage_root": "bd40ce9b40a0e3a05154de54e9c040cef161542b",
+      "selector": "lineage_compensation"
+    },
+    "focus_anchor_node": null,
+    "focus_id": null,
+    "human_feedback_ids": [],
+    "human_intervention_ids": [],
+    "intent": {
+      "change_tags": [
+        "decoder-support-triggered-baxus-expansion",
+        "within-batch-nested-subspace-starvation-recovery"
+      ],
+      "expected_effects": [
+        {
+          "direction": "increase",
+          "metric": "val_score",
+          "minimum_effect": 0.01
+        },
+        {
+          "direction": "increase",
+          "metric": "sample_efficiency_auc",
+          "minimum_effect": 0.005
+        }
+      ],
+      "focus_id": null,
+      "hypothesis": "The parent's score-only controller requires eight consecutive non-improving batches to open each nested BAxUS scope even after the decoder's current local image is exhausted (48/145 batches produced fewer than ten canonical unseen local molecules, forcing 440/1,450 unconditional selections, while 64-D and 128-D never ran); using exact canonical local yield as a second persistent scope trigger that, within the same suggest call, irreversibly advances, refits, and regenerates through larger nested dimensions before permitting bounded unconditional fill will replace starved prior calls with task-conditioned Thompson candidates from newly exposed latent coordinates and increase val_score by at least 0.01.",
+      "intent_signature": "0a6a1a0248e8ba807459d2e8d1ee252809255abff37ed71a257405ce2658d8a4",
+      "method_references": [],
+      "pair": "InvBO latent Bayesian optimization + BAxUS nested-subspace SELFIES-VAE trust-region generation",
+      "parent_node": "bd40ce9b40a0e3a05154de54e9c040cef161542b",
+      "required_methods": {}
+    },
+    "phase": "regular",
+    "policy_revision": 2,
+    "policy_snapshot_hash": "5f3bda297fcb9a55419b25ad74e570995e131610f93f7b5d76dafaaa0e783925",
+    "policy_version": "graph-policy-v2",
+    "reason": "quality-gated lineage compensation: 0.7 * low-load balance bonus + 0.3 * lineage-best val_score",
+    "round": 24,
+    "selected_parent": "bd40ce9b40a0e3a05154de54e9c040cef161542b",
+    "shortlist": [
+      {
+        "balance_bonus": 1.0,
+        "compensation_score": 0.8409860871133998,
+        "effective_lineage_load": 0,
+        "fingerprint": "f2c17e03eea9bd1889c8b51f101bfc022ac70963a04d436304e779641a63a40f",
+        "historical_load": 0,
+        "lineage_best_val_score": 0.469953623711333,
+        "lineage_root": "bd40ce9b40a0e3a05154de54e9c040cef161542b",
+        "maximum_eligible_lineage_load": 34,
+        "node_sha": "bd40ce9b40a0e3a05154de54e9c040cef161542b",
+        "pair": "InvBO latent Bayesian optimization + BAxUS nested-subspace SELFIES-VAE trust-region generation",
+        "provisional_active_round_reservations": 0,
+        "sample_efficiency_auc": 0.3659672420015613,
+        "val_score": 0.469953623711333,
+        "val_score_std": 0.0,
+        "validation_count": 1
+      }
+    ],
+    "super_cycle": 12,
+    "ticket_id": "r0024-lineage_compensation-1",
+    "ticket_role": "lineage_compensation"
+  },
+  "standard": true,
+  "target_sha": null,
+  "total_oracle_evaluations": 1500,
+  "validation": {
+    "candidate_fingerprint": "48d650d7d7463dca60d86c294dc71f5f2fe778b02dab71712d9f3c34cb917132",
+    "evaluation_contract_error": null,
+    "evaluation_contract_valid": true,
+    "replica_index": 1,
+    "sample_efficiency_auc_std": 0.0,
+    "successful_replica_count": 1,
+    "trusted_execution": true,
+    "val_score_std": 0.0
+  }
+}

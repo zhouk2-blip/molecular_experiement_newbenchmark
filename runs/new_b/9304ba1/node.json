@@ -1,0 +1,265 @@
+{
+  "artifact_sha": "9304ba1",
+  "edge_type": "research_root",
+  "effects": {
+    "analyzer_verdict": "inconclusive",
+    "expected_effects": [
+      {
+        "direction": "increase",
+        "metric": "val_score",
+        "minimum_effect": 0.01
+      },
+      {
+        "direction": "increase",
+        "metric": "sample_efficiency_auc",
+        "minimum_effect": 0.01
+      }
+    ],
+    "mechanism_verdict": "inconclusive",
+    "observed_effects": [
+      {
+        "current": 0.482786832373338,
+        "delta": null,
+        "direction": "increase",
+        "metric": "val_score",
+        "minimum_effect": 0.01,
+        "outcome": "inconclusive",
+        "parent": null
+      },
+      {
+        "current": 0.3623223772630274,
+        "delta": null,
+        "direction": "increase",
+        "metric": "sample_efficiency_auc",
+        "minimum_effect": 0.01,
+        "outcome": "inconclusive",
+        "parent": null
+      }
+    ],
+    "overall_outcome": "no_parent_baseline",
+    "schema_version": 1,
+    "val_score_delta": null
+  },
+  "evaluation_status": "ok",
+  "finalized_at": "2026-08-27T12:28:26.642248+00:00",
+  "finding": "inconclusive — The integrated Graph-GA/remasking/replay mechanism executed in 5/5 tasks and all 145 batches—both graph_ga_repair and direct_diffusion supplied every batch, with six rank-replay steps after every batch—and achieved val_score 0.482786832373338, macro AUC 0.36232237726302746, final Top-1 values 0.35603256150173446/0.624054256696885/0.9999956607868584/0.20232565955562798/0.2315260233255836, and zero evaluator duplicates or invalids in 191.41230508004082 seconds on correctly routed cuda:0; however, this research root has no parent or control, so neither preregistered +0.01 effect nor any per-task regression is measurable, and the macro result is dominated by the late near-perfect DRD2 result while median_2 and sitagliptin_mpo remain weak.",
+  "hypothesis": "Alternating top-quantile Graph-GA crossover and mutation with GenMol remasking of every edited SAFE fragment, while applying conservative empirical-rank-weighted masked-denoising replay after each observed batch to distill successful genetic and direct-diffusion molecules into a task-local denoiser, will turn rare high-scoring offspring into reusable fragment patterns and increase 300-call val_score.",
+  "lifecycle_status": "finalized",
+  "method_references": [
+    {
+      "kind": "paper",
+      "supports": "base method: de novo SAFE masked diffusion with molecular-context guidance and fragment remasking as the defining molecular proposal mechanism",
+      "title": "GenMol: A Drug Discovery Generalist with Discrete Diffusion",
+      "url": "https://proceedings.mlr.press/v267/lee25o.html"
+    },
+    {
+      "kind": "code",
+      "supports": "base method: official implementation of SAFE diffusion training, fragment-constrained generation, and goal-directed fragment remasking",
+      "title": "GenMol",
+      "url": "https://github.com/NVIDIA-BioNeMo/genmol"
+    },
+    {
+      "kind": "paper",
+      "supports": "improvement: alternating graph crossover and mutation with a learned generative policy, followed by rank-based off-policy replay that distills genetically discovered molecules",
+      "title": "Genetic-guided GFlowNets for Sample Efficient Molecular Optimization",
+      "url": "https://arxiv.org/abs/2402.05961"
+    },
+    {
+      "kind": "code",
+      "supports": "improvement: official implementation of graph-genetic offspring generation, rank-based replay, and coordination between genetic search and a molecular generative policy",
+      "title": "genetic_gfn",
+      "url": "https://github.com/hyeonahkimm/genetic_gfn"
+    }
+  ],
+  "method_tags": {
+    "acquisition_mechanism": [
+      "quantile-parent-selection",
+      "dual-generator-batch-allocation"
+    ],
+    "base_method": "genmol",
+    "change_tags": [
+      "graph-ga-offspring-injection",
+      "rank-replay-diffusion-distillation",
+      "remasking-genetic-repair"
+    ],
+    "learning_mechanism": [
+      "rank-weighted-denoising-replay",
+      "ga-to-diffusion-distillation"
+    ],
+    "paradigm": "genetic-diffusion-hybrid",
+    "proposal_mechanism": "graph-ga-seeded-fragment-remasking",
+    "representation": "safe-fragment-sequences"
+  },
+  "metrics": {
+    "accepted_attempts": 1450,
+    "budget_full_attempts": 0,
+    "duplicate_attempts": 0,
+    "duplicate_rate": 0.0,
+    "invalid_attempts": 0,
+    "method_novelty": 0.9624999999999999,
+    "oracle_seconds": 16.401841948041692,
+    "parent_improvement": 0.0,
+    "parent_improvement_applicable": false,
+    "per_task": {
+      "deco_hop": {
+        "auc": 0.6087642803755285,
+        "final_top1": 0.624054256696885,
+        "oracle_seconds": 14.059721712954342,
+        "validity": 1.0,
+        "wall_seconds": 53.17187879298581
+      },
+      "drd2_docking": {
+        "auc": 0.48408839710603807,
+        "final_top1": 0.9999956607868584,
+        "oracle_seconds": 0.9169331341981888,
+        "validity": 1.0,
+        "wall_seconds": 35.106357810029294
+      },
+      "median_2": {
+        "auc": 0.191751468021605,
+        "final_top1": 0.20232565955562798,
+        "oracle_seconds": 0.21101236599497497,
+        "validity": 1.0,
+        "wall_seconds": 34.6631734049879
+      },
+      "sitagliptin_mpo": {
+        "auc": 0.19119121092331193,
+        "final_top1": 0.2315260233255836,
+        "oracle_seconds": 0.6552606860059313,
+        "validity": 1.0,
+        "wall_seconds": 33.619021316000726
+      },
+      "zaleplon_mpo": {
+        "auc": 0.33581652988865357,
+        "final_top1": 0.35603256150173446,
+        "oracle_seconds": 0.5589140488882549,
+        "validity": 1.0,
+        "wall_seconds": 34.645525278989226
+      }
+    },
+    "proposal_acceptance_efficiency": 1.0,
+    "proposal_attempts": 1450,
+    "sample_efficiency_auc": 0.3623223772630274,
+    "val_score": 0.482786832373338,
+    "validity": 1.0,
+    "wall_seconds": 191.41230508004082
+  },
+  "node_sha": "9304ba1cc13e4f8e712b176925e0ca83cfab4e3a",
+  "operator": "draft",
+  "pair": "GenMol masked discrete-diffusion optimization + Graph-GA offspring injection, GenMol fragment repair, and rank-weighted denoising replay",
+  "research_parent": null,
+  "resource_audit": {
+    "allocation": {
+      "acquired_at": "2026-08-27T11:27:10.396301+00:00",
+      "cpu_cores": 6,
+      "device": "cuda",
+      "enforcement": "slurm-step",
+      "gpu_count": 1,
+      "gpu_id": null,
+      "gpu_memory_mb": 46068,
+      "gpu_pool_id": "0",
+      "memory_mb": 16000,
+      "resource_id": "cuda-0",
+      "resource_index": 0,
+      "run_tag": "new_b",
+      "schema_version": 1,
+      "slot": 2
+    },
+    "compliance_only": true,
+    "device": "cuda",
+    "usage": {
+      "cpu_cores": 6,
+      "cuda_visible_devices": "0",
+      "device": "cuda",
+      "hostname": "agc07",
+      "platform": "Linux-4.18.0-553.148.1.el8_10.x86_64-x86_64-with-glibc2.28",
+      "task_workers": 1,
+      "wall_seconds": 191.41230508004082
+    }
+  },
+  "schema_version": 2,
+  "selection": {
+    "evidence": {
+      "method_novelty": 0.9624999999999999
+    },
+    "focus_anchor_node": null,
+    "focus_id": null,
+    "human_feedback_ids": [],
+    "human_intervention_ids": [],
+    "intent": {
+      "change_tags": [
+        "graph-ga-offspring-injection",
+        "rank-replay-diffusion-distillation",
+        "remasking-genetic-repair"
+      ],
+      "expected_effects": [
+        {
+          "direction": "increase",
+          "metric": "val_score",
+          "minimum_effect": 0.01
+        },
+        {
+          "direction": "increase",
+          "metric": "sample_efficiency_auc",
+          "minimum_effect": 0.01
+        }
+      ],
+      "focus_id": null,
+      "hypothesis": "Alternating top-quantile Graph-GA crossover and mutation with GenMol remasking of every edited SAFE fragment, while applying conservative empirical-rank-weighted masked-denoising replay after each observed batch to distill successful genetic and direct-diffusion molecules into a task-local denoiser, will turn rare high-scoring offspring into reusable fragment patterns and increase 300-call val_score.",
+      "intent_signature": "6c5226136faa1be07ad39effff9fc023ff0dae58d4bcb8b803a10a37f6473406",
+      "method_references": [
+        {
+          "kind": "paper",
+          "supports": "SAFE masked discrete diffusion, bidirectional decoding, and fragment remasking",
+          "title": "GenMol: A Drug Discovery Generalist with Discrete Diffusion",
+          "url": "https://proceedings.mlr.press/v267/lee25o.html"
+        },
+        {
+          "kind": "code",
+          "supports": "official SAFE diffusion training, fragment-constrained sampling, and goal-directed remasking implementation",
+          "title": "GenMol",
+          "url": "https://github.com/NVIDIA-BioNeMo/genmol"
+        },
+        {
+          "kind": "paper",
+          "supports": "distilling graph-genetic discoveries into an off-policy molecular generator for sample-efficient optimization",
+          "title": "Genetic-guided GFlowNets for Sample Efficient Molecular Optimization",
+          "url": "https://arxiv.org/abs/2402.05961"
+        },
+        {
+          "kind": "code",
+          "supports": "official graph crossover, mutation, rank replay, and genetic-generator coordination implementation",
+          "title": "genetic_gfn",
+          "url": "https://github.com/hyeonahkimm/genetic_gfn"
+        }
+      ],
+      "pair": "GenMol masked discrete-diffusion optimization + Graph-GA offspring injection, GenMol fragment repair, and rank-weighted denoising replay",
+      "parent_node": "",
+      "required_methods": {}
+    },
+    "phase": "regular",
+    "policy_revision": 0,
+    "policy_snapshot_hash": "0eab19bb03cade379fb7f4813f57ade232a5dac7ecc202a0cc1bb925120a64ba",
+    "policy_version": "graph-policy-v2",
+    "reason": "autonomous portfolio novelty exploration; bound highest-novelty eligible idea (0.962500)",
+    "round": 4,
+    "selected_parent": null,
+    "shortlist": [],
+    "super_cycle": 2,
+    "ticket_id": "r0004-novel_method-1",
+    "ticket_role": "novel_method"
+  },
+  "standard": true,
+  "target_sha": null,
+  "total_oracle_evaluations": 1500,
+  "validation": {
+    "candidate_fingerprint": "1ac15091e7a1a20558af58dcea6849f87fcea5f5e1418b0c97a4d1ced1dd2a2b",
+    "evaluation_contract_error": null,
+    "evaluation_contract_valid": true,
+    "replica_index": 1,
+    "sample_efficiency_auc_std": 0.0,
+    "successful_replica_count": 1,
+    "trusted_execution": true,
+    "val_score_std": 0.0
+  }
+}

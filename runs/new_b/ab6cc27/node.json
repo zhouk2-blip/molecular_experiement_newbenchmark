@@ -1,0 +1,240 @@
+{
+  "artifact_sha": "ab6cc27",
+  "edge_type": "research_root",
+  "effects": {
+    "analyzer_verdict": "inconclusive",
+    "expected_effects": [
+      {
+        "direction": "increase",
+        "metric": "val_score",
+        "minimum_effect": 0.01
+      },
+      {
+        "direction": "increase",
+        "metric": "sample_efficiency_auc",
+        "minimum_effect": 0.005
+      }
+    ],
+    "mechanism_verdict": "inconclusive",
+    "observed_effects": [
+      {
+        "current": 0.442425490196777,
+        "delta": null,
+        "direction": "increase",
+        "metric": "val_score",
+        "minimum_effect": 0.01,
+        "outcome": "inconclusive",
+        "parent": null
+      },
+      {
+        "current": 0.3186060848829918,
+        "delta": null,
+        "direction": "increase",
+        "metric": "sample_efficiency_auc",
+        "minimum_effect": 0.005,
+        "outcome": "inconclusive",
+        "parent": null
+      }
+    ],
+    "overall_outcome": "no_parent_baseline",
+    "schema_version": 1,
+    "val_score_delta": null
+  },
+  "evaluation_status": "ok",
+  "finalized_at": "2026-08-27T08:23:12.020951+00:00",
+  "finding": "inconclusive — The BARK/BRICS LogPI-pCN mechanism executed in all 5/5 tasks, yielding val_score 0.442425 with zero duplicate or invalid attempts in 708.5 seconds, but this parentless draft provides no control for either registered improvement and its late proposals became largely shared across unrelated tasks.",
+  "hypothesis": "An after-every-batch MCMC posterior over shallow BARK tree-agreement GP kernels on binary BRICS-fragment incidence plus standardized physicochemical descriptors, used to posterior-average COWBOYS LogPI across elite-seeded SELFIES-VAE pCN chains, will identify sparse fragment–descriptor interactions and preserve calibrated structural uncertainty from ten labels, increasing 300-call val_score.",
+  "lifecycle_status": "finalized",
+  "method_references": [
+    {
+      "kind": "paper",
+      "supports": "base method: separately trained SELFIES-VAE generator and structure-space GP combined by a Bayesian update, with de novo proposals drawn by pCN MCMC",
+      "title": "Return of the Latent Space COWBOYS: Re-thinking the use of VAEs for Bayesian Optimisation of Structured Spaces",
+      "url": "https://proceedings.mlr.press/v267/moss25a.html"
+    },
+    {
+      "kind": "code",
+      "supports": "base method: official COWBOYS implementation of the decoupled surrogate, LogPI acquisition, and pCN proposal loop",
+      "title": "ROTLSC",
+      "url": "https://github.com/henrymoss/ROTLSC"
+    },
+    {
+      "kind": "paper",
+      "supports": "improvement: tree-agreement Gaussian-process kernels and MCMC uncertainty over both function values and tree structure for sparse mixed-feature feedback",
+      "title": "BARK: A Fully Bayesian Tree Kernel for Black-box Optimization",
+      "url": "https://proceedings.mlr.press/v267/boyne25a.html"
+    },
+    {
+      "kind": "code",
+      "supports": "improvement: official implementation of BARK tree-kernel construction and posterior MCMC; only these surrogate components are adapted, while COWBOYS pCN remains the acquisition optimizer",
+      "title": "TobyBoyne/bark",
+      "url": "https://github.com/TobyBoyne/bark"
+    }
+  ],
+  "method_tags": {
+    "acquisition_mechanism": [
+      "posterior-averaged-logpi"
+    ],
+    "base_method": "cowboys",
+    "change_tags": [
+      "tanimoto-to-tree-agreement-gp",
+      "nonlinear-substructure-interactions",
+      "kernel-structure-uncertainty"
+    ],
+    "learning_mechanism": [
+      "fully-bayesian-tree-kernel",
+      "tree-structure-mcmc",
+      "decoupled-generator-surrogate"
+    ],
+    "paradigm": "latent-bo",
+    "proposal_mechanism": "bark-posterior-tilted-pcn",
+    "representation": "brics-fragment-incidence-mixed-descriptors"
+  },
+  "metrics": {
+    "accepted_attempts": 1450,
+    "budget_full_attempts": 0,
+    "duplicate_attempts": 0,
+    "duplicate_rate": 0.0,
+    "invalid_attempts": 0,
+    "method_novelty": 0.9086956521739129,
+    "oracle_seconds": 221.47844203189015,
+    "parent_improvement": 0.0,
+    "parent_improvement_applicable": false,
+    "per_task": {
+      "deco_hop": {
+        "auc": 0.5669370468976548,
+        "final_top1": 0.567681126504656,
+        "oracle_seconds": 218.9054434262216,
+        "validity": 1.0,
+        "wall_seconds": 316.10239490296226
+      },
+      "drd2_docking": {
+        "auc": 0.3283826145370091,
+        "final_top1": 0.8652159370330966,
+        "oracle_seconds": 0.9492318071424961,
+        "validity": 1.0,
+        "wall_seconds": 97.90239638602361
+      },
+      "median_2": {
+        "auc": 0.1681478574747201,
+        "final_top1": 0.17556860936882124,
+        "oracle_seconds": 0.21082416514400393,
+        "validity": 1.0,
+        "wall_seconds": 96.43828657496488
+      },
+      "sitagliptin_mpo": {
+        "auc": 0.15903802399998881,
+        "final_top1": 0.18940690903644972,
+        "oracle_seconds": 0.7751573380082846,
+        "validity": 1.0,
+        "wall_seconds": 96.92557221103925
+      },
+      "zaleplon_mpo": {
+        "auc": 0.37052488150558616,
+        "final_top1": 0.41425486904086145,
+        "oracle_seconds": 0.6377852953737602,
+        "validity": 1.0,
+        "wall_seconds": 100.89887461299077
+      }
+    },
+    "proposal_acceptance_efficiency": 1.0,
+    "proposal_attempts": 1450,
+    "sample_efficiency_auc": 0.3186060848829918,
+    "val_score": 0.442425490196777,
+    "validity": 1.0,
+    "wall_seconds": 708.5243749159854
+  },
+  "node_sha": "ab6cc277cc66af48fcc9e44745613aa826500819",
+  "operator": "draft",
+  "pair": "COWBOYS latent Bayesian optimization + BRICS-fragment/descriptor BARK-GP-tilted SELFIES-VAE pCN generation",
+  "research_parent": null,
+  "resource_audit": {
+    "allocation": {
+      "acquired_at": "2026-08-27T08:04:23.950277+00:00",
+      "cpu_cores": 6,
+      "device": "cuda",
+      "enforcement": "slurm-step",
+      "gpu_count": 1,
+      "gpu_id": null,
+      "gpu_memory_mb": 46068,
+      "gpu_pool_id": "3",
+      "memory_mb": 16000,
+      "resource_id": "cuda-3",
+      "resource_index": 3,
+      "run_tag": "new_b",
+      "schema_version": 1,
+      "slot": 2
+    },
+    "compliance_only": true,
+    "device": "cuda",
+    "usage": {
+      "cpu_cores": 6,
+      "cuda_visible_devices": "0",
+      "device": "cuda",
+      "hostname": "agc07",
+      "platform": "Linux-4.18.0-553.148.1.el8_10.x86_64-x86_64-with-glibc2.28",
+      "task_workers": 1,
+      "wall_seconds": 708.5243749159854
+    }
+  },
+  "schema_version": 2,
+  "selection": {
+    "evidence": {
+      "method_novelty": 0.9086956521739129
+    },
+    "focus_anchor_node": null,
+    "focus_id": null,
+    "human_feedback_ids": [],
+    "human_intervention_ids": [],
+    "intent": {
+      "change_tags": [
+        "tanimoto-to-tree-agreement-gp",
+        "nonlinear-substructure-interactions",
+        "kernel-structure-uncertainty"
+      ],
+      "expected_effects": [
+        {
+          "direction": "increase",
+          "metric": "val_score",
+          "minimum_effect": 0.01
+        },
+        {
+          "direction": "increase",
+          "metric": "sample_efficiency_auc",
+          "minimum_effect": 0.005
+        }
+      ],
+      "focus_id": null,
+      "hypothesis": "An after-every-batch MCMC posterior over shallow BARK tree-agreement GP kernels on binary BRICS-fragment incidence plus standardized physicochemical descriptors, used to posterior-average COWBOYS LogPI across elite-seeded SELFIES-VAE pCN chains, will identify sparse fragment–descriptor interactions and preserve calibrated structural uncertainty from ten labels, increasing 300-call val_score.",
+      "intent_signature": "3e431921022940d761b1e941271bd9132710065abe785490d6e76d1f46baa361",
+      "method_references": [],
+      "pair": "COWBOYS latent Bayesian optimization + BRICS-fragment/descriptor BARK-GP-tilted SELFIES-VAE pCN generation",
+      "parent_node": "",
+      "required_methods": {}
+    },
+    "phase": "regular",
+    "policy_revision": 0,
+    "policy_snapshot_hash": "c68da2b550ab50e3520a6ca251fc3b42de84a5baa3c822153ad4492c6edd5bc6",
+    "policy_version": "graph-policy-v2",
+    "reason": "autonomous portfolio novelty exploration; bound highest-novelty eligible idea (0.908696)",
+    "round": 2,
+    "selected_parent": null,
+    "shortlist": [],
+    "super_cycle": 1,
+    "ticket_id": "r0002-novel_method-1",
+    "ticket_role": "novel_method"
+  },
+  "standard": true,
+  "target_sha": null,
+  "total_oracle_evaluations": 1500,
+  "validation": {
+    "candidate_fingerprint": "66ced43a78de08ea2cd834220a4d3ef02db477085d1c0665452016bc0cb6c0b4",
+    "evaluation_contract_error": null,
+    "evaluation_contract_valid": true,
+    "replica_index": 1,
+    "sample_efficiency_auc_std": 0.0,
+    "successful_replica_count": 1,
+    "trusted_execution": true,
+    "val_score_std": 0.0
+  }
+}

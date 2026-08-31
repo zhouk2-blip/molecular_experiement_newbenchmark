@@ -1,0 +1,13 @@
+{
+  "schema_version": 1,
+  "verdict": "refuted",
+  "finding": "refuted — Persistent coordinate lineages executed in 5/5 runs and all 145 batches, but val_score fell from 0.57007935480589 to 0.562051474857653 (-0.008027879948236949), missing the registered +0.005 effect. Parent→candidate final Top-1 was zaleplon 0.41605207864642335→0.48365594414624413 (+0.06760386549982067), deco_hop 0.6209977661950856→0.6234293339263872 (+0.002431567731301598), drd2 0.9737673334246956→0.9888457805322313 (+0.015078447107535697), median_2 0.2259039606109114→0.22970376378169644 (+0.0037998031707850155), and sitagliptin 0.6136756351523347→0.4846225519017067 (-0.12905308325062798), a severe regression that outweighs four gains. Sample-efficiency AUC improved from 0.40411126327371727 to 0.46864468620021704, duplicate and invalid rates remained zero, and wall time decreased from 912.5136103208642 to 752.3297114729648 seconds, but diagnostics do not substitute for val_score; CUDA routed correctly to logical cuda:0 with all isolation checks passing.",
+  "possible_failure_causes": [
+    "Only 219/1450 oracle-selected candidates carried lineage provenance, versus 533/1450 selected parent core-channel candidates; on sitagliptin the corresponding count fell from 94 to 37 across only 13/29 batches, so the unchanged LogEI/k-DPP selector provided sparse real-label exposure for compounding coordinate refinements.",
+    "Sitagliptin fragmented into 82 scaffold lineages with only 36 recorded head promotions and entered a moderately productive chemotype early but missed the parent's late 0.6136756351523347 branch; single-block edits plus eligibility restricted to heads still in the elite set may be too conservative for a multimodal tail requiring coordinated scaffold changes."
+  ],
+  "applicability_conditions": [
+    "Objectives with a stable BRICS core and approximately separable peripheral rewards, where sequential one-block edits can improve a chemotype without coordinated multi-fragment jumps.",
+    "Runs where scaffold identities remain consolidated and enough lineage descendants survive acquisition selection to receive repeated oracle feedback; the gains on zaleplon and drd2 are consistent with this regime."
+  ]
+}

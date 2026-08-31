@@ -1,0 +1,256 @@
+{
+  "artifact_sha": "8286101",
+  "edge_type": "research_parent",
+  "effects": {
+    "analyzer_verdict": "inconclusive",
+    "expected_effects": [
+      {
+        "direction": "increase",
+        "metric": "val_score",
+        "minimum_effect": 0.01
+      }
+    ],
+    "mechanism_verdict": "partially_supported",
+    "observed_effects": [
+      {
+        "current": 0.512649066109904,
+        "delta": 0.00996855456871304,
+        "direction": "increase",
+        "metric": "val_score",
+        "minimum_effect": 0.01,
+        "outcome": "partially_supported",
+        "parent": 0.502680511541191
+      }
+    ],
+    "overall_outcome": "improved",
+    "schema_version": 1,
+    "val_score_delta": 0.00996855456871304
+  },
+  "evaluation_status": "ok",
+  "finalized_at": "2026-08-27T15:29:40.865347+00:00",
+  "finding": "inconclusive — The attachment-typed multiview whole-fragment mechanism executed without fallback in all 145 batches across 5/5 runs and reduced locally filtered duplicate/invalid decodes from 10,447/1,337 to 997/7; val_score rose from 0.502680511541191 to 0.512649066109904 (+0.00996855456871304, above improvement_epsilon=0.0001 but narrowly below the registered +0.01). Final Top-1 changed from 0.44626306560331797 to 0.4546547989309981 on zaleplon, 0.6028403525954946 to 0.6037841888347696 on deco, 0.9999821149737186 to 0.9908067780400422 on DRD2, 0.2052134355069232 to 0.19899228307582253 on median, and 0.2591035890264995 to 0.3150072816678865 on sitagliptin; macro AUC fell from 0.42008577336104985 to 0.40089523353206785, evaluator duplicate/invalid rates remained zero, wall time fell from 381.42126093502156 to 364.2317401469918 seconds, and CUDA routed correctly to logical cuda:0 without an affecting resource breach.",
+  "hypothesis": "Despite the confirmed benefit of lineage-gain credit, the parent’s content-token repair locally discarded 11,784 of 18,365 decodes as canonical repeats or invalids, leaving incumbent EI to rank narrow syntactic neighborhoods; replacing token states with multiview-pretrained, attachment-typed whole-BRICS-fragment graph diffusion while preserving Graph-GA/direct lineage, gain-posterior acquisition, and rank replay will make normal-path remasks port-compatible motif substitutions and give the confirmed credit mechanism a broader chemically coherent transition pool, increasing val_score.",
+  "lifecycle_status": "finalized",
+  "method_references": [
+    {
+      "kind": "paper",
+      "supports": "base method: de novo SAFE masked diffusion with molecular-context guidance and fragment remasking as the defining molecular proposal mechanism",
+      "title": "GenMol: A Drug Discovery Generalist with Discrete Diffusion",
+      "url": "https://proceedings.mlr.press/v267/lee25o.html"
+    },
+    {
+      "kind": "code",
+      "supports": "base method: official implementation of SAFE diffusion training, fragment-constrained generation, and goal-directed fragment remasking",
+      "title": "GenMol",
+      "url": "https://github.com/NVIDIA-BioNeMo/genmol"
+    },
+    {
+      "kind": "paper",
+      "supports": "improvement: alternating graph crossover and mutation with a learned generative policy, followed by rank-based off-policy replay that distills genetically discovered molecules",
+      "title": "Genetic-guided GFlowNets for Sample Efficient Molecular Optimization",
+      "url": "https://arxiv.org/abs/2402.05961"
+    },
+    {
+      "kind": "code",
+      "supports": "improvement: official implementation of graph-genetic offspring generation, rank-based replay, and coordination between genetic search and a molecular generative policy",
+      "title": "genetic_gfn",
+      "url": "https://github.com/hyeonahkimm/genetic_gfn"
+    }
+  ],
+  "method_tags": {
+    "acquisition_mechanism": [
+      "quantile-parent-selection",
+      "dual-generator-batch-allocation"
+    ],
+    "base_method": "genmol",
+    "change_tags": [
+      "attachment-typed-whole-fragment-diffusion",
+      "multiview-brics-fragment-graph-representation"
+    ],
+    "learning_mechanism": [
+      "rank-weighted-denoising-replay",
+      "ga-to-diffusion-distillation"
+    ],
+    "paradigm": "genetic-diffusion-hybrid",
+    "proposal_mechanism": "graph-ga-seeded-fragment-remasking",
+    "representation": "safe-fragment-sequences"
+  },
+  "metrics": {
+    "accepted_attempts": 1450,
+    "budget_full_attempts": 0,
+    "duplicate_attempts": 0,
+    "duplicate_rate": 0.0,
+    "invalid_attempts": 0,
+    "method_novelty": 0.25,
+    "oracle_seconds": 40.349191677814815,
+    "parent_improvement": 0.00996855456871304,
+    "parent_improvement_applicable": true,
+    "per_task": {
+      "deco_hop": {
+        "auc": 0.5892614345682298,
+        "final_top1": 0.6037841888347696,
+        "oracle_seconds": 37.25570995407179,
+        "validity": 1.0,
+        "wall_seconds": 115.95010105299298
+      },
+      "drd2_docking": {
+        "auc": 0.574991780343628,
+        "final_top1": 0.9908067780400422,
+        "oracle_seconds": 1.2481115930131637,
+        "validity": 1.0,
+        "wall_seconds": 68.44834866601741
+      },
+      "median_2": {
+        "auc": 0.18930453688329926,
+        "final_top1": 0.19899228307582253,
+        "oracle_seconds": 0.26091645000269637,
+        "validity": 1.0,
+        "wall_seconds": 58.193775549007114
+      },
+      "sitagliptin_mpo": {
+        "auc": 0.24048920420625355,
+        "final_top1": 0.3150072816678865,
+        "oracle_seconds": 0.9353408738970757,
+        "validity": 1.0,
+        "wall_seconds": 63.998092741996516
+      },
+      "zaleplon_mpo": {
+        "auc": 0.41042921165892865,
+        "final_top1": 0.4546547989309981,
+        "oracle_seconds": 0.6491128068300895,
+        "validity": 1.0,
+        "wall_seconds": 57.413541032001376
+      }
+    },
+    "proposal_acceptance_efficiency": 1.0,
+    "proposal_attempts": 1450,
+    "sample_efficiency_auc": 0.40089523353206785,
+    "val_score": 0.512649066109904,
+    "validity": 1.0,
+    "wall_seconds": 364.2317401469918
+  },
+  "node_sha": "8286101c4ef9ec927990e37a00dc094f8dcc0d93",
+  "operator": "improve",
+  "pair": "GenMol masked discrete-diffusion optimization + Graph-GA offspring injection, GenMol fragment repair, and rank-weighted denoising replay",
+  "research_parent": "5bed1a060684ed9289a91486d30b9e72c220e04a",
+  "resource_audit": {
+    "allocation": {
+      "acquired_at": "2026-08-27T14:50:14.079135+00:00",
+      "cpu_cores": 6,
+      "device": "cuda",
+      "enforcement": "slurm-step",
+      "gpu_count": 1,
+      "gpu_id": null,
+      "gpu_memory_mb": 46068,
+      "gpu_pool_id": "1",
+      "memory_mb": 16000,
+      "resource_id": "cuda-1",
+      "resource_index": 1,
+      "run_tag": "new_b",
+      "schema_version": 1,
+      "slot": 1
+    },
+    "compliance_only": true,
+    "device": "cuda",
+    "usage": {
+      "cpu_cores": 6,
+      "cuda_visible_devices": "0",
+      "device": "cuda",
+      "hostname": "agc07",
+      "platform": "Linux-4.18.0-553.148.1.el8_10.x86_64-x86_64-with-glibc2.28",
+      "task_workers": 1,
+      "wall_seconds": 364.2317401469918
+    }
+  },
+  "schema_version": 2,
+  "selection": {
+    "evidence": {
+      "cross_lineage_fallback_required": false,
+      "pareto_excluded_lineage": "a5c726851feaf505f6f1aba72fdab3d7c55f7c34",
+      "sample_efficiency_auc": 0.42008577336104985,
+      "selected_fingerprint": "a58aa99dc294652e31d655934840e197125c01147b18775795db6124304f10cb",
+      "selected_lineage_root": "9304ba1cc13e4f8e712b176925e0ca83cfab4e3a",
+      "selector": "cross_lineage_val_score",
+      "val_score": 0.502680511541191
+    },
+    "focus_anchor_node": null,
+    "focus_id": null,
+    "human_feedback_ids": [],
+    "human_intervention_ids": [],
+    "intent": {
+      "change_tags": [
+        "attachment-typed-whole-fragment-diffusion",
+        "multiview-brics-fragment-graph-representation"
+      ],
+      "expected_effects": [
+        {
+          "direction": "increase",
+          "metric": "val_score",
+          "minimum_effect": 0.01
+        }
+      ],
+      "focus_id": null,
+      "hypothesis": "Despite the confirmed benefit of lineage-gain credit, the parent’s content-token repair locally discarded 11,784 of 18,365 decodes as canonical repeats or invalids, leaving incumbent EI to rank narrow syntactic neighborhoods; replacing token states with multiview-pretrained, attachment-typed whole-BRICS-fragment graph diffusion while preserving Graph-GA/direct lineage, gain-posterior acquisition, and rank replay will make normal-path remasks port-compatible motif substitutions and give the confirmed credit mechanism a broader chemically coherent transition pool, increasing val_score.",
+      "intent_signature": "0ebe9c194af45931fdbdeee6be4ea3cba610e218af275c621ada782b51aefd43",
+      "method_references": [],
+      "pair": "GenMol masked discrete-diffusion optimization + Graph-GA offspring injection, GenMol fragment repair, and rank-weighted denoising replay",
+      "parent_node": "5bed1a060684ed9289a91486d30b9e72c220e04a",
+      "required_methods": {}
+    },
+    "phase": "regular",
+    "policy_revision": 0,
+    "policy_snapshot_hash": "039a279641363b0238b9eb28d4387a82c30cb70cd93bafc7db157dfcfecee8cd",
+    "policy_version": "graph-policy-v2",
+    "reason": "highest val_score outside the current round's weighted-quality Pareto lineage when available, then sample-efficiency AUC and SHA",
+    "round": 6,
+    "selected_parent": "5bed1a060684ed9289a91486d30b9e72c220e04a",
+    "shortlist": [
+      {
+        "fingerprint": "a58aa99dc294652e31d655934840e197125c01147b18775795db6124304f10cb",
+        "lineage_root": "9304ba1cc13e4f8e712b176925e0ca83cfab4e3a",
+        "node_sha": "5bed1a060684ed9289a91486d30b9e72c220e04a",
+        "pair": "GenMol masked discrete-diffusion optimization + Graph-GA offspring injection, GenMol fragment repair, and rank-weighted denoising replay",
+        "sample_efficiency_auc": 0.42008577336104985,
+        "val_score": 0.502680511541191,
+        "val_score_std": 0.0,
+        "validation_count": 1
+      },
+      {
+        "fingerprint": "db6bd76b1a2a67a6fba35dff71e0c67d4b8cb5d502c86721e88e09e2535f3dee",
+        "lineage_root": "9304ba1cc13e4f8e712b176925e0ca83cfab4e3a",
+        "node_sha": "25541025123e5c4a96f353ce5eb50f148bc63e5e",
+        "pair": "GenMol masked discrete-diffusion optimization + Graph-GA offspring injection, GenMol fragment repair, and rank-weighted denoising replay",
+        "sample_efficiency_auc": 0.41987142638716124,
+        "val_score": 0.500728905375734,
+        "val_score_std": 0.0,
+        "validation_count": 1
+      },
+      {
+        "fingerprint": "1ac15091e7a1a20558af58dcea6849f87fcea5f5e1418b0c97a4d1ced1dd2a2b",
+        "lineage_root": "9304ba1cc13e4f8e712b176925e0ca83cfab4e3a",
+        "node_sha": "9304ba1cc13e4f8e712b176925e0ca83cfab4e3a",
+        "pair": "GenMol masked discrete-diffusion optimization + Graph-GA offspring injection, GenMol fragment repair, and rank-weighted denoising replay",
+        "sample_efficiency_auc": 0.3623223772630274,
+        "val_score": 0.482786832373338,
+        "val_score_std": 0.0,
+        "validation_count": 1
+      }
+    ],
+    "super_cycle": 3,
+    "ticket_id": "r0006-val_score-1",
+    "ticket_role": "val_score"
+  },
+  "standard": true,
+  "target_sha": null,
+  "total_oracle_evaluations": 1500,
+  "validation": {
+    "candidate_fingerprint": "a898a8958a07c7dca1573696b47a9d4ef26c56f9159421e7cb7c09503ad3213d",
+    "evaluation_contract_error": null,
+    "evaluation_contract_valid": true,
+    "replica_index": 1,
+    "sample_efficiency_auc_std": 0.0,
+    "successful_replica_count": 1,
+    "trusted_execution": true,
+    "val_score_std": 0.0
+  }
+}

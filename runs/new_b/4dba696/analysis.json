@@ -1,0 +1,17 @@
+{
+  "schema_version": 1,
+  "verdict": "refuted",
+  "finding": "Against parent 4ff30cfc9fa80d819d94400424e796528caf4573, the score-stream controller lowered val_score by 0.023046 to 0.547033, failing the registered +0.005 effect and its explicit nonnegative-per-objective safety condition: Top-1 deltas were +0.055352 Zaleplon, -0.012744 Deco, +0.015108 DRD2, +0.021270 Median, and -0.194218 Sitagliptin, although mean AUC rose 0.061016 to 0.465127; all 1500 calls were valid and unique, three tasks used 29 control batches, and Zaleplon and Sitagliptin each used one invariant-clean pristine-shadow probe at physical batch 27 before control resumed, but neither probe improved the incumbent and no breakthrough lock activated. Sitagliptin's probe batch scored at most 0.018638 while displacing the same evaluations 271-280 window in which the parent found 0.613676 at evaluation 272, and even zero-probe trajectories diverged from the parent at evaluation 11 because the child rebuilt a different time-capped prepared artifact, so the result refutes the implemented safety policy while confounding adaptation-only attribution.",
+  "possible_failure_causes": [
+    "A record-breaking censored no-improvement gap is not evidence that the next batch has low improvement hazard on a bimodal landscape: the Sitagliptin gate spent physical batch 27 on a shadow precisely where the historical parent made its late evaluation-272 breakthrough.",
+    "The pristine shadow had received no control labels or feedback before its one whole-batch probe; its maximum score was only 0.018638 on Sitagliptin and 0.252941 on Zaleplon, far below the respective incumbents 0.419457 and 0.471405, so isolation also made the restart poorly informed when oracle budget was finally committed.",
+    "The claimed exact parent lane did not share the parent's frozen artifact: source-keyed preparation trained 16050 versus 15800 steps, model and anchor hashes differed, and every task's generated trajectory diverged at evaluation 11, including all three zero-probe tasks; prior realization therefore confounds both apparent gains and losses and cannot protect a historically solved trajectory.",
+    "The endgame gate was too narrow to exercise the broader regime-adaptation hypothesis: it issued only two pristine probes across five tasks, never used the pre-collapse shadow, and never activated either provisional or confirmed breakthrough locking."
+  ],
+  "applicability_conditions": [
+    "A safety claim against a solved parent requires reusing the identical prepared artifact or running an unchanged matched control on the child's artifact; process-state isolation alone cannot preserve the parent trajectory when the generator prior is rebuilt under a wall-clock cap.",
+    "Whole-batch restarts are defensible only when the shadow has enough task-local evidence and surrogate-oracle agreement to make its proposed batch competitive with the incumbent control, not merely when control has a long censored gap.",
+    "On bimodal late-breakthrough landscapes, stagnation must not automatically license replacing the final control opportunity; a protected control population or oracle-free counterfactual comparison should retain the route that can still make a rare late jump.",
+    "Breakthrough locking remains untested here because no provisional or confirmed lock occurred; confirmation would require a run in which the score distribution actually triggers the lock and the stored checkpoint demonstrably preserves the upper basin."
+  ]
+}

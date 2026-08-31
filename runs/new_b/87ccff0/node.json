@@ -1,0 +1,240 @@
+{
+  "artifact_sha": "87ccff0",
+  "edge_type": "research_root",
+  "effects": {
+    "analyzer_verdict": "inconclusive",
+    "expected_effects": [
+      {
+        "direction": "increase",
+        "metric": "val_score",
+        "minimum_effect": 0.01
+      },
+      {
+        "direction": "increase",
+        "metric": "sample_efficiency_auc",
+        "minimum_effect": 0.005
+      }
+    ],
+    "mechanism_verdict": "inconclusive",
+    "observed_effects": [
+      {
+        "current": 0.324886164214344,
+        "delta": null,
+        "direction": "increase",
+        "metric": "val_score",
+        "minimum_effect": 0.01,
+        "outcome": "inconclusive",
+        "parent": null
+      },
+      {
+        "current": 0.2642827188123408,
+        "delta": null,
+        "direction": "increase",
+        "metric": "sample_efficiency_auc",
+        "minimum_effect": 0.005,
+        "outcome": "inconclusive",
+        "parent": null
+      }
+    ],
+    "overall_outcome": "no_parent_baseline",
+    "schema_version": 1,
+    "val_score_delta": null
+  },
+  "evaluation_status": "ok",
+  "finalized_at": "2026-08-29T12:24:09.536249+00:00",
+  "finding": "inconclusive — Parentless research root: all 5/5 tasks executed 29 rank-updated neural-crossover batches with final protected-mutation fractions of 0.146–0.157, yielding val_score 0.324886164214344, mean sample-efficiency AUC 0.2642827188123408, Top-1 values of 0.40755000007054787/0.5968571301919412/0.2662896808339283/0.19810480212628456/0.1556292078490172 for zaleplon/deco/DRD2/median-2/sitagliptin, zero duplicate or invalid attempts, and 203.14115720894188 seconds wall time; CUDA routing matched the fixed 1-GPU/6-CPU/16-GB profile, but without a parent neither the registered +0.01 val_score nor +0.005 AUC effect can be judged.",
+  "hypothesis": "Pretraining a task-agnostic SAFE-GPT and fragment retrieval index on unlabeled GuacaMol, then after every accepted 10-molecule batch maintaining a top-64 rank-updated population and rank-weighted dynamic fragment vocabulary, selecting two parents by exponential rank, forcing compatible hard fragments from both parents while soft-conditioning decoder logits on their remaining fragment union, and protecting a 0.15 token-level branch that samples from the unrestricted pretrained prior will generate valid de novo crossover offspring that exploit sparse task-local scores without collapsing beyond parent chemistry, increasing val_score by at least 0.01.",
+  "lifecycle_status": "finalized",
+  "method_references": [
+    {
+      "kind": "paper",
+      "supports": "base method: pretrained fragment-completion generator with hard/soft retrieval, vocabulary refinement, and genetic fragment modification",
+      "title": "Molecule Generation with Fragment Retrieval Augmentation",
+      "url": "https://arxiv.org/abs/2411.12078"
+    },
+    {
+      "kind": "code",
+      "supports": "base method: official fragment-conditioned SAFE generation and post-hoc genetic optimization components",
+      "title": "NVlabs/f-RAG",
+      "url": "https://github.com/NVlabs/f-RAG"
+    },
+    {
+      "kind": "paper",
+      "supports": "improvement: inference-time parent-conditioned neural crossover, rank-based population replacement, and unrestricted generative mutation",
+      "title": "Neural Genetic Search in Discrete Spaces",
+      "url": "https://arxiv.org/abs/2502.10433"
+    },
+    {
+      "kind": "code",
+      "supports": "improvement: official molecular Neural Genetic Search implementation adapted to fragment-conditioned SAFE-GPT offspring generation",
+      "title": "hyeonahkimm/ngs",
+      "url": "https://github.com/hyeonahkimm/ngs"
+    }
+  ],
+  "method_tags": {
+    "acquisition_mechanism": [
+      "rank-based-parent-selection",
+      "mutation-protected-crossover"
+    ],
+    "base_method": "f-rag",
+    "change_tags": [
+      "neural-genetic-safe-crossover",
+      "parent-fragment-token-conditioning",
+      "protected-unrestricted-mutation"
+    ],
+    "learning_mechanism": [
+      "dynamic-fragment-vocabulary",
+      "rank-based-population-update"
+    ],
+    "paradigm": "fragment-retrieval-augmented-generation",
+    "proposal_mechanism": "parent-conditioned-neural-crossover",
+    "representation": "safe-smiles"
+  },
+  "metrics": {
+    "accepted_attempts": 1450,
+    "budget_full_attempts": 0,
+    "duplicate_attempts": 0,
+    "duplicate_rate": 0.0,
+    "invalid_attempts": 0,
+    "method_novelty": 0.9142857142857144,
+    "oracle_seconds": 30.60391566180624,
+    "parent_improvement": 0.0,
+    "parent_improvement_applicable": false,
+    "per_task": {
+      "deco_hop": {
+        "auc": 0.579107736960467,
+        "final_top1": 0.5968571301919412,
+        "oracle_seconds": 24.719176829094067,
+        "validity": 1.0,
+        "wall_seconds": 64.29479914810508
+      },
+      "drd2_docking": {
+        "auc": 0.10304021427895856,
+        "final_top1": 0.2662896808339283,
+        "oracle_seconds": 1.777590572135523,
+        "validity": 1.0,
+        "wall_seconds": 25.049206726020202
+      },
+      "median_2": {
+        "auc": 0.1778202662876577,
+        "final_top1": 0.19810480212628456,
+        "oracle_seconds": 0.46456504706293344,
+        "validity": 1.0,
+        "wall_seconds": 34.604455201886594
+      },
+      "sitagliptin_mpo": {
+        "auc": 0.09272843383526598,
+        "final_top1": 0.1556292078490172,
+        "oracle_seconds": 1.9418316774535924,
+        "validity": 1.0,
+        "wall_seconds": 35.69711705390364
+      },
+      "zaleplon_mpo": {
+        "auc": 0.36871694269935457,
+        "final_top1": 0.40755000007054787,
+        "oracle_seconds": 1.7007515360601246,
+        "validity": 1.0,
+        "wall_seconds": 43.23265019990504
+      }
+    },
+    "proposal_acceptance_efficiency": 1.0,
+    "proposal_attempts": 1450,
+    "sample_efficiency_auc": 0.2642827188123408,
+    "val_score": 0.324886164214344,
+    "validity": 1.0,
+    "wall_seconds": 203.14115720894188
+  },
+  "node_sha": "87ccff0e2c11e0b4434658ccd95176772cd81e5b",
+  "operator": "draft",
+  "pair": "f-RAG fragment-retrieval optimization + Neural Genetic Search parent-conditioned SAFE-GPT crossover with mutation-protected de novo generation",
+  "research_parent": null,
+  "resource_audit": {
+    "allocation": {
+      "acquired_at": "2026-08-29T12:11:05.604669+00:00",
+      "cpu_cores": 6,
+      "device": "cuda",
+      "enforcement": "slurm-step",
+      "gpu_count": 1,
+      "gpu_id": null,
+      "gpu_memory_mb": 46068,
+      "gpu_pool_id": "2",
+      "memory_mb": 16000,
+      "resource_id": "cuda-2",
+      "resource_index": 2,
+      "run_tag": "new_b",
+      "schema_version": 1,
+      "slot": 0
+    },
+    "compliance_only": true,
+    "device": "cuda",
+    "usage": {
+      "cpu_cores": 6,
+      "cuda_visible_devices": "0",
+      "device": "cuda",
+      "hostname": "agc08",
+      "platform": "Linux-4.18.0-553.148.1.el8_10.x86_64-x86_64-with-glibc2.28",
+      "task_workers": 1,
+      "wall_seconds": 203.14115720894188
+    }
+  },
+  "schema_version": 2,
+  "selection": {
+    "evidence": {
+      "method_novelty": 0.9142857142857144
+    },
+    "focus_anchor_node": null,
+    "focus_id": null,
+    "human_feedback_ids": [],
+    "human_intervention_ids": [],
+    "intent": {
+      "change_tags": [
+        "neural-genetic-safe-crossover",
+        "parent-fragment-token-conditioning",
+        "protected-unrestricted-mutation"
+      ],
+      "expected_effects": [
+        {
+          "direction": "increase",
+          "metric": "val_score",
+          "minimum_effect": 0.01
+        },
+        {
+          "direction": "increase",
+          "metric": "sample_efficiency_auc",
+          "minimum_effect": 0.005
+        }
+      ],
+      "focus_id": null,
+      "hypothesis": "Pretraining a task-agnostic SAFE-GPT and fragment retrieval index on unlabeled GuacaMol, then after every accepted 10-molecule batch maintaining a top-64 rank-updated population and rank-weighted dynamic fragment vocabulary, selecting two parents by exponential rank, forcing compatible hard fragments from both parents while soft-conditioning decoder logits on their remaining fragment union, and protecting a 0.15 token-level branch that samples from the unrestricted pretrained prior will generate valid de novo crossover offspring that exploit sparse task-local scores without collapsing beyond parent chemistry, increasing val_score by at least 0.01.",
+      "intent_signature": "14a658549be374ec19be164d03ceb874e4947c7504c7d652bea66804c79354af",
+      "method_references": [],
+      "pair": "f-RAG fragment-retrieval optimization + Neural Genetic Search parent-conditioned SAFE-GPT crossover with mutation-protected de novo generation",
+      "parent_node": "",
+      "required_methods": {}
+    },
+    "phase": "regular",
+    "policy_revision": 2,
+    "policy_snapshot_hash": "5f3bda297fcb9a55419b25ad74e570995e131610f93f7b5d76dafaaa0e783925",
+    "policy_version": "graph-policy-v2",
+    "reason": "autonomous portfolio novelty exploration; bound highest-novelty eligible idea (0.914286)",
+    "round": 24,
+    "selected_parent": null,
+    "shortlist": [],
+    "super_cycle": 12,
+    "ticket_id": "r0024-novel_method-1",
+    "ticket_role": "novel_method"
+  },
+  "standard": true,
+  "target_sha": null,
+  "total_oracle_evaluations": 1500,
+  "validation": {
+    "candidate_fingerprint": "6b06508732f874d7b80f2a5b6f8c8918197c93936e59711d61e1f75497c23ac9",
+    "evaluation_contract_error": null,
+    "evaluation_contract_valid": true,
+    "replica_index": 1,
+    "sample_efficiency_auc_std": 0.0,
+    "successful_replica_count": 1,
+    "trusted_execution": true,
+    "val_score_std": 0.0
+  }
+}

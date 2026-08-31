@@ -1,0 +1,262 @@
+{
+  "artifact_sha": "eb423ca",
+  "edge_type": "research_parent",
+  "effects": {
+    "analyzer_verdict": "refuted",
+    "expected_effects": [
+      {
+        "direction": "increase",
+        "metric": "val_score",
+        "minimum_effect": 0.005
+      }
+    ],
+    "mechanism_verdict": "refuted",
+    "observed_effects": [
+      {
+        "current": 0.533400997711147,
+        "delta": -0.01770366533546297,
+        "direction": "increase",
+        "metric": "val_score",
+        "minimum_effect": 0.005,
+        "outcome": "refuted",
+        "parent": 0.55110466304661
+      }
+    ],
+    "overall_outcome": "not_improved",
+    "schema_version": 1,
+    "val_score_delta": -0.01770366533546297
+  },
+  "evaluation_status": "ok",
+  "finalized_at": "2026-08-27T23:33:18.983500+00:00",
+  "finding": "refuted — The matched child completed all 1,500 calls with zero evaluator invalids or duplicates, but val_score fell from 0.551104663046610 to 0.533400997711147 (delta -0.017703665335463), opposite the registered +0.005 effect and therefore refuting it; diagnostic macro sample-efficiency AUC also fell from 0.477887926729538 to 0.451103414315975 (delta -0.026784512413562). The replacement replay was materially active in all 145 post-batch updates: each ran six steps, selected 12,531 lineage pairs nearly equally across direct diffusion and Graph-GA repair (6,274/6,257), represented 5,770 beneficial and 6,761 harmful child outcomes, and produced nonzero preference, reconstruction, and unlikelihood losses. Bounded unlikelihood operated on 10,252 pairs with probability cap 0.9 and weight 0.08, while every update retained 144 unlabeled anchors plus rank-weighted initial rows (20,880 and 9,139 rows cumulatively). All ten final source posteriors remained negative, with direct/GA beneficial fractions of 0.101-0.351/0.014-0.188, confirming that signed lineage evidence and shrinkage were engaged. The inherited six-fingerprint GP, lineage acquisition, and both generators remained active; selected calls shifted from parent direct/GA totals 989/461 to 967/483. Final/AUC deltas were zaleplon +0.060949/+0.021826, deco -0.007170/+0.002743, DRD2 -0.000002/-0.082907, median +0.011033/+0.021200, and sitagliptin -0.153328/-0.096784, so gains on zaleplon and median were outweighed by delayed DRD2 progress and severe sitagliptin regression.",
+  "hypothesis": "df10f50’s six-fingerprint critic is confirmed, but its absolute-rank replay reinforces high-scoring children even when they underperform stronger parents—consistent with negative mean child-minus-parent rank gain for both generators on all five objectives—so preserving the one-hop GenMol/Graph-GA pool, dual-generator allocation, and GP/lineage acquisition while replacing generated-molecule replay with source-balanced, posterior-shrunk lineage-advantage preference denoising that favors evaluated winners, applies a bounded unlikelihood margin to evaluated losers, and retains rank-weighted initial-observation plus unlabeled-anchor reconstruction will distill beneficial one-hop transitions without unscored multi-hop anchors or cross-scaffold edit transfer, improve subsequent generated-pool quality, and increase val_score.",
+  "lifecycle_status": "finalized",
+  "method_references": [
+    {
+      "kind": "paper",
+      "supports": "base method: de novo SAFE masked diffusion with molecular-context guidance and fragment remasking as the defining molecular proposal mechanism",
+      "title": "GenMol: A Drug Discovery Generalist with Discrete Diffusion",
+      "url": "https://proceedings.mlr.press/v267/lee25o.html"
+    },
+    {
+      "kind": "code",
+      "supports": "base method: official implementation of SAFE diffusion training, fragment-constrained generation, and goal-directed fragment remasking",
+      "title": "GenMol",
+      "url": "https://github.com/NVIDIA-BioNeMo/genmol"
+    },
+    {
+      "kind": "paper",
+      "supports": "improvement: alternating graph crossover and mutation with a learned generative policy, followed by rank-based off-policy replay that distills genetically discovered molecules",
+      "title": "Genetic-guided GFlowNets for Sample Efficient Molecular Optimization",
+      "url": "https://arxiv.org/abs/2402.05961"
+    },
+    {
+      "kind": "code",
+      "supports": "improvement: official implementation of graph-genetic offspring generation, rank-based replay, and coordination between genetic search and a molecular generative policy",
+      "title": "genetic_gfn",
+      "url": "https://github.com/hyeonahkimm/genetic_gfn"
+    },
+    {
+      "kind": "paper",
+      "supports": "improvement: online predictive-likelihood-weighted multi-fingerprint Tanimoto-GP ensemble for uncertainty-aware pre-oracle screening of generated candidates",
+      "title": "MolLIBRA: Genetic Molecular Optimization with Multi-Fingerprint Surrogates and Text-Molecule Aligned Critic",
+      "url": "https://arxiv.org/abs/2602.07002"
+    }
+  ],
+  "method_tags": {
+    "acquisition_mechanism": [
+      "quantile-parent-selection",
+      "dual-generator-batch-allocation"
+    ],
+    "base_method": "genmol",
+    "change_tags": [
+      "lineage-advantage-contrastive-denoising-replay",
+      "prior-anchored-source-balanced-distillation"
+    ],
+    "learning_mechanism": [
+      "rank-weighted-denoising-replay",
+      "ga-to-diffusion-distillation"
+    ],
+    "paradigm": "genetic-diffusion-hybrid",
+    "proposal_mechanism": "graph-ga-seeded-fragment-remasking",
+    "representation": "safe-fragment-sequences"
+  },
+  "metrics": {
+    "accepted_attempts": 1450,
+    "budget_full_attempts": 0,
+    "duplicate_attempts": 0,
+    "duplicate_rate": 0.0,
+    "invalid_attempts": 0,
+    "method_novelty": 0.2486928104575163,
+    "oracle_seconds": 66.29106925468659,
+    "parent_improvement": -0.01770366533546297,
+    "parent_improvement_applicable": true,
+    "per_task": {
+      "deco_hop": {
+        "auc": 0.6028671633083085,
+        "final_top1": 0.6251336898395722,
+        "oracle_seconds": 62.38261064508697,
+        "validity": 1.0,
+        "wall_seconds": 158.31178493401967
+      },
+      "drd2_docking": {
+        "auc": 0.7551247486201575,
+        "final_top1": 0.99999742512838,
+        "oracle_seconds": 1.6234617176814936,
+        "validity": 1.0,
+        "wall_seconds": 88.45721464400413
+      },
+      "median_2": {
+        "auc": 0.22529551878628126,
+        "final_top1": 0.24643910524007567,
+        "oracle_seconds": 0.2744737538159825,
+        "validity": 1.0,
+        "wall_seconds": 87.25379407900618
+      },
+      "sitagliptin_mpo": {
+        "auc": 0.2444603412880536,
+        "final_top1": 0.2916426153181302,
+        "oracle_seconds": 1.1296017752029002,
+        "validity": 1.0,
+        "wall_seconds": 75.13361170998542
+      },
+      "zaleplon_mpo": {
+        "auc": 0.42776929957707627,
+        "final_top1": 0.5037921530295747,
+        "oracle_seconds": 0.8809213628992438,
+        "validity": 1.0,
+        "wall_seconds": 85.05624762101797
+      }
+    },
+    "proposal_acceptance_efficiency": 1.0,
+    "proposal_attempts": 1450,
+    "sample_efficiency_auc": 0.45110341431597545,
+    "val_score": 0.533400997711147,
+    "validity": 1.0,
+    "wall_seconds": 494.60386535100406
+  },
+  "node_sha": "eb423caec61bc0488f5d0bd5cf3fb3166b3d98d5",
+  "operator": "improve",
+  "pair": "GenMol masked discrete-diffusion optimization + Graph-GA offspring injection, GenMol fragment repair, and rank-weighted denoising replay",
+  "research_parent": "df10f5016d38c916ba0220e12ba04f690af11493",
+  "resource_audit": {
+    "allocation": {
+      "acquired_at": "2026-08-27T22:51:19.096299+00:00",
+      "cpu_cores": 6,
+      "device": "cuda",
+      "enforcement": "slurm-step",
+      "gpu_count": 1,
+      "gpu_id": null,
+      "gpu_memory_mb": 46068,
+      "gpu_pool_id": "0",
+      "memory_mb": 16000,
+      "resource_id": "cuda-0",
+      "resource_index": 0,
+      "run_tag": "new_b",
+      "schema_version": 1,
+      "slot": 1
+    },
+    "compliance_only": true,
+    "device": "cuda",
+    "usage": {
+      "cpu_cores": 6,
+      "cuda_visible_devices": "0",
+      "device": "cuda",
+      "hostname": "agc07",
+      "platform": "Linux-4.18.0-553.148.1.el8_10.x86_64-x86_64-with-glibc2.28",
+      "task_workers": 1,
+      "wall_seconds": 494.60386535100406
+    }
+  },
+  "schema_version": 2,
+  "selection": {
+    "evidence": {
+      "cross_lineage_fallback_required": false,
+      "pareto_excluded_lineage": "a5c726851feaf505f6f1aba72fdab3d7c55f7c34",
+      "sample_efficiency_auc": 0.4778879267295376,
+      "selected_fingerprint": "a445a5a7b7d2168129be7dc4549730c5be9f68fc2321b021cf50bbc919d29317",
+      "selected_lineage_root": "9304ba1cc13e4f8e712b176925e0ca83cfab4e3a",
+      "selector": "cross_lineage_val_score",
+      "val_score": 0.55110466304661
+    },
+    "focus_anchor_node": null,
+    "focus_id": null,
+    "human_feedback_ids": [],
+    "human_intervention_ids": [],
+    "intent": {
+      "change_tags": [
+        "lineage-advantage-contrastive-denoising-replay",
+        "prior-anchored-source-balanced-distillation"
+      ],
+      "expected_effects": [
+        {
+          "direction": "increase",
+          "metric": "val_score",
+          "minimum_effect": 0.005
+        }
+      ],
+      "focus_id": null,
+      "hypothesis": "df10f50’s six-fingerprint critic is confirmed, but its absolute-rank replay reinforces high-scoring children even when they underperform stronger parents—consistent with negative mean child-minus-parent rank gain for both generators on all five objectives—so preserving the one-hop GenMol/Graph-GA pool, dual-generator allocation, and GP/lineage acquisition while replacing generated-molecule replay with source-balanced, posterior-shrunk lineage-advantage preference denoising that favors evaluated winners, applies a bounded unlikelihood margin to evaluated losers, and retains rank-weighted initial-observation plus unlabeled-anchor reconstruction will distill beneficial one-hop transitions without unscored multi-hop anchors or cross-scaffold edit transfer, improve subsequent generated-pool quality, and increase val_score.",
+      "intent_signature": "9e73137443049decb304e9af54cdb994ec99633f06a99f84a874e8f7ecf47399",
+      "method_references": [],
+      "pair": "GenMol masked discrete-diffusion optimization + Graph-GA offspring injection, GenMol fragment repair, and rank-weighted denoising replay",
+      "parent_node": "df10f5016d38c916ba0220e12ba04f690af11493",
+      "required_methods": {}
+    },
+    "phase": "regular",
+    "policy_revision": 0,
+    "policy_snapshot_hash": "6f85a2a53aeff0fab5f58e6845a48e5c7e954c8a6859c228d7d5ea30596ec588",
+    "policy_version": "graph-policy-v2",
+    "reason": "highest val_score outside the current round's weighted-quality Pareto lineage when available, then sample-efficiency AUC and SHA",
+    "round": 11,
+    "selected_parent": "df10f5016d38c916ba0220e12ba04f690af11493",
+    "shortlist": [
+      {
+        "fingerprint": "a445a5a7b7d2168129be7dc4549730c5be9f68fc2321b021cf50bbc919d29317",
+        "lineage_root": "9304ba1cc13e4f8e712b176925e0ca83cfab4e3a",
+        "node_sha": "df10f5016d38c916ba0220e12ba04f690af11493",
+        "pair": "GenMol masked discrete-diffusion optimization + Graph-GA offspring injection, GenMol fragment repair, and rank-weighted denoising replay",
+        "sample_efficiency_auc": 0.4778879267295376,
+        "val_score": 0.55110466304661,
+        "val_score_std": 0.0,
+        "validation_count": 1
+      },
+      {
+        "fingerprint": "0e096300a37b8ebca295c49d30c68d5eebaaee80ac7badadc2f81202e816317e",
+        "lineage_root": "9304ba1cc13e4f8e712b176925e0ca83cfab4e3a",
+        "node_sha": "fb853f0e794446a01afd1eb0a4f096ba4dfb5bde",
+        "pair": "GenMol masked discrete-diffusion optimization + Graph-GA offspring injection, GenMol fragment repair, and rank-weighted denoising replay",
+        "sample_efficiency_auc": 0.4595941025162557,
+        "val_score": 0.546390170482459,
+        "val_score_std": 0.0,
+        "validation_count": 1
+      },
+      {
+        "fingerprint": "8640a7e4c4fcffe4f39842be636ef7307be372bcbb762e12169f438db123e0cd",
+        "lineage_root": "9304ba1cc13e4f8e712b176925e0ca83cfab4e3a",
+        "node_sha": "71cb891a2a5d97def57cea9490f04e4c090212df",
+        "pair": "GenMol masked discrete-diffusion optimization + Graph-GA offspring injection, GenMol fragment repair, and rank-weighted denoising replay",
+        "sample_efficiency_auc": 0.48424156253074013,
+        "val_score": 0.542282606241338,
+        "val_score_std": 0.0,
+        "validation_count": 1
+      }
+    ],
+    "super_cycle": 6,
+    "ticket_id": "r0011-val_score-1",
+    "ticket_role": "val_score"
+  },
+  "standard": true,
+  "target_sha": null,
+  "total_oracle_evaluations": 1500,
+  "validation": {
+    "candidate_fingerprint": "301f32f7609aabddd0820b4f53d8e1e9b0688118d7617bbffaf4a8e7d3386c37",
+    "evaluation_contract_error": null,
+    "evaluation_contract_valid": true,
+    "replica_index": 1,
+    "sample_efficiency_auc_std": 0.0,
+    "successful_replica_count": 1,
+    "trusted_execution": true,
+    "val_score_std": 0.0
+  }
+}

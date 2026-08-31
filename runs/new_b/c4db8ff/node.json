@@ -1,0 +1,251 @@
+{
+  "artifact_sha": "c4db8ff",
+  "edge_type": "research_parent",
+  "effects": {
+    "analyzer_verdict": "confirmed",
+    "expected_effects": [
+      {
+        "direction": "increase",
+        "metric": "val_score",
+        "minimum_effect": 0.01
+      }
+    ],
+    "mechanism_verdict": "supported",
+    "observed_effects": [
+      {
+        "current": 0.513793994855836,
+        "delta": 0.02315824182762699,
+        "direction": "increase",
+        "metric": "val_score",
+        "minimum_effect": 0.01,
+        "outcome": "supported",
+        "parent": 0.490635753028209
+      }
+    ],
+    "overall_outcome": "improved",
+    "schema_version": 1,
+    "val_score_delta": 0.02315824182762699
+  },
+  "evaluation_status": "ok",
+  "finalized_at": "2026-08-29T10:23:40.695646+00:00",
+  "finding": "confirmed — The preregistered effect was met: val_score increased from 0.490635753028209 to 0.513793994855836 (+0.023158241827627), with final Top-1 improving for zaleplon (0.463315668563878 to 0.490980142167513), DRD2 (0.996359327277339 to 0.999999746234297), median_2 (0.205433224152388 to 0.219461971666119), and sitagliptin (0.192262161913909 to 0.267850500409545), while deco_hop modestly regressed (0.595808383233533 to 0.590677613801705); the mechanism executed in 5/5 runs and all 145 batches, selecting archive-only molecules 1,344 times, macro sample-efficiency AUC rose from 0.409832399575861 to 0.433909724675908, duplicate and invalid rates remained zero, wall time increased from 190.805529752048 to 219.331466895994 seconds, and all runs used the allocated logical cuda:0 without an evident resource breach.",
+  "hypothesis": "The parent discards all 288 valid de novo clean rollout completions after using them only to resample partial states, leaving just 15–16 terminal candidates for ten calls and long plateaus on four objectives; retaining every canonical unseen completion from all three checkpoints in a bounded batch-local rollout archive, merging it with terminal descendants, and taking the ten highest molecules under one correlated exact Morgan-count Tanimoto-GP posterior draw will expose the oracle to a much broader set of value-guided generated molecules without changing the frozen GenMol transition or spending extra calls, increasing val_score by at least 0.01.",
+  "lifecycle_status": "finalized",
+  "method_references": [
+    {
+      "kind": "paper",
+      "supports": "base method: preserves SAFE-sequence masked discrete diffusion, fragment remasking, and molecular-context-guided de novo denoising.",
+      "title": "GenMol: A Drug Discovery Generalist with Discrete Diffusion",
+      "url": "https://proceedings.mlr.press/v267/lee25o.html"
+    },
+    {
+      "kind": "code",
+      "supports": "base method: provides the official GenMol model and sampling implementation used as the frozen generator backbone.",
+      "title": "NVIDIA-BioNeMo/genmol",
+      "url": "https://github.com/NVIDIA-BioNeMo/genmol"
+    },
+    {
+      "kind": "paper",
+      "supports": "improvement: adapts derivative-free soft-value rollout lookahead to reweight reverse-diffusion transitions without differentiating through the reward.",
+      "title": "Derivative-Free Guidance in Continuous and Discrete Diffusion Models with Soft Value-Based Decoding",
+      "url": "https://arxiv.org/abs/2408.08252"
+    },
+    {
+      "kind": "code",
+      "supports": "improvement: provides the official soft value-based decoding implementation pattern for rollout scoring and transition resampling.",
+      "title": "masa-ue/svdd",
+      "url": "https://github.com/masa-ue/svdd"
+    }
+  ],
+  "method_tags": {
+    "acquisition_mechanism": [
+      "posterior-soft-value",
+      "rollout-lookahead"
+    ],
+    "base_method": "genmol",
+    "change_tags": [
+      "batch-local-rollout-completion-archive",
+      "joint-posterior-thompson-pool-selection"
+    ],
+    "learning_mechanism": [
+      "task-local-tanimoto-gp"
+    ],
+    "paradigm": "guided-discrete-diffusion",
+    "proposal_mechanism": "soft-value-decoding",
+    "representation": "safe"
+  },
+  "metrics": {
+    "accepted_attempts": 1450,
+    "budget_full_attempts": 0,
+    "duplicate_attempts": 0,
+    "duplicate_rate": 0.0,
+    "invalid_attempts": 0,
+    "method_novelty": 0.6000000000000001,
+    "oracle_seconds": 17.696332842344418,
+    "parent_improvement": 0.02315824182762699,
+    "parent_improvement_applicable": true,
+    "per_task": {
+      "deco_hop": {
+        "auc": 0.5808588944975311,
+        "final_top1": 0.5906776138017045,
+        "oracle_seconds": 12.827535426942632,
+        "validity": 1.0,
+        "wall_seconds": 62.22865647892468
+      },
+      "drd2_docking": {
+        "auc": 0.8575990220804327,
+        "final_top1": 0.9999997462342967,
+        "oracle_seconds": 1.7112874386366457,
+        "validity": 1.0,
+        "wall_seconds": 38.224909133045
+      },
+      "median_2": {
+        "auc": 0.18552922848197773,
+        "final_top1": 0.2194619716661194,
+        "oracle_seconds": 0.4653692382853478,
+        "validity": 1.0,
+        "wall_seconds": 39.142825207905844
+      },
+      "sitagliptin_mpo": {
+        "auc": 0.13401281277263066,
+        "final_top1": 0.26785050040954506,
+        "oracle_seconds": 1.4455842426978052,
+        "validity": 1.0,
+        "wall_seconds": 37.06099612894468
+      },
+      "zaleplon_mpo": {
+        "auc": 0.41154866554696845,
+        "final_top1": 0.49098014216751257,
+        "oracle_seconds": 1.246556495781988,
+        "validity": 1.0,
+        "wall_seconds": 42.34176349407062
+      }
+    },
+    "proposal_acceptance_efficiency": 1.0,
+    "proposal_attempts": 1450,
+    "sample_efficiency_auc": 0.43390972467590816,
+    "val_score": 0.513793994855836,
+    "validity": 1.0,
+    "wall_seconds": 219.3314668959938
+  },
+  "node_sha": "c4db8ff2a38f00ae831a3fc7667dd5b5b598392e",
+  "operator": "improve",
+  "pair": "GenMol masked discrete diffusion + posterior soft value-based rollout decoding of SAFE fragments",
+  "research_parent": "004af2276213d30e3035450e498c9cc4c559c805",
+  "resource_audit": {
+    "allocation": {
+      "acquired_at": "2026-08-29T09:51:57.275100+00:00",
+      "cpu_cores": 6,
+      "device": "cuda",
+      "enforcement": "slurm-step",
+      "gpu_count": 1,
+      "gpu_id": null,
+      "gpu_memory_mb": 46068,
+      "gpu_pool_id": "0",
+      "memory_mb": 16000,
+      "resource_id": "cuda-0",
+      "resource_index": 0,
+      "run_tag": "new_b",
+      "schema_version": 1,
+      "slot": 1
+    },
+    "compliance_only": true,
+    "device": "cuda",
+    "usage": {
+      "cpu_cores": 6,
+      "cuda_visible_devices": "0",
+      "device": "cuda",
+      "hostname": "agc08",
+      "platform": "Linux-4.18.0-553.148.1.el8_10.x86_64-x86_64-with-glibc2.28",
+      "task_workers": 1,
+      "wall_seconds": 219.3314668959938
+    }
+  },
+  "schema_version": 2,
+  "selection": {
+    "evidence": {
+      "balance_bonus": 1.0,
+      "compensation_score": 0.8471907259084627,
+      "effective_lineage_load": 0,
+      "historical_load": 0,
+      "lineage_best_val_score": 0.490635753028209,
+      "lineage_compensation_weights": {
+        "balance": 0.7,
+        "val_score": 0.3
+      },
+      "lineage_min_val_score": 0.35,
+      "maximum_eligible_lineage_load": 32,
+      "provisional_active_round_reservations": 0,
+      "selected_candidate_sha": "004af2276213d30e3035450e498c9cc4c559c805",
+      "selected_fingerprint": "c5863e52838f02436fe6fe1c216138faf651ec4420813fe20e5a09b29a0b75ee",
+      "selected_lineage_root": "004af2276213d30e3035450e498c9cc4c559c805",
+      "selector": "lineage_compensation"
+    },
+    "focus_anchor_node": null,
+    "focus_id": null,
+    "human_feedback_ids": [],
+    "human_intervention_ids": [],
+    "intent": {
+      "change_tags": [
+        "batch-local-rollout-completion-archive",
+        "joint-posterior-thompson-pool-selection"
+      ],
+      "expected_effects": [
+        {
+          "direction": "increase",
+          "metric": "val_score",
+          "minimum_effect": 0.01
+        }
+      ],
+      "focus_id": null,
+      "hypothesis": "The parent discards all 288 valid de novo clean rollout completions after using them only to resample partial states, leaving just 15–16 terminal candidates for ten calls and long plateaus on four objectives; retaining every canonical unseen completion from all three checkpoints in a bounded batch-local rollout archive, merging it with terminal descendants, and taking the ten highest molecules under one correlated exact Morgan-count Tanimoto-GP posterior draw will expose the oracle to a much broader set of value-guided generated molecules without changing the frozen GenMol transition or spending extra calls, increasing val_score by at least 0.01.",
+      "intent_signature": "157d5b28cc68030dda011f36c8d8508a06da423e28e09c178bc94497ed25cd05",
+      "method_references": [],
+      "pair": "GenMol masked discrete diffusion + posterior soft value-based rollout decoding of SAFE fragments",
+      "parent_node": "004af2276213d30e3035450e498c9cc4c559c805",
+      "required_methods": {}
+    },
+    "phase": "regular",
+    "policy_revision": 2,
+    "policy_snapshot_hash": "6a68b040a81070332f53017df448fb4f1543befcc8aa9b69408970d78639e2ed",
+    "policy_version": "graph-policy-v2",
+    "reason": "quality-gated lineage compensation: 0.7 * low-load balance bonus + 0.3 * lineage-best val_score",
+    "round": 23,
+    "selected_parent": "004af2276213d30e3035450e498c9cc4c559c805",
+    "shortlist": [
+      {
+        "balance_bonus": 1.0,
+        "compensation_score": 0.8471907259084627,
+        "effective_lineage_load": 0,
+        "fingerprint": "c5863e52838f02436fe6fe1c216138faf651ec4420813fe20e5a09b29a0b75ee",
+        "historical_load": 0,
+        "lineage_best_val_score": 0.490635753028209,
+        "lineage_root": "004af2276213d30e3035450e498c9cc4c559c805",
+        "maximum_eligible_lineage_load": 32,
+        "node_sha": "004af2276213d30e3035450e498c9cc4c559c805",
+        "pair": "GenMol masked discrete diffusion + posterior soft value-based rollout decoding of SAFE fragments",
+        "provisional_active_round_reservations": 0,
+        "sample_efficiency_auc": 0.4098323995758605,
+        "val_score": 0.490635753028209,
+        "val_score_std": 0.0,
+        "validation_count": 1
+      }
+    ],
+    "super_cycle": 12,
+    "ticket_id": "r0023-lineage_compensation-1",
+    "ticket_role": "lineage_compensation"
+  },
+  "standard": true,
+  "target_sha": null,
+  "total_oracle_evaluations": 1500,
+  "validation": {
+    "candidate_fingerprint": "20dec8e8920dabb06f06f9aa2daebf0910175bb0f668ab27354c24462657e23d",
+    "evaluation_contract_error": null,
+    "evaluation_contract_valid": true,
+    "replica_index": 1,
+    "sample_efficiency_auc_std": 0.0,
+    "successful_replica_count": 1,
+    "trusted_execution": true,
+    "val_score_std": 0.0
+  }
+}

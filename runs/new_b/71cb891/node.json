@@ -1,0 +1,260 @@
+{
+  "artifact_sha": "71cb891",
+  "edge_type": "research_parent",
+  "effects": {
+    "analyzer_verdict": "refuted",
+    "expected_effects": [
+      {
+        "direction": "increase",
+        "metric": "val_score",
+        "minimum_effect": 0.005
+      }
+    ],
+    "mechanism_verdict": "refuted",
+    "observed_effects": [
+      {
+        "current": 0.542282606241338,
+        "delta": -0.008822056805272038,
+        "direction": "increase",
+        "metric": "val_score",
+        "minimum_effect": 0.005,
+        "outcome": "refuted",
+        "parent": 0.55110466304661
+      }
+    ],
+    "overall_outcome": "not_improved",
+    "schema_version": 1,
+    "val_score_delta": -0.008822056805272038
+  },
+  "evaluation_status": "ok",
+  "finalized_at": "2026-08-27T22:18:46.540991+00:00",
+  "finding": "refuted — The bound mechanism was materially active but did not deliver its registered effect: typed fragment transfer generated 1,413 candidates from 8,613 attempts, supplied 172 of 1,450 post-initial oracle calls in 98 of 145 batches, accumulated 1,926 oracle-verified edit observations with 350 positive updates, and entered rank replay while the six-fingerprint absolute GP and lineage GP remained active; nevertheless val_score decreased from 0.55110466304661 to 0.542282606241338 (delta -0.008822056805272), rather than increasing by at least 0.005. Final scores improved on zaleplon and median, were effectively tied on DRD2 within epsilon, and declined on deco and especially sitagliptin; typed-transfer mean child-versus-parent gain was negative on all five tasks, so the proposed productive one-hop channel was not established despite clear activation.",
+  "hypothesis": "Although df10f50's confirmed six-fingerprint critic ranks one-hop candidates well, both generators have negative mean child-versus-parent rank gain across all tasks and whole-molecule replay cannot reuse the specific attachment-compatible substitutions behind rare late wins, so a task-local posterior archive of oracle-verified typed fragment edits that transfers high-utility substitutions onto distinct evaluated elites before unchanged GenMol repair and absolute/lineage GP prescreening will turn sparse successful feedback into a productive one-hop proposal channel without the unlabeled-anchor drift refuted by both multi-hop children and increase val_score.",
+  "lifecycle_status": "finalized",
+  "method_references": [
+    {
+      "kind": "paper",
+      "supports": "base method: de novo SAFE masked diffusion with molecular-context guidance and fragment remasking as the defining molecular proposal mechanism",
+      "title": "GenMol: A Drug Discovery Generalist with Discrete Diffusion",
+      "url": "https://proceedings.mlr.press/v267/lee25o.html"
+    },
+    {
+      "kind": "code",
+      "supports": "base method: official implementation of SAFE diffusion training, fragment-constrained generation, and goal-directed fragment remasking",
+      "title": "GenMol",
+      "url": "https://github.com/NVIDIA-BioNeMo/genmol"
+    },
+    {
+      "kind": "paper",
+      "supports": "improvement: alternating graph crossover and mutation with a learned generative policy, followed by rank-based off-policy replay that distills genetically discovered molecules",
+      "title": "Genetic-guided GFlowNets for Sample Efficient Molecular Optimization",
+      "url": "https://arxiv.org/abs/2402.05961"
+    },
+    {
+      "kind": "code",
+      "supports": "improvement: official implementation of graph-genetic offspring generation, rank-based replay, and coordination between genetic search and a molecular generative policy",
+      "title": "genetic_gfn",
+      "url": "https://github.com/hyeonahkimm/genetic_gfn"
+    },
+    {
+      "kind": "paper",
+      "supports": "improvement: online predictive-likelihood-weighted multi-fingerprint Tanimoto-GP ensemble for uncertainty-aware pre-oracle screening of generated candidates",
+      "title": "MolLIBRA: Genetic Molecular Optimization with Multi-Fingerprint Surrogates and Text-Molecule Aligned Critic",
+      "url": "https://arxiv.org/abs/2602.07002"
+    }
+  ],
+  "method_tags": {
+    "acquisition_mechanism": [
+      "quantile-parent-selection",
+      "dual-generator-batch-allocation"
+    ],
+    "base_method": "genmol",
+    "change_tags": [
+      "oracle-verified-typed-fragment-edit-transfer"
+    ],
+    "learning_mechanism": [
+      "rank-weighted-denoising-replay",
+      "ga-to-diffusion-distillation"
+    ],
+    "paradigm": "genetic-diffusion-hybrid",
+    "proposal_mechanism": "graph-ga-seeded-fragment-remasking",
+    "representation": "safe-fragment-sequences"
+  },
+  "metrics": {
+    "accepted_attempts": 1450,
+    "budget_full_attempts": 0,
+    "duplicate_attempts": 0,
+    "duplicate_rate": 0.0,
+    "invalid_attempts": 0,
+    "method_novelty": 0.24166666666666664,
+    "oracle_seconds": 55.24660013511311,
+    "parent_improvement": -0.008822056805272038,
+    "parent_improvement_applicable": true,
+    "per_task": {
+      "deco_hop": {
+        "auc": 0.5982296040647773,
+        "final_top1": 0.6134702401670727,
+        "oracle_seconds": 52.19012865022523,
+        "validity": 1.0,
+        "wall_seconds": 161.67338770598872
+      },
+      "drd2_docking": {
+        "auc": 0.8875473369502535,
+        "final_top1": 0.999997793979916,
+        "oracle_seconds": 1.3088815290248021,
+        "validity": 1.0,
+        "wall_seconds": 97.81278380303411
+      },
+      "median_2": {
+        "auc": 0.22460711428889904,
+        "final_top1": 0.24188557305457586,
+        "oracle_seconds": 0.2646985800238326,
+        "validity": 1.0,
+        "wall_seconds": 91.43889608001336
+      },
+      "sitagliptin_mpo": {
+        "auc": 0.26614544380452193,
+        "final_top1": 0.34210325525507884,
+        "oracle_seconds": 0.7907211588462815,
+        "validity": 1.0,
+        "wall_seconds": 82.1865755119943
+      },
+      "zaleplon_mpo": {
+        "auc": 0.4446783135452489,
+        "final_top1": 0.5139561687500466,
+        "oracle_seconds": 0.6921702169929631,
+        "validity": 1.0,
+        "wall_seconds": 98.34966309403535
+      }
+    },
+    "proposal_acceptance_efficiency": 1.0,
+    "proposal_attempts": 1450,
+    "sample_efficiency_auc": 0.48424156253074013,
+    "val_score": 0.542282606241338,
+    "validity": 1.0,
+    "wall_seconds": 531.8273166600266
+  },
+  "node_sha": "71cb891a2a5d97def57cea9490f04e4c090212df",
+  "operator": "improve",
+  "pair": "GenMol masked discrete-diffusion optimization + Graph-GA offspring injection, GenMol fragment repair, and rank-weighted denoising replay",
+  "research_parent": "df10f5016d38c916ba0220e12ba04f690af11493",
+  "resource_audit": {
+    "allocation": {
+      "acquired_at": "2026-08-27T21:33:42.603276+00:00",
+      "cpu_cores": 6,
+      "device": "cuda",
+      "enforcement": "slurm-step",
+      "gpu_count": 1,
+      "gpu_id": null,
+      "gpu_memory_mb": 46068,
+      "gpu_pool_id": "0",
+      "memory_mb": 16000,
+      "resource_id": "cuda-0",
+      "resource_index": 0,
+      "run_tag": "new_b",
+      "schema_version": 1,
+      "slot": 0
+    },
+    "compliance_only": true,
+    "device": "cuda",
+    "usage": {
+      "cpu_cores": 6,
+      "cuda_visible_devices": "0",
+      "device": "cuda",
+      "hostname": "agc07",
+      "platform": "Linux-4.18.0-553.148.1.el8_10.x86_64-x86_64-with-glibc2.28",
+      "task_workers": 1,
+      "wall_seconds": 531.8273166600266
+    }
+  },
+  "schema_version": 2,
+  "selection": {
+    "evidence": {
+      "cross_lineage_fallback_required": false,
+      "pareto_excluded_lineage": "a5c726851feaf505f6f1aba72fdab3d7c55f7c34",
+      "sample_efficiency_auc": 0.4778879267295376,
+      "selected_fingerprint": "a445a5a7b7d2168129be7dc4549730c5be9f68fc2321b021cf50bbc919d29317",
+      "selected_lineage_root": "9304ba1cc13e4f8e712b176925e0ca83cfab4e3a",
+      "selector": "cross_lineage_val_score",
+      "val_score": 0.55110466304661
+    },
+    "focus_anchor_node": null,
+    "focus_id": null,
+    "human_feedback_ids": [],
+    "human_intervention_ids": [],
+    "intent": {
+      "change_tags": [
+        "oracle-verified-typed-fragment-edit-transfer"
+      ],
+      "expected_effects": [
+        {
+          "direction": "increase",
+          "metric": "val_score",
+          "minimum_effect": 0.005
+        }
+      ],
+      "focus_id": null,
+      "hypothesis": "Although df10f50's confirmed six-fingerprint critic ranks one-hop candidates well, both generators have negative mean child-versus-parent rank gain across all tasks and whole-molecule replay cannot reuse the specific attachment-compatible substitutions behind rare late wins, so a task-local posterior archive of oracle-verified typed fragment edits that transfers high-utility substitutions onto distinct evaluated elites before unchanged GenMol repair and absolute/lineage GP prescreening will turn sparse successful feedback into a productive one-hop proposal channel without the unlabeled-anchor drift refuted by both multi-hop children and increase val_score.",
+      "intent_signature": "25362d6fe384fd43eac129d50f9f4675a7bc57c5fc090e7f16a5342e971ee451",
+      "method_references": [],
+      "pair": "GenMol masked discrete-diffusion optimization + Graph-GA offspring injection, GenMol fragment repair, and rank-weighted denoising replay",
+      "parent_node": "df10f5016d38c916ba0220e12ba04f690af11493",
+      "required_methods": {}
+    },
+    "phase": "regular",
+    "policy_revision": 0,
+    "policy_snapshot_hash": "0dc8e2887d19aa681dfd642ee1713b56358707818bdf282ed2e588d23965dc78",
+    "policy_version": "graph-policy-v2",
+    "reason": "highest val_score outside the current round's weighted-quality Pareto lineage when available, then sample-efficiency AUC and SHA",
+    "round": 10,
+    "selected_parent": "df10f5016d38c916ba0220e12ba04f690af11493",
+    "shortlist": [
+      {
+        "fingerprint": "a445a5a7b7d2168129be7dc4549730c5be9f68fc2321b021cf50bbc919d29317",
+        "lineage_root": "9304ba1cc13e4f8e712b176925e0ca83cfab4e3a",
+        "node_sha": "df10f5016d38c916ba0220e12ba04f690af11493",
+        "pair": "GenMol masked discrete-diffusion optimization + Graph-GA offspring injection, GenMol fragment repair, and rank-weighted denoising replay",
+        "sample_efficiency_auc": 0.4778879267295376,
+        "val_score": 0.55110466304661,
+        "val_score_std": 0.0,
+        "validation_count": 1
+      },
+      {
+        "fingerprint": "0e096300a37b8ebca295c49d30c68d5eebaaee80ac7badadc2f81202e816317e",
+        "lineage_root": "9304ba1cc13e4f8e712b176925e0ca83cfab4e3a",
+        "node_sha": "fb853f0e794446a01afd1eb0a4f096ba4dfb5bde",
+        "pair": "GenMol masked discrete-diffusion optimization + Graph-GA offspring injection, GenMol fragment repair, and rank-weighted denoising replay",
+        "sample_efficiency_auc": 0.4595941025162557,
+        "val_score": 0.546390170482459,
+        "val_score_std": 0.0,
+        "validation_count": 1
+      },
+      {
+        "fingerprint": "9bc0cdcb97a6ab0b5fcbbbf53798c425aedd15f6061bef9d77f81db870a058ed",
+        "lineage_root": "9304ba1cc13e4f8e712b176925e0ca83cfab4e3a",
+        "node_sha": "2a3b44d80f280ee55dcd707c5e2713359a26c2f2",
+        "pair": "GenMol masked discrete-diffusion optimization + Graph-GA offspring injection, GenMol fragment repair, and rank-weighted denoising replay",
+        "sample_efficiency_auc": 0.46829184398686036,
+        "val_score": 0.534004181530378,
+        "val_score_std": 0.0,
+        "validation_count": 1
+      }
+    ],
+    "super_cycle": 5,
+    "ticket_id": "r0010-val_score-1",
+    "ticket_role": "val_score"
+  },
+  "standard": true,
+  "target_sha": null,
+  "total_oracle_evaluations": 1500,
+  "validation": {
+    "candidate_fingerprint": "8640a7e4c4fcffe4f39842be636ef7307be372bcbb762e12169f438db123e0cd",
+    "evaluation_contract_error": null,
+    "evaluation_contract_valid": true,
+    "replica_index": 1,
+    "sample_efficiency_auc_std": 0.0,
+    "successful_replica_count": 1,
+    "trusted_execution": true,
+    "val_score_std": 0.0
+  }
+}

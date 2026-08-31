@@ -1,0 +1,15 @@
+{
+  "schema_version": 1,
+  "verdict": "refuted",
+  "finding": "The trajectory-credit/KL mechanism made nonzero updates in all 5 runs and 125/145 batches, but val_score fell from 0.57007935480589 to 0.519988553709785; final Top-1 changed by zaleplon_mpo +0.009350652429896689, deco_hop -0.007136082604386806, drd2_docking +0.0017200130098328215, median_2 +0.007913095001286813, and sitagliptin_mpo -0.2623016833171564, a severe regression that erased the modest gains elsewhere. Macro sample_efficiency_auc also fell from 0.40411126327371727 to 0.38136588397885685, duplicate_rate and invalid_rate remained zero, and wall time rose from 912.5136103208642 to 1159.9929491879884 seconds; CUDA routed correctly to logical cuda:0 and the fixed-profile isolation checks passed.",
+  "possible_failure_causes": [
+    "Parent-relative feedback was overwhelmingly suppressive: logs contain 848 negative versus 168 positive advantages, and sitagliptin_mpo had positive advantages in only 5/29 batches, leaving too little improving-transition signal to guide the gated landscape.",
+    "A local parent-relative rank gain can credit edits that remain globally uncompetitive and can penalize exploratory departures needed to reach a rare distant optimum; this is especially harmful when refinement proposals mostly score below their parents.",
+    "Six repeated policy epochs per labeled batch increased optimization cost while learning from at most ten oracle-labeled trajectories, making the generator update sensitive to sparse, imbalanced transition credit despite the frozen-policy anchor."
+  ],
+  "applicability_conditions": [
+    "Landscapes where partial re-noising regularly yields a balanced supply of measurable parent improvements and reward is locally smooth around elites.",
+    "Runs with enough independent improving trajectories, surrogate pseudo-labels, or replay to stabilize signed transition credit before modifying the shared generator.",
+    "Use with a frozen-parent fallback or protected independent population when positive-advantage hazard collapses, particularly on gated or near-saturated objectives."
+  ]
+}

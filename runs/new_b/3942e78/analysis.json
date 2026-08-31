@@ -1,0 +1,15 @@
+{
+  "schema_version": 1,
+  "verdict": "refuted",
+  "finding": "val_score fell from 0.570079 to 0.526747 (delta -0.043333 versus the registered +0.005 effect): terminal Top-1 deltas were +0.028267 Zaleplon, -0.003948 Deco Hop, -0.168444 DRD2, +0.030061 Median, and -0.102598 Sitagliptin, although mean AUC rose from 0.404111 to 0.432658; all five runs used 290 accepted proposals with zero duplicates or invalids, built six distinct record checkpoints, and preserved cardinality/uniqueness, but the replay mechanism activated in 0 of 145 batches, so the intended record-policy insurance was never tested and cannot explain the changed trajectories.",
+  "possible_failure_causes": [
+    "The trigger inherited Optimizer.stagnation, which resets whenever the whole Top-10 list changes; small elite turnover therefore kept it false even during terminal Top-1 plateaus, yielding zero checkpoint replay batches across all five tasks.",
+    "The fixed-step prepared-artifact rebuild changed the generator trajectory before any replay could activate, confounding the terminal gains and severe DRD2/Sitagliptin regressions with a prior change rather than the registered run-phase mechanism.",
+    "The six-checkpoint banks were populated from 6-14 real record batches per task, but an inert gate meant none of their task-adapted proposal sets ever entered the live selector union."
+  ],
+  "applicability_conditions": [
+    "Record-policy replay requires a stagnation statistic tied to record-improvement hazard or terminal Top-1, rather than any change within the Top-10 ordering.",
+    "A clean test must reuse a byte-identical prepared generator so that a zero-activation run is identical to the parent control path.",
+    "Checkpoint replay remains structurally valid only when frozen policies contribute candidate-level proposals to the live selector and only the live model receives real-label fine-tuning."
+  ]
+}

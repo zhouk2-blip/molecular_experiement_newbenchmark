@@ -1,0 +1,242 @@
+{
+  "artifact_sha": "c8c46e4",
+  "edge_type": "research_root",
+  "effects": {
+    "analyzer_verdict": "inconclusive",
+    "expected_effects": [
+      {
+        "direction": "increase",
+        "metric": "val_score",
+        "minimum_effect": 0.005
+      },
+      {
+        "direction": "increase",
+        "metric": "sample_efficiency_auc",
+        "minimum_effect": 0.005
+      }
+    ],
+    "mechanism_verdict": "inconclusive",
+    "observed_effects": [
+      {
+        "current": 0.27615458508984,
+        "delta": null,
+        "direction": "increase",
+        "metric": "val_score",
+        "minimum_effect": 0.005,
+        "outcome": "inconclusive",
+        "parent": null
+      },
+      {
+        "current": 0.26464587691116126,
+        "delta": null,
+        "direction": "increase",
+        "metric": "sample_efficiency_auc",
+        "minimum_effect": 0.005,
+        "outcome": "inconclusive",
+        "parent": null
+      }
+    ],
+    "overall_outcome": "no_parent_baseline",
+    "schema_version": 1,
+    "val_score_delta": null
+  },
+  "evaluation_status": "ok",
+  "finalized_at": "2026-08-27T15:11:38.593542+00:00",
+  "finding": "inconclusive — The valid parentless draft has no comparator, so the registered +0.005 val_score and macro-AUC effects and all five Top-1 deltas are untestable; it scored val_score 0.27615458508984 and macro AUC 0.26464587691116126 (Top-1: zaleplon 0.337231, deco 0.548381, DRD2 0.088417, median 0.167839, sitagliptin 0.238905), with zero duplicate/invalid rates in 156.16 seconds, but the pseudo-label/GP-guidance auxiliaries executed in 0/5 runs and 0/150 updates while the true-label SeqFlow/TACS/Thompson core ran in 5/5; CUDA routed correctly to logical cuda:0 without an affecting resource breach.",
+  "hypothesis": "Because the earlier aggressive posterior-mean flow-steering regression did not isolate representation-only pseudo-labeling, a compact corpus-pretrained autoregressive coupling SeqFlow with fixed distinct unit SELFIES embeddings and a nearest-embedding left inverse will be adapted after each accepted batch by alternating a sparse variational RBF GP fitted only to rank-normalized true observations with three small SeqFlow updates whose auxiliary loss applies inverse-rank GP-mean weights only to a fresh low-variance corpus minibatch and frozen-GP true-label prediction/pseudo-point variance guidance at no more than one tenth of the true-data loss; both auxiliary terms will be exactly zero unless there are at least eight distinct true-score ranks, tie fraction below 0.5, positive leave-one-out rank correlation, and at least 32 confident pseudo-orderings, so corpus molecules shape geometry but never become GP observations or proposals, while softmax-ranked evaluated anchors, PMI-weighted TACS trust-region perturbations, nearest-embedding inverse decoding, and sparse-GP Thompson selection over only newly decoded de novo candidates will increase 300-call val_score.",
+  "lifecycle_status": "finalized",
+  "method_references": [
+    {
+      "kind": "paper",
+      "supports": "base method: one-to-one autoregressive SeqFlow encoding, left-inverse SELFIES decoding, sparse-GP latent BO, and token-level adaptive candidate sampling",
+      "title": "Latent Bayesian Optimization via Autoregressive Normalizing Flows",
+      "url": "https://arxiv.org/abs/2504.14889"
+    },
+    {
+      "kind": "code",
+      "supports": "base method: official PyTorch SeqFlow, 500-call GuacaMol configuration, trust-region anchors, and TACS implementation",
+      "title": "NFBO",
+      "url": "https://github.com/mlvlab/NFBO"
+    },
+    {
+      "kind": "paper",
+      "supports": "improvement: relative-order pseudo-label weighting of unlabeled data and GP-guided generative-representation learning",
+      "title": "PG-LBO: Enhancing High-Dimensional Bayesian Optimization with Pseudo-Label and Gaussian Process Guidance",
+      "url": "https://ojs.aaai.org/index.php/AAAI/article/view/29018"
+    },
+    {
+      "kind": "code",
+      "supports": "improvement: official pseudo-data filtering and weighting, weighted retraining, and GP-guidance modules adapted to SeqFlow",
+      "title": "PG-LBO",
+      "url": "https://github.com/TaicaiChen/PG-LBO"
+    }
+  ],
+  "method_tags": {
+    "acquisition_mechanism": [
+      "trust-region-acquisition",
+      "token-importance-adaptive-sampling"
+    ],
+    "base_method": "nf-bo",
+    "change_tags": [
+      "pseudolabel-weighted-seqflow",
+      "gp-guided-flow-geometry",
+      "evidence-gated-auxiliary-guidance"
+    ],
+    "learning_mechanism": [
+      "seqflow-left-inverse",
+      "sparse-variational-gp",
+      "uncertainty-filtered-pseudolabeling",
+      "gp-guided-weighted-retraining"
+    ],
+    "paradigm": "semi-supervised-latent-bo",
+    "proposal_mechanism": "pseudolabel-shaped-tacs-generation",
+    "representation": "bijective-selfies-seqflow"
+  },
+  "metrics": {
+    "accepted_attempts": 1450,
+    "budget_full_attempts": 0,
+    "duplicate_attempts": 0,
+    "duplicate_rate": 0.0,
+    "invalid_attempts": 0,
+    "method_novelty": 0.9433962264150944,
+    "oracle_seconds": 4.375563062902074,
+    "parent_improvement": 0.0,
+    "parent_improvement_applicable": false,
+    "per_task": {
+      "deco_hop": {
+        "auc": 0.5483814827706227,
+        "final_top1": 0.548381482770623,
+        "oracle_seconds": 2.034006222093012,
+        "validity": 1.0,
+        "wall_seconds": 32.53045473102247
+      },
+      "drd2_docking": {
+        "auc": 0.05831263381767769,
+        "final_top1": 0.08841716333595086,
+        "oracle_seconds": 1.0395890859654173,
+        "validity": 1.0,
+        "wall_seconds": 30.756111785012763
+      },
+      "median_2": {
+        "auc": 0.16783865947913237,
+        "final_top1": 0.1678386594791329,
+        "oracle_seconds": 0.19813953497214243,
+        "validity": 1.0,
+        "wall_seconds": 31.1742884379928
+      },
+      "sitagliptin_mpo": {
+        "auc": 0.22356127717476817,
+        "final_top1": 0.23890498854996853,
+        "oracle_seconds": 0.5602825669921003,
+        "validity": 1.0,
+        "wall_seconds": 27.352083261008374
+      },
+      "zaleplon_mpo": {
+        "auc": 0.32513533131360534,
+        "final_top1": 0.3372306313135252,
+        "oracle_seconds": 0.543545652879402,
+        "validity": 1.0,
+        "wall_seconds": 34.177606647019275
+      }
+    },
+    "proposal_acceptance_efficiency": 1.0,
+    "proposal_attempts": 1450,
+    "sample_efficiency_auc": 0.26464587691116126,
+    "val_score": 0.27615458508984,
+    "validity": 1.0,
+    "wall_seconds": 156.15597382601118
+  },
+  "node_sha": "c8c46e4e9e11af67a23e156e545ae6cc8b4b696b",
+  "operator": "draft",
+  "pair": "NF-BO latent Bayesian optimization + GP-guided uncertainty-filtered pseudo-label weighting of bijective SELFIES SeqFlow with token-importance-adaptive de novo sampling",
+  "research_parent": null,
+  "resource_audit": {
+    "allocation": {
+      "acquired_at": "2026-08-27T14:59:33.220138+00:00",
+      "cpu_cores": 6,
+      "device": "cuda",
+      "enforcement": "slurm-step",
+      "gpu_count": 1,
+      "gpu_id": null,
+      "gpu_memory_mb": 46068,
+      "gpu_pool_id": "3",
+      "memory_mb": 16000,
+      "resource_id": "cuda-3",
+      "resource_index": 3,
+      "run_tag": "new_b",
+      "schema_version": 1,
+      "slot": 2
+    },
+    "compliance_only": true,
+    "device": "cuda",
+    "usage": {
+      "cpu_cores": 6,
+      "cuda_visible_devices": "0",
+      "device": "cuda",
+      "hostname": "agc07",
+      "platform": "Linux-4.18.0-553.148.1.el8_10.x86_64-x86_64-with-glibc2.28",
+      "task_workers": 1,
+      "wall_seconds": 156.15597382601118
+    }
+  },
+  "schema_version": 2,
+  "selection": {
+    "evidence": {
+      "method_novelty": 0.9387755102040816
+    },
+    "focus_anchor_node": null,
+    "focus_id": null,
+    "human_feedback_ids": [],
+    "human_intervention_ids": [],
+    "intent": {
+      "change_tags": [
+        "pseudolabel-weighted-seqflow",
+        "gp-guided-flow-geometry",
+        "evidence-gated-auxiliary-guidance"
+      ],
+      "expected_effects": [
+        {
+          "direction": "increase",
+          "metric": "val_score",
+          "minimum_effect": 0.005
+        },
+        {
+          "direction": "increase",
+          "metric": "sample_efficiency_auc",
+          "minimum_effect": 0.005
+        }
+      ],
+      "focus_id": null,
+      "hypothesis": "Because the earlier aggressive posterior-mean flow-steering regression did not isolate representation-only pseudo-labeling, a compact corpus-pretrained autoregressive coupling SeqFlow with fixed distinct unit SELFIES embeddings and a nearest-embedding left inverse will be adapted after each accepted batch by alternating a sparse variational RBF GP fitted only to rank-normalized true observations with three small SeqFlow updates whose auxiliary loss applies inverse-rank GP-mean weights only to a fresh low-variance corpus minibatch and frozen-GP true-label prediction/pseudo-point variance guidance at no more than one tenth of the true-data loss; both auxiliary terms will be exactly zero unless there are at least eight distinct true-score ranks, tie fraction below 0.5, positive leave-one-out rank correlation, and at least 32 confident pseudo-orderings, so corpus molecules shape geometry but never become GP observations or proposals, while softmax-ranked evaluated anchors, PMI-weighted TACS trust-region perturbations, nearest-embedding inverse decoding, and sparse-GP Thompson selection over only newly decoded de novo candidates will increase 300-call val_score.",
+      "intent_signature": "2cf0b84427235240a49123341d1c68a5eee51cfbfaba25301bb4e969582c6262",
+      "method_references": [],
+      "pair": "NF-BO latent Bayesian optimization + GP-guided uncertainty-filtered pseudo-label weighting of bijective SELFIES SeqFlow with token-importance-adaptive de novo sampling",
+      "parent_node": "",
+      "required_methods": {}
+    },
+    "phase": "regular",
+    "policy_revision": 0,
+    "policy_snapshot_hash": "039a279641363b0238b9eb28d4387a82c30cb70cd93bafc7db157dfcfecee8cd",
+    "policy_version": "graph-policy-v2",
+    "reason": "autonomous portfolio novelty exploration; bound highest-novelty eligible idea (0.938776)",
+    "round": 6,
+    "selected_parent": null,
+    "shortlist": [],
+    "super_cycle": 3,
+    "ticket_id": "r0006-novel_method-1",
+    "ticket_role": "novel_method"
+  },
+  "standard": true,
+  "target_sha": null,
+  "total_oracle_evaluations": 1500,
+  "validation": {
+    "candidate_fingerprint": "00a6180e2e3ae9c52662e00f9a2f4ab225d08f027f101877b713d4e4311c30da",
+    "evaluation_contract_error": null,
+    "evaluation_contract_valid": true,
+    "replica_index": 1,
+    "sample_efficiency_auc_std": 0.0,
+    "successful_replica_count": 1,
+    "trusted_execution": true,
+    "val_score_std": 0.0
+  }
+}

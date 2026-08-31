@@ -1,0 +1,15 @@
+{
+  "schema_version": 1,
+  "verdict": "refuted",
+  "finding": "val_score fell from 0.570079 to 0.533241 (delta -0.036838 versus the registered +0.02 effect), although mean AUC rose from 0.404111 to 0.445043 and exceeded the registered +0.015 AUC effect; terminal Top-1 deltas were +0.045906 Zaleplon, -0.008558 Deco Hop, +0.005065 DRD2, +0.011201 Median, and -0.237805 Sitagliptin. The five-generation inner search executed in all 145 batches, exposed 24,982-26,867 generated molecules per task with mean final union sizes of 871-936, kept pseudo-labels out of the live model, and remained within 850-984 seconds per task, but its dense-feedback premise collapsed on the oracle-sparse landscape: Sitagliptin produced only 10 credible pseudo-labels and 10 clone updates versus 1,006-2,740 pseudo-labels on the other tasks.",
+  "possible_failure_causes": [
+    "The credible-GP gate starved precisely where inner optimization was most needed: Sitagliptin admitted only ten pseudo-labels across 145 inner generations, so most extra compute repeated broad generation without iterative surrogate-driven refinement.",
+    "The live control proposal was generated untouched but not selection- or feedback-protected; pooled LogEI/k-DPP could displace its molecules, after which the live generator trained on real labels from distilled endpoints and no longer represented a recoverable parent control trajectory.",
+    "Choosing ten from 800-960 candidates under a sparse-label GP compounds extreme-ranking error, while the separately rebuilt prepared artifact also changed the starting generator relative to the parent."
+  ],
+  "applicability_conditions": [
+    "Surrogate distillation is useful only after the observed label stream supports a nontrivial credible pseudo-label set; the strong AUC gains on DRD2 and dense tasks are consistent with that condition.",
+    "A compute-scaled inner loop must retain a protected real-label control path when credible pseudo-label volume collapses, rather than treating more unrefined generation as equivalent to inner optimization.",
+    "The direction is computationally feasible under the 3600-second task budget, but causal comparison requires reuse of a byte-identical prepared generator."
+  ]
+}

@@ -1,0 +1,15 @@
+{
+  "schema_version": 1,
+  "verdict": "refuted",
+  "finding": "val_score fell from 0.570079 to 0.521474 (delta -0.048605 versus the registered +0.005 effect): terminal Top-1 deltas were +0.026261 Zaleplon, -0.008420 Deco Hop, +0.016237 DRD2, +0.003953 Median, and -0.281056 Sitagliptin, while mean AUC improved substantially from 0.404111 to 0.448571. The compute-scaled mechanism executed exactly as registered in all 145 batches—four RNG-isolated deferred rollouts, one shared flow, one global selector, full unique 10-call batches, and 20,042-21,397 exposed molecules per task with mean per-batch pools of 691-738—yet the much larger choice set amplified the Sitagliptin miss and did not improve terminal consistency.",
+  "possible_failure_causes": [
+    "Selecting ten from roughly 700 candidates with a surrogate trained on at most a few hundred labels magnifies ranking error and winner's-curse behavior; DRD2 AUC benefited strongly, but the same global maximization missed Sitagliptin's bimodal solved basin.",
+    "Every deferred endpoint was added to the shared seen ledger even when not oracle-selected, so more than twenty thousand rejected molecules per task permanently pushed later flow rollouts away from previously generated neighborhoods and may have accelerated loss of a rare productive basin.",
+    "The fixed-step prepared generator was rebuilt under a different source identity and content hash than the parent, so the terminal comparison combines the larger run-phase pool with a changed starting prior."
+  ],
+  "applicability_conditions": [
+    "Global preselection benefits landscapes whose surrogate ranking remains calibrated at extreme pool sizes; the large DRD2 AUC gain shows that condition can hold for some objectives.",
+    "A clean causal test requires a byte-identical prepared generator and should distinguish generated support from molecules made permanently unavailable merely because they lost one surrogate comparison.",
+    "The direction remains computationally feasible—412-498 seconds per task versus a 3600-second limit—but is not reliable when consistency across bimodal landscapes is the primary score."
+  ]
+}

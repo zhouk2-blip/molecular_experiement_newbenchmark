@@ -1,0 +1,311 @@
+{
+  "artifact_sha": "83d1521",
+  "edge_type": "research_parent",
+  "effects": {
+    "analyzer_verdict": "failure",
+    "expected_effects": [
+      {
+        "direction": "increase",
+        "metric": "val_score",
+        "minimum_effect": 0.01
+      }
+    ],
+    "mechanism_verdict": "failure",
+    "observed_effects": [
+      {
+        "current": 0.346748813977243,
+        "delta": -0.04611843957193401,
+        "direction": "increase",
+        "metric": "val_score",
+        "minimum_effect": 0.01,
+        "outcome": "refuted",
+        "parent": 0.392867253549177
+      }
+    ],
+    "overall_outcome": "inconclusive",
+    "schema_version": 1,
+    "val_score_delta": -0.04611843957193401
+  },
+  "evaluation_status": "retryable",
+  "finalized_at": "2026-08-28T16:04:54.456273+00:00",
+  "finding": "failure — RETRYABLE infrastructure failure: the GP/EI terminal selector executed in 5/5 Objective Sessions and all 145 proposal batches, but the worker completion event and exit status were never persisted, so reconciliation cleared val_score and the registered +0.01 val_score increase cannot be formally confirmed or refuted; the otherwise complete artifacts are qualitatively below the parent overall with a severe drd2_docking Top-1 regression despite gains on four tasks, while CUDA correctly routed to logical cuda:0 with five passing isolation checks and no affecting resource-limit breach established.",
+  "hypothesis": "e98094c generates more than 200 valid tree-native terminals per batch but rigidly spends one call per lane using the same aliased linear prefix critic for guided terminal ranking, yielding no median_2 gain and final gains on the other objectives only in rounds 15–24; preserving the frozen SELFIES prior, prequential Bayesian prefix updates, eight guided and two prior-only progressive-widening PUCT searches, and exploration-source coverage while fitting after every returned batch a held-out-predictive-likelihood-weighted ensemble of six exact structure-space Tanimoto GPs and jointly selecting ten from the full terminal union by absolute-score expected improvement with greedy local penalization will decouple oracle-call allocation from prefix aliasing, route calls to higher-scoring complementary structures, and increase val_score.",
+  "lifecycle_status": "finalized",
+  "method_references": [
+    {
+      "kind": "paper",
+      "supports": "semantically robust molecular token construction for valid neural rollouts",
+      "title": "SELFIES: a robust representation of semantically constrained graphs with an example application in chemistry",
+      "url": "https://arxiv.org/abs/1905.13741"
+    },
+    {
+      "kind": "code",
+      "supports": "reference encoder, decoder, and semantic constraints for SELFIES generation",
+      "title": "Official SELFIES implementation",
+      "url": "https://github.com/the-matter-lab/selfies"
+    },
+    {
+      "kind": "paper",
+      "supports": "neural-prior Monte Carlo tree search for sample-efficient de novo molecular construction",
+      "title": "ChemTS: An Efficient Python Library for de novo Molecular Generation",
+      "url": "https://arxiv.org/abs/1710.00616"
+    },
+    {
+      "kind": "code",
+      "supports": "reference progressive tree policies, predictor-guided PUCT, and SELFIES-compatible nodes",
+      "title": "ChemTSv3 unified molecular tree-search framework",
+      "url": "https://github.com/molecule-generator-collection/ChemTSv3"
+    },
+    {
+      "kind": "paper",
+      "supports": "improvement: online predictive-likelihood-weighted multi-fingerprint Tanimoto-GP ensemble with expected-improvement pre-oracle screening of generated candidates",
+      "title": "MolLIBRA: Genetic Molecular Optimization with Multi-Fingerprint Surrogates and Text-Molecule Aligned Critic",
+      "url": "https://arxiv.org/abs/2602.07002"
+    },
+    {
+      "kind": "paper",
+      "supports": "improvement: decoupling a molecular generator from an exact structure-space Tanimoto-GP acquisition model at the same 10-initial, 300-step budget scale",
+      "title": "Return of the Latent Space COWBOYS: Re-thinking the use of VAEs for Bayesian Optimisation of Structured Spaces",
+      "url": "https://proceedings.mlr.press/v267/moss25a.html"
+    }
+  ],
+  "method_tags": {
+    "acquisition_mechanism": [
+      "upper-confidence-tree-policy",
+      "root-parallel-novelty-reservation"
+    ],
+    "base_method": "chemts-puct",
+    "change_tags": [
+      "predictive-likelihood-weighted-multifingerprint-gp",
+      "batch-ei-puct-terminal-prescreening"
+    ],
+    "learning_mechanism": [
+      "unlabeled-autoregressive-rollout-prior",
+      "prequential-bayesian-prefix-value-updates"
+    ],
+    "paradigm": "neural-tree-search",
+    "proposal_mechanism": "progressive-widening-puct-selfies-construction",
+    "representation": "selfies-prefix-derivations"
+  },
+  "metrics": {
+    "accepted_attempts": 1450,
+    "budget_full_attempts": 0,
+    "duplicate_attempts": 0,
+    "duplicate_rate": 0.0,
+    "invalid_attempts": 0,
+    "method_novelty": 0.31666666666666665,
+    "oracle_seconds": 5.395939839538187,
+    "parent_improvement": -0.04611843957193401,
+    "parent_improvement_applicable": true,
+    "per_task": {
+      "deco_hop": {
+        "auc": 0.5693222482056459,
+        "final_top1": 0.5775938516109962,
+        "oracle_seconds": 2.989143591024913,
+        "validity": 1.0,
+        "wall_seconds": 110.26937109895516
+      },
+      "drd2_docking": {
+        "auc": 0.13382438862928278,
+        "final_top1": 0.2513993409907639,
+        "oracle_seconds": 0.9616499322000891,
+        "validity": 1.0,
+        "wall_seconds": 104.98865705390926
+      },
+      "median_2": {
+        "auc": 0.1684817738025207,
+        "final_top1": 0.17232550359579546,
+        "oracle_seconds": 0.2290758320596069,
+        "validity": 1.0,
+        "wall_seconds": 107.61309061502106
+      },
+      "sitagliptin_mpo": {
+        "auc": 0.12006192096143856,
+        "final_top1": 0.26784730854343336,
+        "oracle_seconds": 0.6020834023365751,
+        "validity": 1.0,
+        "wall_seconds": 109.2920299959369
+      },
+      "zaleplon_mpo": {
+        "auc": 0.43108868122235044,
+        "final_top1": 0.46457806514522626,
+        "oracle_seconds": 0.6139870819170028,
+        "validity": 1.0,
+        "wall_seconds": 114.87207675597165
+      }
+    },
+    "proposal_acceptance_efficiency": 1.0,
+    "proposal_attempts": 1450,
+    "sample_efficiency_auc": 0.2845558025642477,
+    "val_score": 0.346748813977243,
+    "validity": 1.0,
+    "wall_seconds": 547.2570733920438
+  },
+  "node_sha": "83d1521a0fad2c76fbad84d989639e46c3d41d4b",
+  "operator": "improve",
+  "pair": "SELFIES transformer construction + prequential Bayesian prefix-value progressive-widening PUCT",
+  "research_parent": "e98094c9832aeb9d62ccbe58c52ead82965227ca",
+  "resource_audit": {
+    "allocation": {
+      "acquired_at": "2026-08-28T05:30:51.549796+00:00",
+      "cpu_cores": 6,
+      "device": "cuda",
+      "enforcement": "slurm-step",
+      "gpu_count": 1,
+      "gpu_id": null,
+      "gpu_memory_mb": 46068,
+      "gpu_pool_id": "0",
+      "memory_mb": 16000,
+      "resource_id": "cuda-0",
+      "resource_index": 0,
+      "run_tag": "new_b",
+      "schema_version": 1,
+      "slot": 1
+    },
+    "compliance_only": true,
+    "device": "cuda",
+    "usage": {
+      "cpu_cores": 6,
+      "cuda_visible_devices": "0",
+      "device": "cuda",
+      "hostname": "agc07",
+      "platform": "Linux-4.18.0-553.148.1.el8_10.x86_64-x86_64-with-glibc2.28",
+      "task_workers": 1,
+      "wall_seconds": 547.2570733920438
+    }
+  },
+  "schema_version": 2,
+  "selection": {
+    "evidence": {
+      "balance_bonus": 0.8461538461538461,
+      "compensation_score": 0.7101678683724454,
+      "effective_lineage_load": 2,
+      "historical_load": 2,
+      "lineage_best_val_score": 0.392867253549177,
+      "lineage_compensation_weights": {
+        "balance": 0.7,
+        "val_score": 0.3
+      },
+      "lineage_min_val_score": 0.35,
+      "maximum_eligible_lineage_load": 12,
+      "provisional_active_round_reservations": 0,
+      "selected_candidate_sha": "e98094c9832aeb9d62ccbe58c52ead82965227ca",
+      "selected_fingerprint": "353351994c0400d8045f79a2395bbfe1b06300eadba3285f666fe42cc6ebd645",
+      "selected_lineage_root": "e98094c9832aeb9d62ccbe58c52ead82965227ca",
+      "selector": "lineage_compensation"
+    },
+    "focus_anchor_node": null,
+    "focus_id": null,
+    "human_feedback_ids": [],
+    "human_intervention_ids": [],
+    "intent": {
+      "change_tags": [
+        "predictive-likelihood-weighted-multifingerprint-gp",
+        "batch-ei-puct-terminal-prescreening"
+      ],
+      "expected_effects": [
+        {
+          "direction": "increase",
+          "metric": "val_score",
+          "minimum_effect": 0.01
+        }
+      ],
+      "focus_id": null,
+      "hypothesis": "e98094c generates more than 200 valid tree-native terminals per batch but rigidly spends one call per lane using the same aliased linear prefix critic for guided terminal ranking, yielding no median_2 gain and final gains on the other objectives only in rounds 15–24; preserving the frozen SELFIES prior, prequential Bayesian prefix updates, eight guided and two prior-only progressive-widening PUCT searches, and exploration-source coverage while fitting after every returned batch a held-out-predictive-likelihood-weighted ensemble of six exact structure-space Tanimoto GPs and jointly selecting ten from the full terminal union by absolute-score expected improvement with greedy local penalization will decouple oracle-call allocation from prefix aliasing, route calls to higher-scoring complementary structures, and increase val_score.",
+      "intent_signature": "c5411c70a2b87b284ba0502c738dbe0d17570ff965722fca8ef1f33b3f6fae63",
+      "method_references": [
+        {
+          "kind": "paper",
+          "supports": "improvement: online predictive-likelihood-weighted multi-fingerprint Tanimoto-GP ensemble with expected-improvement pre-oracle screening of generated candidates",
+          "title": "MolLIBRA: Genetic Molecular Optimization with Multi-Fingerprint Surrogates and Text-Molecule Aligned Critic",
+          "url": "https://arxiv.org/abs/2602.07002"
+        },
+        {
+          "kind": "paper",
+          "supports": "improvement: decoupling a molecular generator from an exact structure-space Tanimoto-GP acquisition model at the same 10-initial, 300-step budget scale",
+          "title": "Return of the Latent Space COWBOYS: Re-thinking the use of VAEs for Bayesian Optimisation of Structured Spaces",
+          "url": "https://proceedings.mlr.press/v267/moss25a.html"
+        }
+      ],
+      "pair": "SELFIES transformer construction + prequential Bayesian prefix-value progressive-widening PUCT",
+      "parent_node": "e98094c9832aeb9d62ccbe58c52ead82965227ca",
+      "required_methods": {}
+    },
+    "phase": "regular",
+    "policy_revision": 2,
+    "policy_snapshot_hash": "fad5c4d7b21fe5cae3cf8af2b2a77f590bf7b8543d6c5b210f02ef9d8fc1f7a4",
+    "policy_version": "graph-policy-v2",
+    "reason": "quality-gated lineage compensation: 0.7 * low-load balance bonus + 0.3 * lineage-best val_score",
+    "round": 13,
+    "selected_parent": "e98094c9832aeb9d62ccbe58c52ead82965227ca",
+    "shortlist": [
+      {
+        "balance_bonus": 0.8461538461538461,
+        "compensation_score": 0.7101678683724454,
+        "effective_lineage_load": 2,
+        "fingerprint": "353351994c0400d8045f79a2395bbfe1b06300eadba3285f666fe42cc6ebd645",
+        "historical_load": 2,
+        "lineage_best_val_score": 0.392867253549177,
+        "lineage_root": "e98094c9832aeb9d62ccbe58c52ead82965227ca",
+        "maximum_eligible_lineage_load": 12,
+        "node_sha": "e98094c9832aeb9d62ccbe58c52ead82965227ca",
+        "pair": "SELFIES transformer construction + prequential Bayesian prefix-value progressive-widening PUCT",
+        "provisional_active_round_reservations": 0,
+        "sample_efficiency_auc": 0.3159487205845747,
+        "val_score": 0.392867253549177,
+        "val_score_std": 0.0,
+        "validation_count": 1
+      },
+      {
+        "balance_bonus": 0.8461538461538461,
+        "compensation_score": 0.7101678683724454,
+        "effective_lineage_load": 2,
+        "fingerprint": "745da1556ca2274cc0401ce9eeb2eab6f0148e790c2660d6b31307869f84a15e",
+        "historical_load": 2,
+        "lineage_best_val_score": 0.392867253549177,
+        "lineage_root": "e98094c9832aeb9d62ccbe58c52ead82965227ca",
+        "maximum_eligible_lineage_load": 12,
+        "node_sha": "5c74e7b776e2931ffc05248728992753a2882085",
+        "pair": "SELFIES transformer construction + prequential Bayesian prefix-value progressive-widening PUCT",
+        "provisional_active_round_reservations": 0,
+        "sample_efficiency_auc": 0.28641500304209966,
+        "val_score": 0.379874608821579,
+        "val_score_std": 0.0,
+        "validation_count": 1
+      },
+      {
+        "balance_bonus": 0.8461538461538461,
+        "compensation_score": 0.7101678683724454,
+        "effective_lineage_load": 2,
+        "fingerprint": "41b4eaa1977173ecfeef12ff5b93d47300d1d84b9a861ecd429109c49bbe3b9c",
+        "historical_load": 2,
+        "lineage_best_val_score": 0.392867253549177,
+        "lineage_root": "e98094c9832aeb9d62ccbe58c52ead82965227ca",
+        "maximum_eligible_lineage_load": 12,
+        "node_sha": "677126d0c15c8fc557e7542b6631d20c4d49dd9d",
+        "pair": "SELFIES transformer construction + prequential Bayesian prefix-value progressive-widening PUCT",
+        "provisional_active_round_reservations": 0,
+        "sample_efficiency_auc": 0.29457278041100804,
+        "val_score": 0.377893764292177,
+        "val_score_std": 0.0,
+        "validation_count": 1
+      }
+    ],
+    "super_cycle": 7,
+    "ticket_id": "r0013-lineage_compensation-1",
+    "ticket_role": "lineage_compensation"
+  },
+  "standard": true,
+  "target_sha": null,
+  "total_oracle_evaluations": 1500,
+  "validation": {
+    "candidate_fingerprint": "6c92ae70306cb97398a95c03fce124f40d3474955cfd55939f5c8ec74561b3ef",
+    "evaluation_contract_error": null,
+    "evaluation_contract_valid": true,
+    "replica_index": 0,
+    "sample_efficiency_auc_std": 0.0,
+    "successful_replica_count": 0,
+    "trusted_execution": true,
+    "val_score_std": 0.0
+  }
+}

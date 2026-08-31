@@ -1,0 +1,249 @@
+{
+  "artifact_sha": "b5c788e",
+  "edge_type": "retry_of",
+  "effects": {
+    "analyzer_verdict": "inconclusive",
+    "expected_effects": [
+      {
+        "direction": "increase",
+        "metric": "val_score",
+        "minimum_effect": 0.001
+      },
+      {
+        "direction": "increase",
+        "metric": "sample_efficiency_auc",
+        "minimum_effect": 0.001
+      }
+    ],
+    "mechanism_verdict": "inconclusive",
+    "observed_effects": [
+      {
+        "current": 0.245073177638016,
+        "delta": null,
+        "direction": "increase",
+        "metric": "val_score",
+        "minimum_effect": 0.001,
+        "outcome": "inconclusive",
+        "parent": null
+      },
+      {
+        "current": 0.22703626620940845,
+        "delta": null,
+        "direction": "increase",
+        "metric": "sample_efficiency_auc",
+        "minimum_effect": 0.001,
+        "outcome": "inconclusive",
+        "parent": null
+      }
+    ],
+    "overall_outcome": "no_parent_baseline",
+    "schema_version": 1,
+    "val_score_delta": null
+  },
+  "evaluation_status": "ok",
+  "finalized_at": "2026-08-27T04:44:34.220471+00:00",
+  "finding": "inconclusive — The valid 1500-call retry yielded val_score 0.245073177638016 and Top-1s zaleplon_mpo=0.3818586193406609, deco_hop=0.549428591460422, drd2_docking=0.028923333118173942, median_2=0.16862549775745334, and sitagliptin_mpo=0.09652984651337083, but the RETRYABLE parent has no summary or task scores, so every parent comparison, any severe single-task regression, and both registered effect deltas are undefined; the full inversion/GP/Thompson-anchor/pCN mechanism executed in 5 of 5 runs, current macro AUC was 0.2270362662094084, duplicate and invalid rates were zero, wall time was 251.24392248300137 seconds, and CUDA routed correctly to logical cuda:0 with no affecting resource breach.",
+  "hypothesis": "Inverting all ten initial SELFIES into reconstruction-aligned VAE latents, then refitting a structure-space Tanimoto GP after every observed batch to select four anchors by observed score plus Thompson-sampled local potential and launch adaptive GP-thresholded pCN chains from each anchor will preserve distinct promising chemotypes and increase final val_score within 300 calls.",
+  "lifecycle_status": "finalized",
+  "method_references": [
+    {
+      "kind": "paper",
+      "supports": "base method: decoupled SELFIES-VAE and structure-space Tanimoto GP with GP-thresholded pCN generation",
+      "title": "Return of the Latent Space COWBOYS: Re-thinking the use of VAEs for Bayesian Optimisation of Structured Spaces",
+      "url": "https://proceedings.mlr.press/v267/moss25a.html"
+    },
+    {
+      "kind": "code",
+      "supports": "base method: official COWBOYS implementation, including incumbent-started adaptive pCN chains",
+      "title": "ROTLSC",
+      "url": "https://github.com/henrymoss/ROTLSC"
+    },
+    {
+      "kind": "paper",
+      "supports": "improvement: zero-oracle decoder inversion and potential-aware anchor selection that combines observed quality with Thompson-sampled local potential",
+      "title": "Inversion-based Latent Bayesian Optimization",
+      "url": "https://arxiv.org/abs/2411.05330"
+    },
+    {
+      "kind": "code",
+      "supports": "improvement: official implementation of decoder inversion and potential-aware anchor selection for small-budget GuacaMol optimization",
+      "title": "InvBO",
+      "url": "https://github.com/mlvlab/InvBO"
+    }
+  ],
+  "method_tags": {
+    "acquisition_mechanism": [
+      "gp-threshold-posterior",
+      "thompson-anchor-selection"
+    ],
+    "base_method": "cowboys",
+    "change_tags": [
+      "decoder-inversion",
+      "potential-aware-anchors",
+      "multi-start-pcn"
+    ],
+    "learning_mechanism": [
+      "structure-space-tanimoto-gp",
+      "decoder-inversion"
+    ],
+    "paradigm": "bayesian-optimization",
+    "proposal_mechanism": "potential-aware-multi-anchor-pcn",
+    "representation": "selfies-vae"
+  },
+  "metrics": {
+    "accepted_attempts": 1450,
+    "budget_full_attempts": 0,
+    "duplicate_attempts": 0,
+    "duplicate_rate": 0.0,
+    "invalid_attempts": 0,
+    "method_novelty": 0.30000000000000004,
+    "oracle_seconds": 53.618924315902404,
+    "parent_improvement": 0.0,
+    "parent_improvement_applicable": false,
+    "per_task": {
+      "deco_hop": {
+        "auc": 0.5490271997959983,
+        "final_top1": 0.549428591460422,
+        "oracle_seconds": 50.08878042898141,
+        "validity": 1.0,
+        "wall_seconds": 89.68199130304856
+      },
+      "drd2_docking": {
+        "auc": 0.028510537064624798,
+        "final_top1": 0.028923333118173942,
+        "oracle_seconds": 2.281714434036985,
+        "validity": 1.0,
+        "wall_seconds": 45.4432938839891
+      },
+      "median_2": {
+        "auc": 0.16812716684785076,
+        "final_top1": 0.16862549775745334,
+        "oracle_seconds": 0.19652248796774074,
+        "validity": 1.0,
+        "wall_seconds": 32.8830791710061
+      },
+      "sitagliptin_mpo": {
+        "auc": 0.030254806111513648,
+        "final_top1": 0.09652984651337083,
+        "oracle_seconds": 0.5112522010458633,
+        "validity": 1.0,
+        "wall_seconds": 39.81408019998344
+      },
+      "zaleplon_mpo": {
+        "auc": 0.35926162122705463,
+        "final_top1": 0.3818586193406609,
+        "oracle_seconds": 0.5406547638704069,
+        "validity": 1.0,
+        "wall_seconds": 43.155241346976254
+      }
+    },
+    "proposal_acceptance_efficiency": 1.0,
+    "proposal_attempts": 1450,
+    "sample_efficiency_auc": 0.22703626620940845,
+    "val_score": 0.245073177638016,
+    "validity": 1.0,
+    "wall_seconds": 251.24392248300137
+  },
+  "node_sha": "b5c788e4934bd034a508b2553d34c26498cadeb9",
+  "operator": "retry",
+  "pair": "Bayesian optimization + COWBOYS SELFIES-VAE generation with inversion-aligned potential-aware multi-anchor pCN",
+  "research_parent": "fce76409921f2546d4c9b5d47f53b87bba2813fc",
+  "resource_audit": {
+    "allocation": {
+      "acquired_at": "2026-08-27T04:32:26.662874+00:00",
+      "cpu_cores": 6,
+      "device": "cuda",
+      "enforcement": "slurm-step",
+      "gpu_count": 1,
+      "gpu_id": null,
+      "gpu_memory_mb": 46068,
+      "gpu_pool_id": "2",
+      "memory_mb": 16000,
+      "resource_id": "cuda-2",
+      "resource_index": 2,
+      "run_tag": "new_b",
+      "schema_version": 1,
+      "slot": 1
+    },
+    "compliance_only": true,
+    "device": "cuda",
+    "usage": {
+      "cpu_cores": 6,
+      "cuda_visible_devices": "0",
+      "device": "cuda",
+      "hostname": "agc07",
+      "platform": "Linux-4.18.0-553.148.1.el8_10.x86_64-x86_64-with-glibc2.28",
+      "task_workers": 1,
+      "wall_seconds": 251.24392248300137
+    }
+  },
+  "schema_version": 2,
+  "selection": {
+    "evidence": {},
+    "focus_anchor_node": null,
+    "focus_id": null,
+    "human_feedback_ids": [],
+    "human_intervention_ids": [],
+    "intent": {
+      "change_tags": [
+        "decoder-inversion",
+        "potential-aware-anchors",
+        "multi-start-pcn"
+      ],
+      "expected_effects": [
+        {
+          "direction": "increase",
+          "metric": "val_score",
+          "minimum_effect": 0.001
+        },
+        {
+          "direction": "increase",
+          "metric": "sample_efficiency_auc",
+          "minimum_effect": 0.001
+        }
+      ],
+      "focus_id": null,
+      "hypothesis": "Inverting all ten initial SELFIES into reconstruction-aligned VAE latents, then refitting a structure-space Tanimoto GP after every observed batch to select four anchors by observed score plus Thompson-sampled local potential and launch adaptive GP-thresholded pCN chains from each anchor will preserve distinct promising chemotypes and increase final val_score within 300 calls.",
+      "intent_signature": "58ba819619ea86de31ce36b7ffa64a49ed3b84a0cf82fed08a4726c4203391aa",
+      "method_references": [],
+      "pair": "Bayesian optimization + COWBOYS SELFIES-VAE generation with inversion-aligned potential-aware multi-anchor pCN",
+      "parent_node": "",
+      "required_methods": {}
+    },
+    "phase": "regular",
+    "policy_revision": 0,
+    "policy_snapshot_hash": "623e047421d10f133e958e8d6b128fe0aa25c6e9361a2b493dd81effb7e09c62",
+    "policy_version": "graph-policy-v2",
+    "reason": "one permitted retry recovery of fce76409921f2546d4c9b5d47f53b87bba2813fc",
+    "round": 1,
+    "selected_parent": "fce76409921f2546d4c9b5d47f53b87bba2813fc",
+    "shortlist": [
+      {
+        "fingerprint": null,
+        "lineage_root": "fce76409921f2546d4c9b5d47f53b87bba2813fc",
+        "node_sha": "fce76409921f2546d4c9b5d47f53b87bba2813fc",
+        "pair": "Bayesian optimization + COWBOYS SELFIES-VAE generation with inversion-aligned potential-aware multi-anchor pCN",
+        "sample_efficiency_auc": 0.0,
+        "val_score": 0.0,
+        "val_score_std": 0.0,
+        "validation_count": 0
+      }
+    ],
+    "super_cycle": 1,
+    "ticket_id": "r0001-val_score-1-retry",
+    "ticket_role": "recovery"
+  },
+  "standard": true,
+  "target_sha": "fce76409921f2546d4c9b5d47f53b87bba2813fc",
+  "total_oracle_evaluations": 1500,
+  "validation": {
+    "candidate_fingerprint": "e0b4ad5f6832827d07993b1f2cf1fa4cf2d4647c4208bac713e40ac91e94d364",
+    "evaluation_contract_error": null,
+    "evaluation_contract_valid": true,
+    "replica_index": 1,
+    "sample_efficiency_auc_std": 0.0,
+    "successful_replica_count": 1,
+    "trusted_execution": true,
+    "val_score_std": 0.0
+  }
+}

@@ -1,0 +1,220 @@
+{
+  "artifact_sha": "004af22",
+  "edge_type": "research_root",
+  "effects": {
+    "analyzer_verdict": "inconclusive",
+    "expected_effects": [
+      {
+        "direction": "increase",
+        "metric": "val_score",
+        "minimum_effect": 0.01
+      }
+    ],
+    "mechanism_verdict": "inconclusive",
+    "observed_effects": [
+      {
+        "current": 0.490635753028209,
+        "delta": null,
+        "direction": "increase",
+        "metric": "val_score",
+        "minimum_effect": 0.01,
+        "outcome": "inconclusive",
+        "parent": null
+      }
+    ],
+    "overall_outcome": "no_parent_baseline",
+    "schema_version": 1,
+    "val_score_delta": null
+  },
+  "evaluation_status": "ok",
+  "finalized_at": "2026-08-29T08:44:54.240645+00:00",
+  "finding": "inconclusive — With no research parent, the preregistered +0.01 val_score effect is unmeasurable: the mechanism executed in 5/5 runs and all 145 post-initial batches (41,760/41,760 valid auxiliary completions, 6,960 guided resamples, zero fallbacks), yielding val_score 0.490635753028209, final Top-1 0.463315668563878/0.595808383233533/0.996359327277339/0.205433224152388/0.192262161913909 for zaleplon/deco/DRD2/median_2/sitagliptin, macro AUC 0.409832399575861, zero evaluator duplicates or invalids, and 190.805529752048 seconds with correct logical cuda:0 routing; near-perfect DRD2 alongside weak median_2 and sitagliptin cautions against treating the macro score as confirmation.",
+  "hypothesis": "The campaign's local GenMol evidence found task-local Tanimoto-GP prescreening (+0.0385 val_score) and bounded one-hop sibling expansion (+0.0158) beneficial, whereas unevaluated multi-hop anchoring regressed; therefore, pretraining a GenMol SAFE masked denoiser only on unlabeled GuacaMol and freezing it before the five independent objective runs, then refitting one exact Morgan-count Tanimoto GP after every accepted ten-label batch, will improve final val_score when that GP guides only clean completions. For each later batch, 16 de novo GenMol particles will use three fixed guidance checkpoints; at each checkpoint, three next states are sampled from the frozen reverse transition, two independent frozen-GenMol rollouts complete each child to clean molecules, and GP posterior draws on their Morgan fingerprints estimate the child's incumbent-relative soft value by stable log-mean-exp. Multinomial resampling of the three children by those soft values will steer subsequent reverse choices without scoring partial SAFE states or changing generator weights; tied or wholly invalid rollout values revert to the original transition, and terminal states are canonicalized and deduplicated before the ten highest values are submitted. The fixed cap of 288 auxiliary clean completions per batch, all generated online rather than retrieved, keeps rollout guidance bounded while increasing final val_score by at least 0.01.",
+  "lifecycle_status": "finalized",
+  "method_references": [
+    {
+      "kind": "paper",
+      "supports": "base method: preserves SAFE-sequence masked discrete diffusion, fragment remasking, and molecular-context-guided de novo denoising.",
+      "title": "GenMol: A Drug Discovery Generalist with Discrete Diffusion",
+      "url": "https://proceedings.mlr.press/v267/lee25o.html"
+    },
+    {
+      "kind": "code",
+      "supports": "base method: provides the official GenMol model and sampling implementation used as the frozen generator backbone.",
+      "title": "NVIDIA-BioNeMo/genmol",
+      "url": "https://github.com/NVIDIA-BioNeMo/genmol"
+    },
+    {
+      "kind": "paper",
+      "supports": "improvement: adapts derivative-free soft-value rollout lookahead to reweight reverse-diffusion transitions without differentiating through the reward.",
+      "title": "Derivative-Free Guidance in Continuous and Discrete Diffusion Models with Soft Value-Based Decoding",
+      "url": "https://arxiv.org/abs/2408.08252"
+    },
+    {
+      "kind": "code",
+      "supports": "improvement: provides the official soft value-based decoding implementation pattern for rollout scoring and transition resampling.",
+      "title": "masa-ue/svdd",
+      "url": "https://github.com/masa-ue/svdd"
+    }
+  ],
+  "method_tags": {
+    "acquisition_mechanism": [
+      "posterior-soft-value",
+      "rollout-lookahead"
+    ],
+    "base_method": "genmol",
+    "change_tags": [
+      "partial-state-rollouts",
+      "inference-time-guidance",
+      "frozen-generator"
+    ],
+    "learning_mechanism": [
+      "task-local-tanimoto-gp"
+    ],
+    "paradigm": "guided-discrete-diffusion",
+    "proposal_mechanism": "soft-value-decoding",
+    "representation": "safe"
+  },
+  "metrics": {
+    "accepted_attempts": 1450,
+    "budget_full_attempts": 0,
+    "duplicate_attempts": 0,
+    "duplicate_rate": 0.0,
+    "invalid_attempts": 0,
+    "method_novelty": 0.9361702127659575,
+    "oracle_seconds": 15.582300902809948,
+    "parent_improvement": 0.0,
+    "parent_improvement_applicable": false,
+    "per_task": {
+      "deco_hop": {
+        "auc": 0.5860099299303656,
+        "final_top1": 0.5958083832335329,
+        "oracle_seconds": 10.758786306483671,
+        "validity": 1.0,
+        "wall_seconds": 54.94466188293882
+      },
+      "drd2_docking": {
+        "auc": 0.8180379199650171,
+        "final_top1": 0.9963593272773393,
+        "oracle_seconds": 1.6789487737696618,
+        "validity": 1.0,
+        "wall_seconds": 33.01767322700471
+      },
+      "median_2": {
+        "auc": 0.17785053418571165,
+        "final_top1": 0.20543322415238766,
+        "oracle_seconds": 0.45020585018210113,
+        "validity": 1.0,
+        "wall_seconds": 33.27530239196494
+      },
+      "sitagliptin_mpo": {
+        "auc": 0.09412646889845519,
+        "final_top1": 0.19226216191390907,
+        "oracle_seconds": 1.4976315945386887,
+        "validity": 1.0,
+        "wall_seconds": 32.06791952205822
+      },
+      "zaleplon_mpo": {
+        "auc": 0.3731371448997532,
+        "final_top1": 0.46331566856387824,
+        "oracle_seconds": 1.196728377835825,
+        "validity": 1.0,
+        "wall_seconds": 37.18321692198515
+      }
+    },
+    "proposal_acceptance_efficiency": 1.0,
+    "proposal_attempts": 1450,
+    "sample_efficiency_auc": 0.4098323995758605,
+    "val_score": 0.490635753028209,
+    "validity": 1.0,
+    "wall_seconds": 190.80552975204773
+  },
+  "node_sha": "004af2276213d30e3035450e498c9cc4c559c805",
+  "operator": "draft",
+  "pair": "GenMol masked discrete diffusion + posterior soft value-based rollout decoding of SAFE fragments",
+  "research_parent": null,
+  "resource_audit": {
+    "allocation": {
+      "acquired_at": "2026-08-29T08:15:51.713244+00:00",
+      "cpu_cores": 6,
+      "device": "cuda",
+      "enforcement": "slurm-step",
+      "gpu_count": 1,
+      "gpu_id": null,
+      "gpu_memory_mb": 46068,
+      "gpu_pool_id": "3",
+      "memory_mb": 16000,
+      "resource_id": "cuda-3",
+      "resource_index": 3,
+      "run_tag": "new_b",
+      "schema_version": 1,
+      "slot": 0
+    },
+    "compliance_only": true,
+    "device": "cuda",
+    "usage": {
+      "cpu_cores": 6,
+      "cuda_visible_devices": "0",
+      "device": "cuda",
+      "hostname": "agc08",
+      "platform": "Linux-4.18.0-553.148.1.el8_10.x86_64-x86_64-with-glibc2.28",
+      "task_workers": 1,
+      "wall_seconds": 190.80552975204773
+    }
+  },
+  "schema_version": 2,
+  "selection": {
+    "evidence": {
+      "method_novelty": 0.9361702127659575
+    },
+    "focus_anchor_node": null,
+    "focus_id": null,
+    "human_feedback_ids": [],
+    "human_intervention_ids": [],
+    "intent": {
+      "change_tags": [
+        "partial-state-rollouts",
+        "inference-time-guidance",
+        "frozen-generator"
+      ],
+      "expected_effects": [
+        {
+          "direction": "increase",
+          "metric": "val_score",
+          "minimum_effect": 0.01
+        }
+      ],
+      "focus_id": null,
+      "hypothesis": "The campaign's local GenMol evidence found task-local Tanimoto-GP prescreening (+0.0385 val_score) and bounded one-hop sibling expansion (+0.0158) beneficial, whereas unevaluated multi-hop anchoring regressed; therefore, pretraining a GenMol SAFE masked denoiser only on unlabeled GuacaMol and freezing it before the five independent objective runs, then refitting one exact Morgan-count Tanimoto GP after every accepted ten-label batch, will improve final val_score when that GP guides only clean completions. For each later batch, 16 de novo GenMol particles will use three fixed guidance checkpoints; at each checkpoint, three next states are sampled from the frozen reverse transition, two independent frozen-GenMol rollouts complete each child to clean molecules, and GP posterior draws on their Morgan fingerprints estimate the child's incumbent-relative soft value by stable log-mean-exp. Multinomial resampling of the three children by those soft values will steer subsequent reverse choices without scoring partial SAFE states or changing generator weights; tied or wholly invalid rollout values revert to the original transition, and terminal states are canonicalized and deduplicated before the ten highest values are submitted. The fixed cap of 288 auxiliary clean completions per batch, all generated online rather than retrieved, keeps rollout guidance bounded while increasing final val_score by at least 0.01.",
+      "intent_signature": "2da2bbdd65a5b3f567d178154238a34ab861e400cf1ee072f67a26c7a896dd9d",
+      "method_references": [],
+      "pair": "GenMol masked discrete diffusion + posterior soft value-based rollout decoding of SAFE fragments",
+      "parent_node": "",
+      "required_methods": {}
+    },
+    "phase": "regular",
+    "policy_revision": 2,
+    "policy_snapshot_hash": "08bbe9248584bb4278f17536459d97ac4ccc59d808ae96b1992a0f7edfeaee41",
+    "policy_version": "graph-policy-v2",
+    "reason": "autonomous portfolio novelty exploration; bound highest-novelty eligible idea (0.936170)",
+    "round": 22,
+    "selected_parent": null,
+    "shortlist": [],
+    "super_cycle": 11,
+    "ticket_id": "r0022-novel_method-1",
+    "ticket_role": "novel_method"
+  },
+  "standard": true,
+  "target_sha": null,
+  "total_oracle_evaluations": 1500,
+  "validation": {
+    "candidate_fingerprint": "c5863e52838f02436fe6fe1c216138faf651ec4420813fe20e5a09b29a0b75ee",
+    "evaluation_contract_error": null,
+    "evaluation_contract_valid": true,
+    "replica_index": 1,
+    "sample_efficiency_auc_std": 0.0,
+    "successful_replica_count": 1,
+    "trusted_execution": true,
+    "val_score_std": 0.0
+  }
+}

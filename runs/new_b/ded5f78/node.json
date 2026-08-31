@@ -1,0 +1,302 @@
+{
+  "artifact_sha": "ded5f78",
+  "edge_type": "research_parent",
+  "effects": {
+    "analyzer_verdict": "inconclusive",
+    "expected_effects": [
+      {
+        "direction": "increase",
+        "metric": "val_score",
+        "minimum_effect": 0.005
+      },
+      {
+        "direction": "increase",
+        "metric": "sample_efficiency_auc",
+        "minimum_effect": 0.005
+      }
+    ],
+    "mechanism_verdict": "partially_supported",
+    "observed_effects": [
+      {
+        "current": 0.559265957153107,
+        "delta": 0.0020320164809990438,
+        "direction": "increase",
+        "metric": "val_score",
+        "minimum_effect": 0.005,
+        "outcome": "partially_supported",
+        "parent": 0.557233940672108
+      },
+      {
+        "current": 0.44354592464985104,
+        "delta": -0.011048644007918551,
+        "direction": "increase",
+        "metric": "sample_efficiency_auc",
+        "minimum_effect": 0.005,
+        "outcome": "refuted",
+        "parent": 0.4545945686577696
+      }
+    ],
+    "overall_outcome": "improved",
+    "schema_version": 1,
+    "val_score_delta": 0.0020320164809990438
+  },
+  "evaluation_status": "ok",
+  "finalized_at": "2026-08-28T18:20:34.608550+00:00",
+  "finding": "inconclusive — Terminal sibling expansion was materially active in 5/5 runs and all 145 batches, supplying 876/1,450 oracle proposals, but val_score rose only from 0.557233940672108 to 0.559265957153107 (+0.002032016480999, above improvement_epsilon but below the registered +0.005); final Top-1 deltas were zaleplon_mpo -0.040010269113848, deco_hop +0.001009549541651, drd2_docking +0.004716526824295, median_2 -0.017674030868550, and sitagliptin_mpo +0.062118306021447, exposing a severe zaleplon regression and a sitagliptin-driven macro gain. Macro sample_efficiency_auc fell from 0.454594568657770 to 0.443545924649851 rather than rising +0.005, duplicate and invalid rates remained zero, wall time rose from 615.7113865430001 to 802.7599824371282 seconds, and CUDA routed correctly to logical cuda:0 with all fixed-profile isolation checks passing.",
+  "hypothesis": "The confirmed parent exposes only one terminal decode from each elite/core/prior uniform-flow context to its otherwise successful six-GP selector, while all five final incumbents arrive only at evaluations 176–294; preserving every original 64-pool decode but branching each final uniform-source refinement state into bounded high-probability, attachment-compatible fragment-token siblings and reranking the expanded de novo union with the unchanged likelihood-weighted EI will expose several context-valid alternatives per costly trajectory without surrogate steering or loss of the proven baseline, increasing val_score.",
+  "lifecycle_status": "finalized",
+  "method_references": [
+    {
+      "kind": "reference",
+      "supports": "method pair",
+      "title": "Kaech, Wyss, Borgwardt & Grasso, Refine Drugs, Don't Complete Them: Uniform-Source Discrete Flows for Fragment-Based Drug Discovery (InVirtuoGen), https://arxiv.org/abs/2509.26405",
+      "url": "https://arxiv.org/abs/2509.26405"
+    },
+    {
+      "kind": "reference",
+      "supports": "method pair",
+      "title": "Noutahi et al., Gotta be SAFE: a new framework for molecular design, Digital Discovery 2024, https://github.com/datamol-io/safe",
+      "url": "https://github.com/datamol-io/safe"
+    },
+    {
+      "kind": "reference",
+      "supports": "method pair",
+      "title": "Lee et al., GenMol masked-diffusion SAFE baseline, ICML 2025, https://arxiv.org/abs/2501.06158",
+      "url": "https://arxiv.org/abs/2501.06158"
+    },
+    {
+      "kind": "paper",
+      "supports": "improvement: online likelihood-weighted multi-fingerprint structured-GP ensemble with expected-improvement pre-oracle screening of generated candidates",
+      "title": "MolLIBRA: Genetic Molecular Optimization with Multi-Fingerprint Surrogates and Text-Molecule Aligned Critic",
+      "url": "https://arxiv.org/abs/2602.07002"
+    },
+    {
+      "kind": "paper",
+      "supports": "improvement: fragment-level regeneration transplanted as protected attachment-compatible terminal sibling branching inside the parent's uniform-source flow",
+      "title": "GenMol: A Drug Discovery Generalist with Discrete Diffusion",
+      "url": "https://proceedings.mlr.press/v267/lee25o.html"
+    }
+  ],
+  "method_tags": {
+    "acquisition": "draft_decides",
+    "change_tags": [
+      "protected-uniform-flow-sibling-expansion",
+      "attachment-compatible-terminal-branch-enumeration"
+    ],
+    "feedback": "online rank-normalized policy-gradient fine-tuning of the flow",
+    "paradigm": "refinement-based generative optimization",
+    "proposal_mechanism": "uniform-source discrete flow matching with elite partial re-noising",
+    "representation": "BRICS/SAFE-fragmented SMILES with explicit attachment tokens",
+    "surrogate": "draft_decides"
+  },
+  "metrics": {
+    "accepted_attempts": 1450,
+    "budget_full_attempts": 0,
+    "duplicate_attempts": 0,
+    "duplicate_rate": 0.0,
+    "invalid_attempts": 0,
+    "method_novelty": 0.1289808230984702,
+    "oracle_seconds": 25.888562688836828,
+    "parent_improvement": 0.0020320164809990438,
+    "parent_improvement_applicable": true,
+    "per_task": {
+      "deco_hop": {
+        "auc": 0.6118865648420858,
+        "final_top1": 0.6301555104800541,
+        "oracle_seconds": 19.326060416875407,
+        "validity": 1.0,
+        "wall_seconds": 199.15111500700004
+      },
+      "drd2_docking": {
+        "auc": 0.7401660652742318,
+        "final_top1": 0.9999839592566049,
+        "oracle_seconds": 2.8315333989448845,
+        "validity": 1.0,
+        "wall_seconds": 161.0595212529879
+      },
+      "median_2": {
+        "auc": 0.19948483343329917,
+        "final_top1": 0.21837358100946458,
+        "oracle_seconds": 0.3969942834228277,
+        "validity": 1.0,
+        "wall_seconds": 155.97699066298082
+      },
+      "sitagliptin_mpo": {
+        "auc": 0.2832116451654292,
+        "final_top1": 0.5232334198698281,
+        "oracle_seconds": 2.0204704452771693,
+        "validity": 1.0,
+        "wall_seconds": 141.11299699381925
+      },
+      "zaleplon_mpo": {
+        "auc": 0.38298051453420906,
+        "final_top1": 0.42458331514958153,
+        "oracle_seconds": 1.3135041443165392,
+        "validity": 1.0,
+        "wall_seconds": 144.99417582410388
+      }
+    },
+    "proposal_acceptance_efficiency": 1.0,
+    "proposal_attempts": 1450,
+    "sample_efficiency_auc": 0.44354592464985104,
+    "val_score": 0.559265957153107,
+    "validity": 1.0,
+    "wall_seconds": 802.7599824371282
+  },
+  "node_sha": "ded5f78b80598625d491f9e1dd2a151b5acfab12",
+  "operator": "improve",
+  "pair": "Refinement-based optimization over a UNIFORM-SOURCE DISCRETE FLOW-MATCHING generator of BRICS-fragmented SMILES (InVirtuoGen): a discrete flow model is pretrained unsupervised in `prepare` on data/guacamol_v1_train.smiles re-encoded as SAFE-style fragment sequences with explicit attachment tokens, and every proposal is produced by partially RE-NOISING an already-scored elite back to flow time t and re-refining ALL token positions simultaneously (refine, don't complete), with online rank-normalized policy-gradient fine-tuning of the flow after each accepted batch and native fragment-constrained conditioning on the fragments shared by the current top scorers; hypothesis=the campaign's best node is MoLeR motif-graph + GA (0.5090), which says the winning ingredient here is fragment-level construction under a strong chemical prior -- a uniform-source discrete flow is the current state of that family (highest sum AUC-Top-10 on PMO's 23 tasks) and gives two things no existing node has: (a) because the source is uniform noise rather than an absorbing mask, tokens already placed are REVISABLE at every step, so a molecule can be genuinely repaired/improved rather than only extended, and the flow time t is a continuous, scale-free exploration-radius dial (small t = tight analog of the incumbent, large t = de novo) that replaces every absolute epsilon knob that has silently broken nodes here; (b) native fragment-constrained decoding means the instant ONE nonzero label appears in the gated regime, the fragments common to the nonzero molecules can be clamped and everything else re-refined -- converting a single rare gate hit into hundreds of constrained, still-gate-satisfying variants, which is precisely the transition the campaign record (4.06e-05) never made; sample efficiency comes from the pretrained prior emitting ~100% valid novel drug-like molecules from batch 1 (no oracle call spent on grammar), from all 10 initials serving immediately as refinement anchors, and from fragment-level credit assignment where one label informs a whole fragment vocabulary rather than one point; explicitly NOT the campaign's SAFE mask-infilling evolutionary pair (absorbing-mask completion + elitist EA, no learned update of the generator) and NOT a score-based graph-diffusion pair (continuous SDE over graphs steered by external surrogate gradients); proposal=flow sampling from partially re-noised elites and from the unconditional prior, with attachment-typed fragment constraints; feedback=within-batch rank-normalized advantages fine-tune the flow denoiser after every accepted batch, and the elite set plus the clamped-fragment constraint set are recomputed from the labeled history each round; generator=required:uniform-source discrete flow-matching model over BRICS/SAFE-fragmented SMILES with attachment tokens, pretrained unsupervised in `prepare`; surrogate=draft_decides; acquisition=draft_decides; acquisition_optimizer=draft_decides; fixed=uniform-source (not absorbing-mask) discrete flow; elite partial-re-noising with an explicit t-schedule as the explore/exploit knob; fragment-constrained conditioning derived task-agnostically from the top-scoring observations; online fine-tuning of the flow with scale-free rank/quantile advantages only (no raw score, no absolute epsilon); tie-fraction guard that zeroes the advantage and reverts to prior-plus-length-diversity sampling when the batch is tie-saturated; construction only, never corpus reranking; draft_choices=fine-tuning objective (PPO-style with MC log-prob estimation vs reward-weighted/elite imitation), number of flow steps, t-schedule shape, adaptive sequence-length bandit on/off, fragment-recombination GA between elites on/off, optional surrogate prescreen of the free generated pool, model size, device; refs=Kaech, Wyss, Borgwardt & Grasso, \"Refine Drugs, Don't Complete Them: Uniform-Source Discrete Flows for Fragment-Based Drug Discovery\" (InVirtuoGen), https://arxiv.org/abs/2509.26405 , https://github.com/invirtuolabs/InVirtuoGen_results ; Noutahi et al., \"Gotta be SAFE: a new framework for molecular design\", Digital Discovery 2024, https://github.com/datamol-io/safe ; Lee et al., \"GenMol\" masked-diffusion SAFE baseline, ICML 2025, https://arxiv.org/abs/2501.06158",
+  "research_parent": "bfd5a9f3541287d62f994d532c279c2d6f28e6dd",
+  "resource_audit": {
+    "allocation": {
+      "acquired_at": "2026-08-28T17:04:53.189559+00:00",
+      "cpu_cores": 6,
+      "device": "cuda",
+      "enforcement": "slurm-step",
+      "gpu_count": 1,
+      "gpu_id": null,
+      "gpu_memory_mb": 46068,
+      "gpu_pool_id": "3",
+      "memory_mb": 16000,
+      "resource_id": "cuda-3",
+      "resource_index": 3,
+      "run_tag": "new_b",
+      "schema_version": 1,
+      "slot": 3
+    },
+    "compliance_only": true,
+    "device": "cuda",
+    "usage": {
+      "cpu_cores": 6,
+      "cuda_visible_devices": "0",
+      "device": "cuda",
+      "hostname": "agc08",
+      "platform": "Linux-4.18.0-553.148.1.el8_10.x86_64-x86_64-with-glibc2.28",
+      "task_workers": 1,
+      "wall_seconds": 802.7599824371282
+    }
+  },
+  "schema_version": 2,
+  "selection": {
+    "evidence": {
+      "focus_anchor_node": "bfd5a9f3541287d62f994d532c279c2d6f28e6dd",
+      "focus_id": "focus-0002",
+      "focus_method_selector": {
+        "pair": [],
+        "required_tags": {}
+      },
+      "resulting_operator": "improve",
+      "resulting_reason": "focus focus-0002 improves its highest weighted-quality target",
+      "sample_efficiency_auc": 0.4545945686577696,
+      "selected_fingerprint": "287e0ce0f1283a26a478c6f4d6da63abaf75782287e0ce2d8e1854e0af3862af",
+      "selected_lineage_root": "a5c726851feaf505f6f1aba72fdab3d7c55f7c34",
+      "selected_target": "bfd5a9f3541287d62f994d532c279c2d6f28e6dd",
+      "selector": "weighted_quality",
+      "val_score": 0.557233940672108,
+      "weighted_quality": 0.557233940672108,
+      "weighted_quality_weights": {
+        "sample_efficiency_auc": 0.0,
+        "val_score": 1.0
+      }
+    },
+    "focus_anchor_node": "bfd5a9f3541287d62f994d532c279c2d6f28e6dd",
+    "focus_id": "focus-0002",
+    "human_feedback_ids": [],
+    "human_intervention_ids": [
+      "intervention-0003"
+    ],
+    "intent": {
+      "change_tags": [
+        "protected-uniform-flow-sibling-expansion",
+        "attachment-compatible-terminal-branch-enumeration"
+      ],
+      "expected_effects": [
+        {
+          "direction": "increase",
+          "metric": "val_score",
+          "minimum_effect": 0.005
+        },
+        {
+          "direction": "increase",
+          "metric": "sample_efficiency_auc",
+          "minimum_effect": 0.005
+        }
+      ],
+      "focus_id": "focus-0002",
+      "hypothesis": "The confirmed parent exposes only one terminal decode from each elite/core/prior uniform-flow context to its otherwise successful six-GP selector, while all five final incumbents arrive only at evaluations 176–294; preserving every original 64-pool decode but branching each final uniform-source refinement state into bounded high-probability, attachment-compatible fragment-token siblings and reranking the expanded de novo union with the unchanged likelihood-weighted EI will expose several context-valid alternatives per costly trajectory without surrogate steering or loss of the proven baseline, increasing val_score.",
+      "intent_signature": "aff01d9de87ac66d6de11e31d01db4d6b6fc0ea49a1b3c018ea7fe2bcb5f8c3b",
+      "method_references": [
+        {
+          "kind": "paper",
+          "supports": "improvement: fragment-level regeneration transplanted as protected attachment-compatible terminal sibling branching inside the parent's uniform-source flow",
+          "title": "GenMol: A Drug Discovery Generalist with Discrete Diffusion",
+          "url": "https://proceedings.mlr.press/v267/lee25o.html"
+        }
+      ],
+      "pair": "Refinement-based optimization over a UNIFORM-SOURCE DISCRETE FLOW-MATCHING generator of BRICS-fragmented SMILES (InVirtuoGen): a discrete flow model is pretrained unsupervised in `prepare` on data/guacamol_v1_train.smiles re-encoded as SAFE-style fragment sequences with explicit attachment tokens, and every proposal is produced by partially RE-NOISING an already-scored elite back to flow time t and re-refining ALL token positions simultaneously (refine, don't complete), with online rank-normalized policy-gradient fine-tuning of the flow after each accepted batch and native fragment-constrained conditioning on the fragments shared by the current top scorers; hypothesis=the campaign's best node is MoLeR motif-graph + GA (0.5090), which says the winning ingredient here is fragment-level construction under a strong chemical prior -- a uniform-source discrete flow is the current state of that family (highest sum AUC-Top-10 on PMO's 23 tasks) and gives two things no existing node has: (a) because the source is uniform noise rather than an absorbing mask, tokens already placed are REVISABLE at every step, so a molecule can be genuinely repaired/improved rather than only extended, and the flow time t is a continuous, scale-free exploration-radius dial (small t = tight analog of the incumbent, large t = de novo) that replaces every absolute epsilon knob that has silently broken nodes here; (b) native fragment-constrained decoding means the instant ONE nonzero label appears in the gated regime, the fragments common to the nonzero molecules can be clamped and everything else re-refined -- converting a single rare gate hit into hundreds of constrained, still-gate-satisfying variants, which is precisely the transition the campaign record (4.06e-05) never made; sample efficiency comes from the pretrained prior emitting ~100% valid novel drug-like molecules from batch 1 (no oracle call spent on grammar), from all 10 initials serving immediately as refinement anchors, and from fragment-level credit assignment where one label informs a whole fragment vocabulary rather than one point; explicitly NOT the campaign's SAFE mask-infilling evolutionary pair (absorbing-mask completion + elitist EA, no learned update of the generator) and NOT a score-based graph-diffusion pair (continuous SDE over graphs steered by external surrogate gradients); proposal=flow sampling from partially re-noised elites and from the unconditional prior, with attachment-typed fragment constraints; feedback=within-batch rank-normalized advantages fine-tune the flow denoiser after every accepted batch, and the elite set plus the clamped-fragment constraint set are recomputed from the labeled history each round; generator=required:uniform-source discrete flow-matching model over BRICS/SAFE-fragmented SMILES with attachment tokens, pretrained unsupervised in `prepare`; surrogate=draft_decides; acquisition=draft_decides; acquisition_optimizer=draft_decides; fixed=uniform-source (not absorbing-mask) discrete flow; elite partial-re-noising with an explicit t-schedule as the explore/exploit knob; fragment-constrained conditioning derived task-agnostically from the top-scoring observations; online fine-tuning of the flow with scale-free rank/quantile advantages only (no raw score, no absolute epsilon); tie-fraction guard that zeroes the advantage and reverts to prior-plus-length-diversity sampling when the batch is tie-saturated; construction only, never corpus reranking; draft_choices=fine-tuning objective (PPO-style with MC log-prob estimation vs reward-weighted/elite imitation), number of flow steps, t-schedule shape, adaptive sequence-length bandit on/off, fragment-recombination GA between elites on/off, optional surrogate prescreen of the free generated pool, model size, device; refs=Kaech, Wyss, Borgwardt & Grasso, \"Refine Drugs, Don't Complete Them: Uniform-Source Discrete Flows for Fragment-Based Drug Discovery\" (InVirtuoGen), https://arxiv.org/abs/2509.26405 , https://github.com/invirtuolabs/InVirtuoGen_results ; Noutahi et al., \"Gotta be SAFE: a new framework for molecular design\", Digital Discovery 2024, https://github.com/datamol-io/safe ; Lee et al., \"GenMol\" masked-diffusion SAFE baseline, ICML 2025, https://arxiv.org/abs/2501.06158",
+      "parent_node": "bfd5a9f3541287d62f994d532c279c2d6f28e6dd",
+      "required_methods": {
+        "pair": [],
+        "required_tags": {}
+      }
+    },
+    "phase": "regular",
+    "policy_revision": 2,
+    "policy_snapshot_hash": "42b64cbf4c48ef36614204e33d0c73b52cba55ed85d0345910f3881a24c1b5e2",
+    "policy_version": "graph-policy-v2",
+    "reason": "focus focus-0002 improves its highest weighted-quality target",
+    "round": 14,
+    "selected_parent": "bfd5a9f3541287d62f994d532c279c2d6f28e6dd",
+    "shortlist": [
+      {
+        "fingerprint": "287e0ce0f1283a26a478c6f4d6da63abaf75782287e0ce2d8e1854e0af3862af",
+        "lineage_root": "a5c726851feaf505f6f1aba72fdab3d7c55f7c34",
+        "node_sha": "bfd5a9f3541287d62f994d532c279c2d6f28e6dd",
+        "pair": "Refinement-based optimization over a UNIFORM-SOURCE DISCRETE FLOW-MATCHING generator of BRICS-fragmented SMILES (InVirtuoGen): a discrete flow model is pretrained unsupervised in `prepare` on data/guacamol_v1_train.smiles re-encoded as SAFE-style fragment sequences with explicit attachment tokens, and every proposal is produced by partially RE-NOISING an already-scored elite back to flow time t and re-refining ALL token positions simultaneously (refine, don't complete), with online rank-normalized policy-gradient fine-tuning of the flow after each accepted batch and native fragment-constrained conditioning on the fragments shared by the current top scorers; hypothesis=the campaign's best node is MoLeR motif-graph + GA (0.5090), which says the winning ingredient here is fragment-level construction under a strong chemical prior -- a uniform-source discrete flow is the current state of that family (highest sum AUC-Top-10 on PMO's 23 tasks) and gives two things no existing node has: (a) because the source is uniform noise rather than an absorbing mask, tokens already placed are REVISABLE at every step, so a molecule can be genuinely repaired/improved rather than only extended, and the flow time t is a continuous, scale-free exploration-radius dial (small t = tight analog of the incumbent, large t = de novo) that replaces every absolute epsilon knob that has silently broken nodes here; (b) native fragment-constrained decoding means the instant ONE nonzero label appears in the gated regime, the fragments common to the nonzero molecules can be clamped and everything else re-refined -- converting a single rare gate hit into hundreds of constrained, still-gate-satisfying variants, which is precisely the transition the campaign record (4.06e-05) never made; sample efficiency comes from the pretrained prior emitting ~100% valid novel drug-like molecules from batch 1 (no oracle call spent on grammar), from all 10 initials serving immediately as refinement anchors, and from fragment-level credit assignment where one label informs a whole fragment vocabulary rather than one point; explicitly NOT the campaign's SAFE mask-infilling evolutionary pair (absorbing-mask completion + elitist EA, no learned update of the generator) and NOT a score-based graph-diffusion pair (continuous SDE over graphs steered by external surrogate gradients); proposal=flow sampling from partially re-noised elites and from the unconditional prior, with attachment-typed fragment constraints; feedback=within-batch rank-normalized advantages fine-tune the flow denoiser after every accepted batch, and the elite set plus the clamped-fragment constraint set are recomputed from the labeled history each round; generator=required:uniform-source discrete flow-matching model over BRICS/SAFE-fragmented SMILES with attachment tokens, pretrained unsupervised in `prepare`; surrogate=draft_decides; acquisition=draft_decides; acquisition_optimizer=draft_decides; fixed=uniform-source (not absorbing-mask) discrete flow; elite partial-re-noising with an explicit t-schedule as the explore/exploit knob; fragment-constrained conditioning derived task-agnostically from the top-scoring observations; online fine-tuning of the flow with scale-free rank/quantile advantages only (no raw score, no absolute epsilon); tie-fraction guard that zeroes the advantage and reverts to prior-plus-length-diversity sampling when the batch is tie-saturated; construction only, never corpus reranking; draft_choices=fine-tuning objective (PPO-style with MC log-prob estimation vs reward-weighted/elite imitation), number of flow steps, t-schedule shape, adaptive sequence-length bandit on/off, fragment-recombination GA between elites on/off, optional surrogate prescreen of the free generated pool, model size, device; refs=Kaech, Wyss, Borgwardt & Grasso, \"Refine Drugs, Don't Complete Them: Uniform-Source Discrete Flows for Fragment-Based Drug Discovery\" (InVirtuoGen), https://arxiv.org/abs/2509.26405 , https://github.com/invirtuolabs/InVirtuoGen_results ; Noutahi et al., \"Gotta be SAFE: a new framework for molecular design\", Digital Discovery 2024, https://github.com/datamol-io/safe ; Lee et al., \"GenMol\" masked-diffusion SAFE baseline, ICML 2025, https://arxiv.org/abs/2501.06158",
+        "sample_efficiency_auc": 0.4545945686577696,
+        "val_score": 0.557233940672108,
+        "val_score_std": 0.0,
+        "validation_count": 1,
+        "weighted_quality": 0.557233940672108
+      },
+      {
+        "fingerprint": "76c3cabcde14096cb08576f88102bb2e3a91e523b9eb71b03a3a114064fbe243",
+        "lineage_root": "a5c726851feaf505f6f1aba72fdab3d7c55f7c34",
+        "node_sha": "c32fd3062018d51e86f6b37cffe2ca8e63e452d5",
+        "pair": "Refinement-based optimization over a UNIFORM-SOURCE DISCRETE FLOW-MATCHING generator of BRICS-fragmented SMILES (InVirtuoGen): a discrete flow model is pretrained unsupervised in `prepare` on data/guacamol_v1_train.smiles re-encoded as SAFE-style fragment sequences with explicit attachment tokens, and every proposal is produced by partially RE-NOISING an already-scored elite back to flow time t and re-refining ALL token positions simultaneously (refine, don't complete), with online rank-normalized policy-gradient fine-tuning of the flow after each accepted batch and native fragment-constrained conditioning on the fragments shared by the current top scorers; hypothesis=the campaign's best node is MoLeR motif-graph + GA (0.5090), which says the winning ingredient here is fragment-level construction under a strong chemical prior -- a uniform-source discrete flow is the current state of that family (highest sum AUC-Top-10 on PMO's 23 tasks) and gives two things no existing node has: (a) because the source is uniform noise rather than an absorbing mask, tokens already placed are REVISABLE at every step, so a molecule can be genuinely repaired/improved rather than only extended, and the flow time t is a continuous, scale-free exploration-radius dial (small t = tight analog of the incumbent, large t = de novo) that replaces every absolute epsilon knob that has silently broken nodes here; (b) native fragment-constrained decoding means the instant ONE nonzero label appears in the gated regime, the fragments common to the nonzero molecules can be clamped and everything else re-refined -- converting a single rare gate hit into hundreds of constrained, still-gate-satisfying variants, which is precisely the transition the campaign record (4.06e-05) never made; sample efficiency comes from the pretrained prior emitting ~100% valid novel drug-like molecules from batch 1 (no oracle call spent on grammar), from all 10 initials serving immediately as refinement anchors, and from fragment-level credit assignment where one label informs a whole fragment vocabulary rather than one point; explicitly NOT the campaign's SAFE mask-infilling evolutionary pair (absorbing-mask completion + elitist EA, no learned update of the generator) and NOT a score-based graph-diffusion pair (continuous SDE over graphs steered by external surrogate gradients); proposal=flow sampling from partially re-noised elites and from the unconditional prior, with attachment-typed fragment constraints; feedback=within-batch rank-normalized advantages fine-tune the flow denoiser after every accepted batch, and the elite set plus the clamped-fragment constraint set are recomputed from the labeled history each round; generator=required:uniform-source discrete flow-matching model over BRICS/SAFE-fragmented SMILES with attachment tokens, pretrained unsupervised in `prepare`; surrogate=draft_decides; acquisition=draft_decides; acquisition_optimizer=draft_decides; fixed=uniform-source (not absorbing-mask) discrete flow; elite partial-re-noising with an explicit t-schedule as the explore/exploit knob; fragment-constrained conditioning derived task-agnostically from the top-scoring observations; online fine-tuning of the flow with scale-free rank/quantile advantages only (no raw score, no absolute epsilon); tie-fraction guard that zeroes the advantage and reverts to prior-plus-length-diversity sampling when the batch is tie-saturated; construction only, never corpus reranking; draft_choices=fine-tuning objective (PPO-style with MC log-prob estimation vs reward-weighted/elite imitation), number of flow steps, t-schedule shape, adaptive sequence-length bandit on/off, fragment-recombination GA between elites on/off, optional surrogate prescreen of the free generated pool, model size, device; refs=Kaech, Wyss, Borgwardt & Grasso, \"Refine Drugs, Don't Complete Them: Uniform-Source Discrete Flows for Fragment-Based Drug Discovery\" (InVirtuoGen), https://arxiv.org/abs/2509.26405 , https://github.com/invirtuolabs/InVirtuoGen_results ; Noutahi et al., \"Gotta be SAFE: a new framework for molecular design\", Digital Discovery 2024, https://github.com/datamol-io/safe ; Lee et al., \"GenMol\" masked-diffusion SAFE baseline, ICML 2025, https://arxiv.org/abs/2501.06158",
+        "sample_efficiency_auc": 0.47124274315312087,
+        "val_score": 0.54934397645694,
+        "val_score_std": 0.0,
+        "validation_count": 1,
+        "weighted_quality": 0.54934397645694
+      },
+      {
+        "fingerprint": "b93862d284647362effc477c81f4bdae672730b8146c7760b0f191ed3f14f162",
+        "lineage_root": "a5c726851feaf505f6f1aba72fdab3d7c55f7c34",
+        "node_sha": "5ed201d5c51b6cdd7603054a199098c371093ff6",
+        "pair": "Refinement-based optimization over a UNIFORM-SOURCE DISCRETE FLOW-MATCHING generator of BRICS-fragmented SMILES (InVirtuoGen): a discrete flow model is pretrained unsupervised in `prepare` on data/guacamol_v1_train.smiles re-encoded as SAFE-style fragment sequences with explicit attachment tokens, and every proposal is produced by partially RE-NOISING an already-scored elite back to flow time t and re-refining ALL token positions simultaneously (refine, don't complete), with online rank-normalized policy-gradient fine-tuning of the flow after each accepted batch and native fragment-constrained conditioning on the fragments shared by the current top scorers; hypothesis=the campaign's best node is MoLeR motif-graph + GA (0.5090), which says the winning ingredient here is fragment-level construction under a strong chemical prior -- a uniform-source discrete flow is the current state of that family (highest sum AUC-Top-10 on PMO's 23 tasks) and gives two things no existing node has: (a) because the source is uniform noise rather than an absorbing mask, tokens already placed are REVISABLE at every step, so a molecule can be genuinely repaired/improved rather than only extended, and the flow time t is a continuous, scale-free exploration-radius dial (small t = tight analog of the incumbent, large t = de novo) that replaces every absolute epsilon knob that has silently broken nodes here; (b) native fragment-constrained decoding means the instant ONE nonzero label appears in the gated regime, the fragments common to the nonzero molecules can be clamped and everything else re-refined -- converting a single rare gate hit into hundreds of constrained, still-gate-satisfying variants, which is precisely the transition the campaign record (4.06e-05) never made; sample efficiency comes from the pretrained prior emitting ~100% valid novel drug-like molecules from batch 1 (no oracle call spent on grammar), from all 10 initials serving immediately as refinement anchors, and from fragment-level credit assignment where one label informs a whole fragment vocabulary rather than one point; explicitly NOT the campaign's SAFE mask-infilling evolutionary pair (absorbing-mask completion + elitist EA, no learned update of the generator) and NOT a score-based graph-diffusion pair (continuous SDE over graphs steered by external surrogate gradients); proposal=flow sampling from partially re-noised elites and from the unconditional prior, with attachment-typed fragment constraints; feedback=within-batch rank-normalized advantages fine-tune the flow denoiser after every accepted batch, and the elite set plus the clamped-fragment constraint set are recomputed from the labeled history each round; generator=required:uniform-source discrete flow-matching model over BRICS/SAFE-fragmented SMILES with attachment tokens, pretrained unsupervised in `prepare`; surrogate=draft_decides; acquisition=draft_decides; acquisition_optimizer=draft_decides; fixed=uniform-source (not absorbing-mask) discrete flow; elite partial-re-noising with an explicit t-schedule as the explore/exploit knob; fragment-constrained conditioning derived task-agnostically from the top-scoring observations; online fine-tuning of the flow with scale-free rank/quantile advantages only (no raw score, no absolute epsilon); tie-fraction guard that zeroes the advantage and reverts to prior-plus-length-diversity sampling when the batch is tie-saturated; construction only, never corpus reranking; draft_choices=fine-tuning objective (PPO-style with MC log-prob estimation vs reward-weighted/elite imitation), number of flow steps, t-schedule shape, adaptive sequence-length bandit on/off, fragment-recombination GA between elites on/off, optional surrogate prescreen of the free generated pool, model size, device; refs=Kaech, Wyss, Borgwardt & Grasso, \"Refine Drugs, Don't Complete Them: Uniform-Source Discrete Flows for Fragment-Based Drug Discovery\" (InVirtuoGen), https://arxiv.org/abs/2509.26405 , https://github.com/invirtuolabs/InVirtuoGen_results ; Noutahi et al., \"Gotta be SAFE: a new framework for molecular design\", Digital Discovery 2024, https://github.com/datamol-io/safe ; Lee et al., \"GenMol\" masked-diffusion SAFE baseline, ICML 2025, https://arxiv.org/abs/2501.06158",
+        "sample_efficiency_auc": 0.45645351573107523,
+        "val_score": 0.535568527011536,
+        "val_score_std": 0.0,
+        "validation_count": 1,
+        "weighted_quality": 0.535568527011536
+      }
+    ],
+    "super_cycle": 7,
+    "ticket_id": "r0014-focus-0002",
+    "ticket_role": "focus"
+  },
+  "standard": true,
+  "target_sha": null,
+  "total_oracle_evaluations": 1500,
+  "validation": {
+    "candidate_fingerprint": "97c1b2cc37ad9b320edc3cb546be41181ccfe7d3001bfc1868a77e07816f855e",
+    "evaluation_contract_error": null,
+    "evaluation_contract_valid": true,
+    "replica_index": 1,
+    "sample_efficiency_auc_std": 0.0,
+    "successful_replica_count": 1,
+    "trusted_execution": true,
+    "val_score_std": 0.0
+  }
+}

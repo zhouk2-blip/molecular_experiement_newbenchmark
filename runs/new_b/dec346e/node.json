@@ -1,0 +1,208 @@
+{
+  "artifact_sha": "dec346e",
+  "edge_type": "retry_of",
+  "effects": {
+    "analyzer_verdict": "inconclusive",
+    "expected_effects": [
+      {
+        "direction": "increase",
+        "metric": "val_score",
+        "minimum_effect": 0.005
+      },
+      {
+        "direction": "increase",
+        "metric": "sample_efficiency_auc",
+        "minimum_effect": 0.005
+      }
+    ],
+    "mechanism_verdict": "failure",
+    "observed_effects": [
+      {
+        "current": null,
+        "delta": null,
+        "direction": "increase",
+        "metric": "val_score",
+        "minimum_effect": 0.005,
+        "outcome": "inconclusive",
+        "parent": null
+      },
+      {
+        "current": null,
+        "delta": null,
+        "direction": "increase",
+        "metric": "sample_efficiency_auc",
+        "minimum_effect": 0.005,
+        "outcome": "inconclusive",
+        "parent": null
+      }
+    ],
+    "overall_outcome": "inconclusive",
+    "schema_version": 1,
+    "val_score_delta": null
+  },
+  "evaluation_status": "retryable",
+  "finalized_at": "2026-08-28T16:04:52.432180+00:00",
+  "finding": "inconclusive — The unchanged retry executed the SAAS descriptor-GP/pCN mechanism in 0 of 5 formal runs: both it and its RETRYABLE target lack val_score and all task Top-1 values, so neither registered increase nor duplicate rate, invalid rate, or time can be compared; it acquired the fixed one-GPU slurm-step CUDA profile and the implementation routes tensors to logical cuda:0, but missing resource usage prevents executed routing or limit verification.",
+  "hypothesis": "Refitting a NUTS-sampled SAAS Matérn-5/2 GP after every accepted batch on corpus-robust-scaled RDKit descriptors and hashed Morgan counts, then using log-mean-exp posterior LogPI as the likelihood tilt for elite- and prior-seeded pCN chains in a corpus-trained SELFIES-VAE, will isolate task-relevant chemical coordinates from sparse labels and steer de novo proposals toward better molecules, increasing terminal val_score.",
+  "lifecycle_status": "finalized",
+  "method_references": [
+    {
+      "kind": "paper",
+      "supports": "base method: decoupled SELFIES-VAE generative prior and structure-space Gaussian-process surrogate combined by Bayesian updating, with pCN producing de novo molecules",
+      "title": "Return of the Latent Space COWBOYS: Re-thinking the use of VAEs for Bayesian Optimisation of Structured Spaces",
+      "url": "https://proceedings.mlr.press/v267/moss25a.html"
+    },
+    {
+      "kind": "code",
+      "supports": "base method: official COWBOYS implementation of the VAE-prior, GP-tilted pCN, and constrained-budget molecular loop",
+      "title": "henrymoss/ROTLSC",
+      "url": "https://github.com/henrymoss/ROTLSC"
+    },
+    {
+      "kind": "paper",
+      "supports": "improvement: hierarchical global-local shrinkage and fully Bayesian inference that rapidly isolate relevant coordinates under very small evaluation budgets",
+      "title": "High-dimensional Bayesian optimization with sparse axis-aligned subspaces",
+      "url": "https://proceedings.mlr.press/v161/eriksson21a.html"
+    },
+    {
+      "kind": "paper",
+      "supports": "improvement: molecular-descriptor SAAS surrogate component for low-label chemical optimization, adapted here without its finite-library screening procedure",
+      "title": "Adaptive subspace Bayesian optimization over molecular descriptor libraries for data-efficient chemical design",
+      "url": "https://pubs.rsc.org/en/content/articlelanding/2025/dd/d5dd00188a"
+    },
+    {
+      "kind": "code",
+      "supports": "improvement: official SaasFullyBayesianSingleTaskGP and posterior-sampling machinery adapted to the online descriptor surrogate",
+      "title": "meta-pytorch/botorch",
+      "url": "https://github.com/meta-pytorch/botorch"
+    }
+  ],
+  "method_tags": {
+    "acquisition_mechanism": [
+      "posterior-averaged-logpi"
+    ],
+    "base_method": "cowboys",
+    "change_tags": [
+      "descriptor-subspace-identification",
+      "fully-bayesian-sparsity"
+    ],
+    "learning_mechanism": [
+      "fully-bayesian-saas-gp",
+      "hierarchical-global-local-shrinkage"
+    ],
+    "paradigm": "latent-bo",
+    "proposal_mechanism": "saas-posterior-tilted-pcn",
+    "representation": "selfies-vae-saas-molecular-descriptors"
+  },
+  "metrics": {
+    "accepted_attempts": 0,
+    "budget_full_attempts": 0,
+    "duplicate_attempts": 0,
+    "duplicate_rate": null,
+    "invalid_attempts": 0,
+    "method_novelty": 0.30000000000000004,
+    "oracle_seconds": null,
+    "parent_improvement": 0.0,
+    "parent_improvement_applicable": false,
+    "per_task": {},
+    "proposal_acceptance_efficiency": null,
+    "proposal_attempts": 0,
+    "sample_efficiency_auc": null,
+    "val_score": null,
+    "validity": null,
+    "wall_seconds": null
+  },
+  "node_sha": "dec346eb91b090f0bf2c46347acf5b88198ba0db",
+  "operator": "retry",
+  "pair": "COWBOYS latent Bayesian optimization + fully Bayesian SAAS molecular-descriptor GP-tilted SELFIES-VAE pCN generation",
+  "research_parent": "32c51fff76270aa5f0391e4cd393c37d7bcc938f",
+  "resource_audit": {
+    "allocation": {
+      "acquired_at": "2026-08-28T15:04:03.264378+00:00",
+      "cpu_cores": 6,
+      "device": "cuda",
+      "enforcement": "slurm-step",
+      "gpu_count": 1,
+      "gpu_id": null,
+      "gpu_memory_mb": 46068,
+      "gpu_pool_id": "3",
+      "memory_mb": 16000,
+      "resource_id": "cuda-3",
+      "resource_index": 3,
+      "run_tag": "new_b",
+      "schema_version": 1,
+      "slot": 3
+    },
+    "compliance_only": true,
+    "device": "cuda",
+    "usage": {}
+  },
+  "schema_version": 2,
+  "selection": {
+    "evidence": {},
+    "focus_anchor_node": null,
+    "focus_id": null,
+    "human_feedback_ids": [],
+    "human_intervention_ids": [],
+    "intent": {
+      "change_tags": [
+        "descriptor-subspace-identification",
+        "fully-bayesian-sparsity"
+      ],
+      "expected_effects": [
+        {
+          "direction": "increase",
+          "metric": "val_score",
+          "minimum_effect": 0.005
+        },
+        {
+          "direction": "increase",
+          "metric": "sample_efficiency_auc",
+          "minimum_effect": 0.005
+        }
+      ],
+      "focus_id": null,
+      "hypothesis": "Refitting a NUTS-sampled SAAS Matérn-5/2 GP after every accepted batch on corpus-robust-scaled RDKit descriptors and hashed Morgan counts, then using log-mean-exp posterior LogPI as the likelihood tilt for elite- and prior-seeded pCN chains in a corpus-trained SELFIES-VAE, will isolate task-relevant chemical coordinates from sparse labels and steer de novo proposals toward better molecules, increasing terminal val_score.",
+      "intent_signature": "e8aeab97ee149f69a682d1f572af1183ada620425218b4b786463238652abff4",
+      "method_references": [],
+      "pair": "COWBOYS latent Bayesian optimization + fully Bayesian SAAS molecular-descriptor GP-tilted SELFIES-VAE pCN generation",
+      "parent_node": "",
+      "required_methods": {}
+    },
+    "phase": "regular",
+    "policy_revision": 2,
+    "policy_snapshot_hash": "fad5c4d7b21fe5cae3cf8af2b2a77f590bf7b8543d6c5b210f02ef9d8fc1f7a4",
+    "policy_version": "graph-policy-v2",
+    "reason": "one permitted retry recovery of 32c51fff76270aa5f0391e4cd393c37d7bcc938f",
+    "round": 13,
+    "selected_parent": "32c51fff76270aa5f0391e4cd393c37d7bcc938f",
+    "shortlist": [
+      {
+        "fingerprint": null,
+        "lineage_root": "32c51fff76270aa5f0391e4cd393c37d7bcc938f",
+        "node_sha": "32c51fff76270aa5f0391e4cd393c37d7bcc938f",
+        "pair": "COWBOYS latent Bayesian optimization + fully Bayesian SAAS molecular-descriptor GP-tilted SELFIES-VAE pCN generation",
+        "sample_efficiency_auc": 0.0,
+        "val_score": 0.0,
+        "val_score_std": 0.0,
+        "validation_count": 0
+      }
+    ],
+    "super_cycle": 7,
+    "ticket_id": "r0013-novel_method-1-retry",
+    "ticket_role": "recovery"
+  },
+  "standard": false,
+  "target_sha": "32c51fff76270aa5f0391e4cd393c37d7bcc938f",
+  "total_oracle_evaluations": 0,
+  "validation": {
+    "candidate_fingerprint": null,
+    "evaluation_contract_error": "$ is missing fields: ['schema_version', 'suite', 'status', 'standard', 'seed', 'budget_per_task', 'initial_evaluations', 'total_oracle_evaluations', 'val_score', 'tasks', 'wall_seconds']",
+    "evaluation_contract_valid": false,
+    "replica_index": 1,
+    "sample_efficiency_auc_std": 0.0,
+    "successful_replica_count": 0,
+    "trusted_execution": false,
+    "val_score_std": 0.0
+  }
+}

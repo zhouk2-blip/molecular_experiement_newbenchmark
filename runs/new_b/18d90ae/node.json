@@ -1,0 +1,278 @@
+{
+  "artifact_sha": "18d90ae",
+  "edge_type": "research_parent",
+  "effects": {
+    "analyzer_verdict": "confirmed",
+    "expected_effects": [
+      {
+        "direction": "increase",
+        "metric": "val_score",
+        "minimum_effect": 0.005
+      }
+    ],
+    "mechanism_verdict": "supported",
+    "observed_effects": [
+      {
+        "current": 0.485958699181098,
+        "delta": 0.04582257272421403,
+        "direction": "increase",
+        "metric": "val_score",
+        "minimum_effect": 0.005,
+        "outcome": "supported",
+        "parent": 0.440136126456884
+      }
+    ],
+    "overall_outcome": "improved",
+    "schema_version": 1,
+    "val_score_delta": 0.04582257272421403
+  },
+  "evaluation_status": "ok",
+  "finalized_at": "2026-08-27T20:25:00.373638+00:00",
+  "finding": "confirmed — Using the identical prepared-artifact content as parent 7a95008, the child ran decoder-marginalized posterior LogPI plus conditional GIBBON coordinate pCN in all 145 post-initial batches: 25,771/32,480 coordinate moves were accepted (79.3%), MC targets varied and selected GIBBON terms were nonzero, and no fallback ran versus the parent's 145/145 bounded-prior fallbacks; val_score rose 0.440136->0.485959 (+0.045823, exceeding the registered +0.005), macro AUC rose 0.347871->0.429508, and terminal Top-1 improved on 4/5 tasks, confirming both material mechanism activity, elimination of the dormant gate in normal execution, and the registered effect.",
+  "hypothesis": "Because the selected parent’s hard seven-elite eligibility gate made joint pCN inactive in all 145 batches, while the fully active sibling’s pure-information GIBBON target accepted 0.679–0.964 of moves yet regressed four terminal Top-1 scores, replacing deterministic eligible-state scoring with a decoder-marginalized COWBOYS-GIBBON log target—Monte Carlo log-mean-exp of each canonical output’s posterior LogPI plus its conditional GIBBON information/correlation contribution—sampled by coordinate pCN from fresh valid batch states will let infeasible decodes reject only their coordinate while requiring retained molecules to be both plausibly improving and jointly informative, making task feedback steer every normal batch instead of triggering fallback or an information-only prior walk and increasing val_score.",
+  "lifecycle_status": "finalized",
+  "method_references": [
+    {
+      "kind": "paper",
+      "supports": "base method: decoupled SELFIES-VAE generation and molecular structure GP combined as a GP-tilted prior sampled through pCN",
+      "title": "Return of the Latent Space COWBOYS: Re-thinking the use of VAEs for Bayesian Optimisation of Structured Spaces",
+      "url": "https://proceedings.mlr.press/v267/moss25a.html"
+    },
+    {
+      "kind": "code",
+      "supports": "base method: official implementation of COWBOYS' task-local Tanimoto GP and prior-preserving de novo pCN sampler",
+      "title": "ROTLSC",
+      "url": "https://github.com/henrymoss/ROTLSC"
+    },
+    {
+      "kind": "paper",
+      "supports": "improvement: computationally lightweight max-value information gain for joint batch Bayesian optimization in non-Euclidean structured spaces, including molecular search, with a posterior-correlation diversity term",
+      "title": "GIBBON: General-purpose Information-Based Bayesian Optimisation",
+      "url": "https://jmlr.org/papers/v22/21-0120.html"
+    }
+  ],
+  "method_tags": {
+    "acquisition_mechanism": [
+      "max-value-information-gain",
+      "batch-correlation-penalty"
+    ],
+    "base_method": "cowboys",
+    "change_tags": [
+      "decoder-marginalized-logpi-gibbon-coordinate-pcn"
+    ],
+    "learning_mechanism": [
+      "decoupled-vae-gp",
+      "online-tanimoto-gp"
+    ],
+    "paradigm": "latent-bo",
+    "proposal_mechanism": "gibbon-joint-batch-pcn",
+    "representation": "selfies-vae-tanimoto-fingerprint"
+  },
+  "metrics": {
+    "accepted_attempts": 1450,
+    "budget_full_attempts": 0,
+    "duplicate_attempts": 0,
+    "duplicate_rate": 0.0,
+    "invalid_attempts": 0,
+    "method_novelty": 0.37333333333333335,
+    "oracle_seconds": 5.517157374299131,
+    "parent_improvement": 0.04582257272421403,
+    "parent_improvement_applicable": true,
+    "per_task": {
+      "deco_hop": {
+        "auc": 0.5658816640072054,
+        "final_top1": 0.5752267666069197,
+        "oracle_seconds": 2.974236310867127,
+        "validity": 1.0,
+        "wall_seconds": 163.34518582100281
+      },
+      "drd2_docking": {
+        "auc": 0.8889316159583539,
+        "final_top1": 0.9911957835849834,
+        "oracle_seconds": 0.9900690241483971,
+        "validity": 1.0,
+        "wall_seconds": 160.23644790402614
+      },
+      "median_2": {
+        "auc": 0.19030278251283952,
+        "final_top1": 0.21563466593382996,
+        "oracle_seconds": 0.21888178802328184,
+        "validity": 1.0,
+        "wall_seconds": 159.7053297359962
+      },
+      "sitagliptin_mpo": {
+        "auc": 0.15435740991624453,
+        "final_top1": 0.21421678174068057,
+        "oracle_seconds": 0.7218066550558433,
+        "validity": 1.0,
+        "wall_seconds": 161.30457611801103
+      },
+      "zaleplon_mpo": {
+        "auc": 0.34806667787930134,
+        "final_top1": 0.43351949803907636,
+        "oracle_seconds": 0.612163596204482,
+        "validity": 1.0,
+        "wall_seconds": 166.99384716904024
+      }
+    },
+    "proposal_acceptance_efficiency": 1.0,
+    "proposal_attempts": 1450,
+    "sample_efficiency_auc": 0.42950803005478894,
+    "val_score": 0.485958699181098,
+    "validity": 1.0,
+    "wall_seconds": 812.0201060440158
+  },
+  "node_sha": "18d90ae4fd84c88bd10bea43fa46cf08da7d9ac5",
+  "operator": "improve",
+  "pair": "COWBOYS latent Bayesian optimization + GIBBON joint batch-information-tilted SELFIES-VAE pCN generation",
+  "research_parent": "7a9500864f0cb5faffb05477ec1c1d323269d468",
+  "resource_audit": {
+    "allocation": {
+      "acquired_at": "2026-08-27T20:01:16.842190+00:00",
+      "cpu_cores": 6,
+      "device": "cuda",
+      "enforcement": "slurm-step",
+      "gpu_count": 1,
+      "gpu_id": null,
+      "gpu_memory_mb": 46068,
+      "gpu_pool_id": "2",
+      "memory_mb": 16000,
+      "resource_id": "cuda-2",
+      "resource_index": 2,
+      "run_tag": "new_b",
+      "schema_version": 1,
+      "slot": 3
+    },
+    "compliance_only": true,
+    "device": "cuda",
+    "usage": {
+      "cpu_cores": 6,
+      "cuda_visible_devices": "0",
+      "device": "cuda",
+      "hostname": "agc07",
+      "platform": "Linux-4.18.0-553.148.1.el8_10.x86_64-x86_64-with-glibc2.28",
+      "task_workers": 1,
+      "wall_seconds": 812.0201060440158
+    }
+  },
+  "schema_version": 2,
+  "selection": {
+    "evidence": {
+      "balance_bonus": 0.7,
+      "compensation_score": 0.6220408379370651,
+      "effective_lineage_load": 3,
+      "historical_load": 3,
+      "lineage_best_val_score": 0.440136126456884,
+      "lineage_compensation_weights": {
+        "balance": 0.7,
+        "val_score": 0.3
+      },
+      "lineage_min_val_score": 0.35,
+      "maximum_eligible_lineage_load": 9,
+      "provisional_active_round_reservations": 0,
+      "selected_candidate_sha": "7a9500864f0cb5faffb05477ec1c1d323269d468",
+      "selected_fingerprint": "8a35ee48639196ad7e801f2bfbcecc92967ff0c089d044d904d59a66a60b71c5",
+      "selected_lineage_root": "166f553587bf36fc7bafd6546259c3fb25aef1cb",
+      "selector": "lineage_compensation"
+    },
+    "focus_anchor_node": null,
+    "focus_id": null,
+    "human_feedback_ids": [],
+    "human_intervention_ids": [],
+    "intent": {
+      "change_tags": [
+        "decoder-marginalized-logpi-gibbon-coordinate-pcn"
+      ],
+      "expected_effects": [
+        {
+          "direction": "increase",
+          "metric": "val_score",
+          "minimum_effect": 0.005
+        }
+      ],
+      "focus_id": null,
+      "hypothesis": "Because the selected parent’s hard seven-elite eligibility gate made joint pCN inactive in all 145 batches, while the fully active sibling’s pure-information GIBBON target accepted 0.679–0.964 of moves yet regressed four terminal Top-1 scores, replacing deterministic eligible-state scoring with a decoder-marginalized COWBOYS-GIBBON log target—Monte Carlo log-mean-exp of each canonical output’s posterior LogPI plus its conditional GIBBON information/correlation contribution—sampled by coordinate pCN from fresh valid batch states will let infeasible decodes reject only their coordinate while requiring retained molecules to be both plausibly improving and jointly informative, making task feedback steer every normal batch instead of triggering fallback or an information-only prior walk and increasing val_score.",
+      "intent_signature": "6b78f41e01b0e0f11b964788a6dfafb07f39979165e7ebb943fc428087426637",
+      "method_references": [],
+      "pair": "COWBOYS latent Bayesian optimization + GIBBON joint batch-information-tilted SELFIES-VAE pCN generation",
+      "parent_node": "7a9500864f0cb5faffb05477ec1c1d323269d468",
+      "required_methods": {}
+    },
+    "phase": "regular",
+    "policy_revision": 0,
+    "policy_snapshot_hash": "7e5eb819d04a74f2d0f06f2420eea8fd00480b34708b2aec478bb35599c4f1c8",
+    "policy_version": "graph-policy-v2",
+    "reason": "quality-gated lineage compensation: 0.7 * low-load balance bonus + 0.3 * lineage-best val_score",
+    "round": 9,
+    "selected_parent": "7a9500864f0cb5faffb05477ec1c1d323269d468",
+    "shortlist": [
+      {
+        "balance_bonus": 0.7,
+        "compensation_score": 0.6220408379370651,
+        "effective_lineage_load": 3,
+        "fingerprint": "8a35ee48639196ad7e801f2bfbcecc92967ff0c089d044d904d59a66a60b71c5",
+        "historical_load": 3,
+        "lineage_best_val_score": 0.440136126456884,
+        "lineage_root": "166f553587bf36fc7bafd6546259c3fb25aef1cb",
+        "maximum_eligible_lineage_load": 9,
+        "node_sha": "7a9500864f0cb5faffb05477ec1c1d323269d468",
+        "pair": "COWBOYS latent Bayesian optimization + GIBBON joint batch-information-tilted SELFIES-VAE pCN generation",
+        "provisional_active_round_reservations": 0,
+        "sample_efficiency_auc": 0.34787140474326217,
+        "val_score": 0.440136126456884,
+        "val_score_std": 0.0,
+        "validation_count": 1
+      },
+      {
+        "balance_bonus": 0.7,
+        "compensation_score": 0.6220408379370651,
+        "effective_lineage_load": 3,
+        "fingerprint": "3ca73aacfa1ad3caafcc18ae5c697abe27553004494d5794c31f871376cb9a80",
+        "historical_load": 3,
+        "lineage_best_val_score": 0.440136126456884,
+        "lineage_root": "166f553587bf36fc7bafd6546259c3fb25aef1cb",
+        "maximum_eligible_lineage_load": 9,
+        "node_sha": "166f553587bf36fc7bafd6546259c3fb25aef1cb",
+        "pair": "COWBOYS latent Bayesian optimization + GIBBON joint batch-information-tilted SELFIES-VAE pCN generation",
+        "provisional_active_round_reservations": 0,
+        "sample_efficiency_auc": 0.35730246490836903,
+        "val_score": 0.435468606566999,
+        "val_score_std": 0.0,
+        "validation_count": 1
+      },
+      {
+        "balance_bonus": 0.7,
+        "compensation_score": 0.6220408379370651,
+        "effective_lineage_load": 3,
+        "fingerprint": "45cfd8ae5f4c499cb7f351f7224086a98f7c44ea8add5ce9c4089001349918d0",
+        "historical_load": 3,
+        "lineage_best_val_score": 0.440136126456884,
+        "lineage_root": "166f553587bf36fc7bafd6546259c3fb25aef1cb",
+        "maximum_eligible_lineage_load": 9,
+        "node_sha": "ddc3d67a572e122e7a505d6a7839e2b028d3b0a2",
+        "pair": "COWBOYS latent Bayesian optimization + GIBBON joint batch-information-tilted SELFIES-VAE pCN generation",
+        "provisional_active_round_reservations": 0,
+        "sample_efficiency_auc": 0.37531460407118733,
+        "val_score": 0.423424788037342,
+        "val_score_std": 0.0,
+        "validation_count": 1
+      }
+    ],
+    "super_cycle": 5,
+    "ticket_id": "r0009-lineage_compensation-1",
+    "ticket_role": "lineage_compensation"
+  },
+  "standard": true,
+  "target_sha": null,
+  "total_oracle_evaluations": 1500,
+  "validation": {
+    "candidate_fingerprint": "4a7280112db5aae3b78f008d19f40a76b5ca522fc2e500c0299efbcff4c98286",
+    "evaluation_contract_error": null,
+    "evaluation_contract_valid": true,
+    "replica_index": 1,
+    "sample_efficiency_auc_std": 0.0,
+    "successful_replica_count": 1,
+    "trusted_execution": true,
+    "val_score_std": 0.0
+  }
+}

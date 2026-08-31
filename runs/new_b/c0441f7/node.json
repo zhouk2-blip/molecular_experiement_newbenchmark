@@ -1,0 +1,271 @@
+{
+  "artifact_sha": "c0441f7",
+  "edge_type": "research_parent",
+  "effects": {
+    "analyzer_verdict": "confirmed",
+    "expected_effects": [
+      {
+        "direction": "increase",
+        "metric": "val_score",
+        "minimum_effect": 0.005
+      },
+      {
+        "direction": "increase",
+        "metric": "sample_efficiency_auc",
+        "minimum_effect": 0.005
+      }
+    ],
+    "mechanism_verdict": "supported",
+    "observed_effects": [
+      {
+        "current": 0.510465931869826,
+        "delta": 0.021377623017820035,
+        "direction": "increase",
+        "metric": "val_score",
+        "minimum_effect": 0.005,
+        "outcome": "supported",
+        "parent": 0.489088308852006
+      },
+      {
+        "current": 0.45868954658822075,
+        "delta": 0.023150671292508973,
+        "direction": "increase",
+        "metric": "sample_efficiency_auc",
+        "minimum_effect": 0.005,
+        "outcome": "supported",
+        "parent": 0.4355388752957118
+      }
+    ],
+    "overall_outcome": "improved",
+    "schema_version": 1,
+    "val_score_delta": 0.021377623017820035
+  },
+  "evaluation_status": "ok",
+  "finalized_at": "2026-08-28T18:57:45.985296+00:00",
+  "finding": "confirmed — val_score rose from 0.489088 to 0.510466 and mean sample_efficiency_auc from 0.435539 to 0.458690, exceeding both registered +0.005 effects; Top-1 improved on zaleplon and DRD2 and tied on the other three tasks with no regression, duplicate and invalid rates stayed zero, wall time fell from 146.8s to 143.1s, and adaptive bridging plus lineage-protected resampling executed in 5/5 runs with correct CUDA routing and no resource breach.",
+  "hypothesis": "The parent's all-at-once incremental LogPI twist drives ESS to one after rare score jumps and global systematic resampling irreversibly collapses three of five populations, so replacing each update with an ESS-targeted adaptive tempering bridge whose lineage-stratified residual resampling retains protected ancestral modes and interleaves pCN rejuvenation at every bridge stage will keep later proposals task-conditioned instead of reverting to prior-completion draws, discover higher-scoring molecules, and increase val_score.",
+  "lifecycle_status": "finalized",
+  "method_references": [
+    {
+      "kind": "paper",
+      "supports": "base method: decoupled SELFIES-VAE generation and structure-space Tanimoto-GP conditioning sampled with pCN.",
+      "title": "Return of the Latent Space COWBOYS: Re-thinking the use of VAEs for Bayesian Optimisation of Structured Spaces",
+      "url": "https://proceedings.mlr.press/v267/moss25a.html"
+    },
+    {
+      "kind": "code",
+      "supports": "base method: official COWBOYS implementation of GP-conditioned VAE generation and pCN proposal sampling.",
+      "title": "ROTLSC",
+      "url": "https://github.com/henrymoss/ROTLSC"
+    },
+    {
+      "kind": "paper",
+      "supports": "improvement: observation-twisted generative proposals, sequential importance correction, and effective-sample-size-triggered particle resampling for sparse-feedback Bayesian optimization.",
+      "title": "Bayesian Optimization of Antibodies Informed by a Generative Model of Evolving Sequences",
+      "url": "https://arxiv.org/abs/2412.07763"
+    },
+    {
+      "kind": "code",
+      "supports": "improvement: official implementation of twisted-SMC conditioning and ESS-based resampling adapted here around COWBOYS pCN rejuvenation.",
+      "title": "CloneBO",
+      "url": "https://github.com/AlanNawzadAmin/CloneBO"
+    }
+  ],
+  "method_tags": {
+    "acquisition_mechanism": [
+      "probability-of-improvement",
+      "ess-triggered-resampling"
+    ],
+    "base_method": "cowboys",
+    "change_tags": [
+      "ess-targeted-tempered-twist-bridging",
+      "lineage-protected-resample-move"
+    ],
+    "learning_mechanism": [
+      "structure-space-gp",
+      "sequential-importance-updating"
+    ],
+    "paradigm": "latent-bo",
+    "proposal_mechanism": "twisted-smc-pcn",
+    "representation": "selfies-vae-tanimoto-gp"
+  },
+  "metrics": {
+    "accepted_attempts": 1450,
+    "budget_full_attempts": 0,
+    "duplicate_attempts": 0,
+    "duplicate_rate": 0.0,
+    "invalid_attempts": 0,
+    "method_novelty": 0.49354838709677423,
+    "oracle_seconds": 16.006866668816656,
+    "parent_improvement": 0.021377623017820035,
+    "parent_improvement_applicable": true,
+    "per_task": {
+      "deco_hop": {
+        "auc": 0.6072435506153281,
+        "final_top1": 0.6106166150670794,
+        "oracle_seconds": 11.620452011702582,
+        "validity": 1.0,
+        "wall_seconds": 41.4460226399824
+      },
+      "drd2_docking": {
+        "auc": 0.8196172895974191,
+        "final_top1": 0.9849078452301817,
+        "oracle_seconds": 1.6507958744186908,
+        "validity": 1.0,
+        "wall_seconds": 26.87152250483632
+      },
+      "median_2": {
+        "auc": 0.19300625808485827,
+        "final_top1": 0.20048412695355244,
+        "oracle_seconds": 0.42347509670071304,
+        "validity": 1.0,
+        "wall_seconds": 21.31891649705358
+      },
+      "sitagliptin_mpo": {
+        "auc": 0.27749083042347794,
+        "final_top1": 0.3311197962275573,
+        "oracle_seconds": 1.230033419560641,
+        "validity": 1.0,
+        "wall_seconds": 21.9627307318151
+      },
+      "zaleplon_mpo": {
+        "auc": 0.3960898042200206,
+        "final_top1": 0.42520127587076106,
+        "oracle_seconds": 1.0821102664340287,
+        "validity": 1.0,
+        "wall_seconds": 31.163906399160624
+      }
+    },
+    "proposal_acceptance_efficiency": 1.0,
+    "proposal_attempts": 1450,
+    "sample_efficiency_auc": 0.45868954658822075,
+    "val_score": 0.510465931869826,
+    "validity": 1.0,
+    "wall_seconds": 143.0657000609208
+  },
+  "node_sha": "c0441f74aa80cd1fa79330117d190f4e7d2e810c",
+  "operator": "improve",
+  "pair": "COWBOYS latent Bayesian optimization + ESS-resampled twisted-SMC populations with pCN rejuvenation of GP-tilted SELFIES-VAE generation",
+  "research_parent": "9a0f4d81f4a96afc2a40ad582c86326f08ec9fda",
+  "resource_audit": {
+    "allocation": {
+      "acquired_at": "2026-08-28T18:44:18.903119+00:00",
+      "cpu_cores": 6,
+      "device": "cuda",
+      "enforcement": "slurm-step",
+      "gpu_count": 1,
+      "gpu_id": null,
+      "gpu_memory_mb": 46068,
+      "gpu_pool_id": "0",
+      "memory_mb": 16000,
+      "resource_id": "cuda-0",
+      "resource_index": 0,
+      "run_tag": "new_b",
+      "schema_version": 1,
+      "slot": 1
+    },
+    "compliance_only": true,
+    "device": "cuda",
+    "usage": {
+      "cpu_cores": 6,
+      "cuda_visible_devices": "0",
+      "device": "cuda",
+      "hostname": "agc08",
+      "platform": "Linux-4.18.0-553.148.1.el8_10.x86_64-x86_64-with-glibc2.28",
+      "task_workers": 1,
+      "wall_seconds": 143.0657000609208
+    }
+  },
+  "schema_version": 2,
+  "selection": {
+    "evidence": {
+      "balance_bonus": 1.0,
+      "compensation_score": 0.8467264926556017,
+      "effective_lineage_load": 0,
+      "historical_load": 0,
+      "lineage_best_val_score": 0.489088308852006,
+      "lineage_compensation_weights": {
+        "balance": 0.7,
+        "val_score": 0.3
+      },
+      "lineage_min_val_score": 0.35,
+      "maximum_eligible_lineage_load": 16,
+      "provisional_active_round_reservations": 0,
+      "selected_candidate_sha": "9a0f4d81f4a96afc2a40ad582c86326f08ec9fda",
+      "selected_fingerprint": "0de07c4927ecba392c46e226463b009f5b0ff9edd493a5dc1c639da6bdbd8e81",
+      "selected_lineage_root": "9a0f4d81f4a96afc2a40ad582c86326f08ec9fda",
+      "selector": "lineage_compensation"
+    },
+    "focus_anchor_node": null,
+    "focus_id": null,
+    "human_feedback_ids": [],
+    "human_intervention_ids": [],
+    "intent": {
+      "change_tags": [
+        "ess-targeted-tempered-twist-bridging",
+        "lineage-protected-resample-move"
+      ],
+      "expected_effects": [
+        {
+          "direction": "increase",
+          "metric": "val_score",
+          "minimum_effect": 0.005
+        },
+        {
+          "direction": "increase",
+          "metric": "sample_efficiency_auc",
+          "minimum_effect": 0.005
+        }
+      ],
+      "focus_id": null,
+      "hypothesis": "The parent's all-at-once incremental LogPI twist drives ESS to one after rare score jumps and global systematic resampling irreversibly collapses three of five populations, so replacing each update with an ESS-targeted adaptive tempering bridge whose lineage-stratified residual resampling retains protected ancestral modes and interleaves pCN rejuvenation at every bridge stage will keep later proposals task-conditioned instead of reverting to prior-completion draws, discover higher-scoring molecules, and increase val_score.",
+      "intent_signature": "34b0e91c7f9ddabae5b36bc058e67c44025e5c0cbda8680c341fe4982be18d63",
+      "method_references": [],
+      "pair": "COWBOYS latent Bayesian optimization + ESS-resampled twisted-SMC populations with pCN rejuvenation of GP-tilted SELFIES-VAE generation",
+      "parent_node": "9a0f4d81f4a96afc2a40ad582c86326f08ec9fda",
+      "required_methods": {}
+    },
+    "phase": "regular",
+    "policy_revision": 2,
+    "policy_snapshot_hash": "e40a26ad29edbf0b8f1e6414724dac252e4efe48a4f6d8b3e1b1b139c4685664",
+    "policy_version": "graph-policy-v2",
+    "reason": "quality-gated lineage compensation: 0.7 * low-load balance bonus + 0.3 * lineage-best val_score",
+    "round": 15,
+    "selected_parent": "9a0f4d81f4a96afc2a40ad582c86326f08ec9fda",
+    "shortlist": [
+      {
+        "balance_bonus": 1.0,
+        "compensation_score": 0.8467264926556017,
+        "effective_lineage_load": 0,
+        "fingerprint": "0de07c4927ecba392c46e226463b009f5b0ff9edd493a5dc1c639da6bdbd8e81",
+        "historical_load": 0,
+        "lineage_best_val_score": 0.489088308852006,
+        "lineage_root": "9a0f4d81f4a96afc2a40ad582c86326f08ec9fda",
+        "maximum_eligible_lineage_load": 16,
+        "node_sha": "9a0f4d81f4a96afc2a40ad582c86326f08ec9fda",
+        "pair": "COWBOYS latent Bayesian optimization + ESS-resampled twisted-SMC populations with pCN rejuvenation of GP-tilted SELFIES-VAE generation",
+        "provisional_active_round_reservations": 0,
+        "sample_efficiency_auc": 0.4355388752957118,
+        "val_score": 0.489088308852006,
+        "val_score_std": 0.0,
+        "validation_count": 1
+      }
+    ],
+    "super_cycle": 8,
+    "ticket_id": "r0015-lineage_compensation-1",
+    "ticket_role": "lineage_compensation"
+  },
+  "standard": true,
+  "target_sha": null,
+  "total_oracle_evaluations": 1500,
+  "validation": {
+    "candidate_fingerprint": "91587fb350ef393d375506177ee459b3fb2496319b90bf6e3b6ac2853cf29c6e",
+    "evaluation_contract_error": null,
+    "evaluation_contract_valid": true,
+    "replica_index": 1,
+    "sample_efficiency_auc_std": 0.0,
+    "successful_replica_count": 1,
+    "trusted_execution": true,
+    "val_score_std": 0.0
+  }
+}

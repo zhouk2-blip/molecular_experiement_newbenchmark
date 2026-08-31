@@ -1,0 +1,196 @@
+{
+  "artifact_sha": "ca5cd6e",
+  "edge_type": "research_root",
+  "effects": {
+    "analyzer_verdict": "failure",
+    "expected_effects": [
+      {
+        "direction": "increase",
+        "metric": "val_score",
+        "minimum_effect": 0.01
+      },
+      {
+        "direction": "increase",
+        "metric": "sample_efficiency_auc",
+        "minimum_effect": 0.01
+      }
+    ],
+    "mechanism_verdict": "failure",
+    "observed_effects": [
+      {
+        "current": null,
+        "delta": null,
+        "direction": "increase",
+        "metric": "val_score",
+        "minimum_effect": 0.01,
+        "outcome": "inconclusive",
+        "parent": null
+      },
+      {
+        "current": null,
+        "delta": null,
+        "direction": "increase",
+        "metric": "sample_efficiency_auc",
+        "minimum_effect": 0.01,
+        "outcome": "inconclusive",
+        "parent": null
+      }
+    ],
+    "overall_outcome": "inconclusive",
+    "schema_version": 1,
+    "val_score_delta": null
+  },
+  "evaluation_status": "buggy",
+  "finalized_at": "2026-08-27T04:28:32.742288+00:00",
+  "finding": "failure — BUGGY deterministic smoke exited 2 after only 50 fake-oracle initial calls: val_score, every final Top-1, all three diagnostics, runtime comparison, and both registered +0.01 effects are unassessable against this research root; the full changed mechanism executed in 0/5 sessions (inversion was entered in 5/5) because each crashed before its first proposal, while CUDA correctly routed to the assigned logical cuda:0 with no affecting resource breach evident.",
+  "hypothesis": "After each batch, exactly invert every scored SMILES to a reconstructing SELFIES-VAE latent, refit a Tanimoto structure GP, and allocate prior-preserving pCN chains among anchors by observed score plus pilot-reachable LogPI; this aligned multi-basin search will raise terminal val_score within 290 proposals.",
+  "lifecycle_status": "finalized",
+  "method_references": [
+    {
+      "kind": "paper",
+      "supports": "base method: decoupled SELFIES-VAE generation and structure-space Tanimoto GP prediction combined by GP-tilted pCN MCMC",
+      "title": "Return of the Latent Space COWBOYS: Re-thinking the use of VAEs for Bayesian Optimisation of Structured Spaces",
+      "url": "https://proceedings.mlr.press/v267/moss25a.html"
+    },
+    {
+      "kind": "code",
+      "supports": "base method: official COWBOYS implementation of best-observation chain seeding, structure-GP LogPI/qLogEI, and pCN proposals",
+      "title": "ROTLSC",
+      "url": "https://github.com/henrymoss/ROTLSC"
+    },
+    {
+      "kind": "paper",
+      "supports": "improvement: exact decoder inversion without extra oracle calls and anchor choice combining observed value with reachable acquisition potential",
+      "title": "Inversion-based Latent Bayesian Optimization",
+      "url": "https://arxiv.org/abs/2411.05330"
+    },
+    {
+      "kind": "code",
+      "supports": "improvement: official small-budget GuacaMol implementation of decoder inversion and potential-aware anchor selection",
+      "title": "InvBO",
+      "url": "https://github.com/mlvlab/InvBO"
+    }
+  ],
+  "method_tags": {
+    "acquisition_mechanism": [
+      "log-probability-improvement",
+      "potential-aware-anchor-selection"
+    ],
+    "base_method": "cowboys",
+    "change_tags": [
+      "exact-reconstruction-inversion",
+      "potential-aware-chain-seeding",
+      "multi-anchor-pcn"
+    ],
+    "learning_mechanism": [
+      "decoupled-vae-gp",
+      "decoder-inversion"
+    ],
+    "paradigm": "latent-bo",
+    "proposal_mechanism": "decoder-inverted-multi-anchor-pcn",
+    "representation": "selfies-vae"
+  },
+  "metrics": {
+    "accepted_attempts": 0,
+    "budget_full_attempts": 0,
+    "duplicate_attempts": 0,
+    "duplicate_rate": null,
+    "invalid_attempts": 0,
+    "method_novelty": 0.7818181818181817,
+    "oracle_seconds": null,
+    "parent_improvement": 0.0,
+    "parent_improvement_applicable": false,
+    "per_task": {},
+    "proposal_acceptance_efficiency": null,
+    "proposal_attempts": 0,
+    "sample_efficiency_auc": null,
+    "val_score": null,
+    "validity": null,
+    "wall_seconds": null
+  },
+  "node_sha": "ca5cd6e1b96ccf0af7865e9656181a0c91ebc82f",
+  "operator": "draft",
+  "pair": "COWBOYS latent Bayesian optimization + SELFIES-VAE de novo decoder-inverted potential-aware multi-anchor pCN sampling",
+  "research_parent": null,
+  "resource_audit": {
+    "allocation": {
+      "acquired_at": "2026-08-27T04:19:54.039045+00:00",
+      "cpu_cores": 6,
+      "device": "cuda",
+      "enforcement": "slurm-step",
+      "gpu_count": 1,
+      "gpu_id": null,
+      "gpu_memory_mb": 46068,
+      "gpu_pool_id": "3",
+      "memory_mb": 16000,
+      "resource_id": "cuda-3",
+      "resource_index": 3,
+      "run_tag": "new_b",
+      "schema_version": 1,
+      "slot": 3
+    },
+    "compliance_only": true,
+    "device": "cuda",
+    "usage": {}
+  },
+  "schema_version": 2,
+  "selection": {
+    "evidence": {
+      "method_novelty": 1.0
+    },
+    "focus_anchor_node": null,
+    "focus_id": null,
+    "human_feedback_ids": [],
+    "human_intervention_ids": [],
+    "intent": {
+      "change_tags": [
+        "exact-reconstruction-inversion",
+        "potential-aware-chain-seeding",
+        "multi-anchor-pcn"
+      ],
+      "expected_effects": [
+        {
+          "direction": "increase",
+          "metric": "val_score",
+          "minimum_effect": 0.01
+        },
+        {
+          "direction": "increase",
+          "metric": "sample_efficiency_auc",
+          "minimum_effect": 0.01
+        }
+      ],
+      "focus_id": null,
+      "hypothesis": "After each batch, exactly invert every scored SMILES to a reconstructing SELFIES-VAE latent, refit a Tanimoto structure GP, and allocate prior-preserving pCN chains among anchors by observed score plus pilot-reachable LogPI; this aligned multi-basin search will raise terminal val_score within 290 proposals.",
+      "intent_signature": "8ab28a12c8a975749863354b20901c9488e1fee844b00e96508507a8d1acc79f",
+      "method_references": [],
+      "pair": "COWBOYS latent Bayesian optimization + SELFIES-VAE de novo decoder-inverted potential-aware multi-anchor pCN sampling",
+      "parent_node": "",
+      "required_methods": {}
+    },
+    "phase": "regular",
+    "policy_revision": 0,
+    "policy_snapshot_hash": "623e047421d10f133e958e8d6b128fe0aa25c6e9361a2b493dd81effb7e09c62",
+    "policy_version": "graph-policy-v2",
+    "reason": "lineage_compensation fell back to draft because no eligible lineage has val_score > 0.35; bound highest-novelty eligible idea (1.000000)",
+    "round": 1,
+    "selected_parent": null,
+    "shortlist": [],
+    "super_cycle": 1,
+    "ticket_id": "r0001-lineage_compensation-1",
+    "ticket_role": "lineage_compensation"
+  },
+  "standard": false,
+  "target_sha": null,
+  "total_oracle_evaluations": 0,
+  "validation": {
+    "candidate_fingerprint": null,
+    "evaluation_contract_error": "$ is missing fields: ['schema_version', 'suite', 'status', 'standard', 'seed', 'budget_per_task', 'initial_evaluations', 'total_oracle_evaluations', 'val_score', 'tasks', 'wall_seconds']",
+    "evaluation_contract_valid": false,
+    "replica_index": 1,
+    "sample_efficiency_auc_std": 0.0,
+    "successful_replica_count": 0,
+    "trusted_execution": false,
+    "val_score_std": 0.0
+  }
+}

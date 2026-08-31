@@ -1,0 +1,236 @@
+{
+  "artifact_sha": "96d9325",
+  "edge_type": "research_root",
+  "effects": {
+    "analyzer_verdict": "inconclusive",
+    "expected_effects": [
+      {
+        "direction": "increase",
+        "metric": "val_score",
+        "minimum_effect": 0.005
+      },
+      {
+        "direction": "increase",
+        "metric": "sample_efficiency_auc",
+        "minimum_effect": 0.005
+      }
+    ],
+    "mechanism_verdict": "inconclusive",
+    "observed_effects": [
+      {
+        "current": 0.378585675224111,
+        "delta": null,
+        "direction": "increase",
+        "metric": "val_score",
+        "minimum_effect": 0.005,
+        "outcome": "inconclusive",
+        "parent": null
+      },
+      {
+        "current": 0.2948591484099402,
+        "delta": null,
+        "direction": "increase",
+        "metric": "sample_efficiency_auc",
+        "minimum_effect": 0.005,
+        "outcome": "inconclusive",
+        "parent": null
+      }
+    ],
+    "overall_outcome": "no_parent_baseline",
+    "schema_version": 1,
+    "val_score_delta": null
+  },
+  "evaluation_status": "ok",
+  "finalized_at": "2026-08-28T22:57:59.407494+00:00",
+  "finding": "inconclusive — Regularized k-DPP/Thompson sampling executed in 5/5 runs and all 145 batches, producing 13,920 approximate Thompson maxima and 28,938 accepted set swaps without supplemental draws, but this parentless draft cannot establish either registered +0.005 effect: val_score was 0.378585675224111 and sample_efficiency_auc was 0.29485914840994, below the closest fully active COWBOYS qLogEI root at 0.396522248551248 and 0.3155526400502534; Top-1s were 0.456717/0.573804/0.557999/0.175158/0.129251, beating that comparator on zaleplon and deco but trailing it on DRD2, median, and sitagliptin, with zero duplicate or invalid rates, 225.97 seconds runtime, and correct cuda:0 routing without a resource breach.",
+  "hypothesis": "After every accepted batch, refitting an exact task-local Morgan-count Tanimoto GP, using fresh SELFIES-VAE pCN chains to produce approximate maximizers of frozen GP posterior-function draws, and feeding those Thompson proposals into a ten-molecule set-swap chain accepted by stable log-determinant ratios of the regularized mutual-information kernel I + σ^-2 Kpost will preserve high posterior quality while repelling redundant molecules, increasing terminal val_score within 300 calls.",
+  "lifecycle_status": "finalized",
+  "method_references": [
+    {
+      "kind": "paper",
+      "supports": "base method: decoupled SELFIES-VAE generation, structure-space Tanimoto GP updating, and prior-preserving pCN sampling under the matching constrained-oracle regime",
+      "title": "Return of the Latent Space COWBOYS: Re-thinking the use of VAEs for Bayesian Optimisation of Structured Spaces",
+      "url": "https://proceedings.mlr.press/v267/moss25a.html"
+    },
+    {
+      "kind": "code",
+      "supports": "base method: official COWBOYS implementation of the separate generative prior, molecular GP, and pCN proposal loop",
+      "title": "henrymoss/ROTLSC",
+      "url": "https://github.com/henrymoss/ROTLSC"
+    },
+    {
+      "kind": "paper",
+      "supports": "improvement: regularized k-DPP Thompson sampling, mutual-information covariance determinants, and MCMC sampling of quality-weighted negatively dependent batches",
+      "title": "Diversified Sampling for Batched Bayesian Optimization with Determinantal Point Processes",
+      "url": "https://proceedings.mlr.press/v151/nava22a.html"
+    }
+  ],
+  "method_tags": {
+    "acquisition_mechanism": [
+      "mutual-information-determinant",
+      "fixed-cardinality-negative-dependence"
+    ],
+    "base_method": "cowboys",
+    "change_tags": [
+      "regularized-k-dpp",
+      "set-swap-mcmc",
+      "quality-diversity-factorization",
+      "covariance-volume-batching"
+    ],
+    "learning_mechanism": [
+      "decoupled-structure-gp",
+      "posterior-maximum-function-sampling"
+    ],
+    "paradigm": "latent-bo",
+    "proposal_mechanism": "l-ensemble-dpp-thompson-set-pcn",
+    "representation": "selfies-vae-tanimoto-posterior-covariance-kernel"
+  },
+  "metrics": {
+    "accepted_attempts": 1450,
+    "budget_full_attempts": 0,
+    "duplicate_attempts": 0,
+    "duplicate_rate": 0.0,
+    "invalid_attempts": 0,
+    "method_novelty": 0.8440000000000001,
+    "oracle_seconds": 10.804320672759786,
+    "parent_improvement": 0.0,
+    "parent_improvement_applicable": false,
+    "per_task": {
+      "deco_hop": {
+        "auc": 0.5571721334549311,
+        "final_top1": 0.5738037752414399,
+        "oracle_seconds": 6.749880587449297,
+        "validity": 1.0,
+        "wall_seconds": 51.98651005094871
+      },
+      "drd2_docking": {
+        "auc": 0.27580662848254056,
+        "final_top1": 0.5579988543141261,
+        "oracle_seconds": 1.8769450534600765,
+        "validity": 1.0,
+        "wall_seconds": 42.04601421696134
+      },
+      "median_2": {
+        "auc": 0.168277816038326,
+        "final_top1": 0.17515793546569036,
+        "oracle_seconds": 0.22279138606972992,
+        "validity": 1.0,
+        "wall_seconds": 37.34614380891435
+      },
+      "sitagliptin_mpo": {
+        "auc": 0.10135203197421905,
+        "final_top1": 0.12925107506421454,
+        "oracle_seconds": 0.7779831087682396,
+        "validity": 1.0,
+        "wall_seconds": 38.0297721400857
+      },
+      "zaleplon_mpo": {
+        "auc": 0.3716871320996841,
+        "final_top1": 0.4567167360350841,
+        "oracle_seconds": 1.176720537012443,
+        "validity": 1.0,
+        "wall_seconds": 56.34621994593181
+      }
+    },
+    "proposal_acceptance_efficiency": 1.0,
+    "proposal_attempts": 1450,
+    "sample_efficiency_auc": 0.2948591484099402,
+    "val_score": 0.378585675224111,
+    "validity": 1.0,
+    "wall_seconds": 225.9740374640096
+  },
+  "node_sha": "96d9325d952426ace0bd7610662619ecb83a4e74",
+  "operator": "draft",
+  "pair": "COWBOYS latent Bayesian optimization + regularized k-DPP Thompson set-sampled SELFIES-VAE pCN batch generation",
+  "research_parent": null,
+  "resource_audit": {
+    "allocation": {
+      "acquired_at": "2026-08-28T22:42:51.530655+00:00",
+      "cpu_cores": 6,
+      "device": "cuda",
+      "enforcement": "slurm-step",
+      "gpu_count": 1,
+      "gpu_id": null,
+      "gpu_memory_mb": 46068,
+      "gpu_pool_id": "1",
+      "memory_mb": 16000,
+      "resource_id": "cuda-1",
+      "resource_index": 1,
+      "run_tag": "new_b",
+      "schema_version": 1,
+      "slot": 0
+    },
+    "compliance_only": true,
+    "device": "cuda",
+    "usage": {
+      "cpu_cores": 6,
+      "cuda_visible_devices": "0",
+      "device": "cuda",
+      "hostname": "agc08",
+      "platform": "Linux-4.18.0-553.148.1.el8_10.x86_64-x86_64-with-glibc2.28",
+      "task_workers": 1,
+      "wall_seconds": 225.9740374640096
+    }
+  },
+  "schema_version": 2,
+  "selection": {
+    "evidence": {
+      "method_novelty": 0.8440000000000001
+    },
+    "focus_anchor_node": null,
+    "focus_id": null,
+    "human_feedback_ids": [],
+    "human_intervention_ids": [],
+    "intent": {
+      "change_tags": [
+        "regularized-k-dpp",
+        "set-swap-mcmc",
+        "quality-diversity-factorization",
+        "covariance-volume-batching"
+      ],
+      "expected_effects": [
+        {
+          "direction": "increase",
+          "metric": "val_score",
+          "minimum_effect": 0.005
+        },
+        {
+          "direction": "increase",
+          "metric": "sample_efficiency_auc",
+          "minimum_effect": 0.005
+        }
+      ],
+      "focus_id": null,
+      "hypothesis": "After every accepted batch, refitting an exact task-local Morgan-count Tanimoto GP, using fresh SELFIES-VAE pCN chains to produce approximate maximizers of frozen GP posterior-function draws, and feeding those Thompson proposals into a ten-molecule set-swap chain accepted by stable log-determinant ratios of the regularized mutual-information kernel I + σ^-2 Kpost will preserve high posterior quality while repelling redundant molecules, increasing terminal val_score within 300 calls.",
+      "intent_signature": "6f21bc22aee27f48a5d3e36d996d708a0a9845ee493c7f0bfc20f216adc67322",
+      "method_references": [],
+      "pair": "COWBOYS latent Bayesian optimization + regularized k-DPP Thompson set-sampled SELFIES-VAE pCN batch generation",
+      "parent_node": "",
+      "required_methods": {}
+    },
+    "phase": "regular",
+    "policy_revision": 2,
+    "policy_snapshot_hash": "12d72fefe7de105ad52f49f11affdd098fde78f6946b37ea9e718500a74cdbd8",
+    "policy_version": "graph-policy-v2",
+    "reason": "autonomous portfolio novelty exploration; bound highest-novelty eligible idea (0.844000)",
+    "round": 17,
+    "selected_parent": null,
+    "shortlist": [],
+    "super_cycle": 9,
+    "ticket_id": "r0017-novel_method-1",
+    "ticket_role": "novel_method"
+  },
+  "standard": true,
+  "target_sha": null,
+  "total_oracle_evaluations": 1500,
+  "validation": {
+    "candidate_fingerprint": "89501e28d9a80c4f2b7c906e8a20a0ed752e3deafcdf73095873459dc03e4281",
+    "evaluation_contract_error": null,
+    "evaluation_contract_valid": true,
+    "replica_index": 1,
+    "sample_efficiency_auc_std": 0.0,
+    "successful_replica_count": 1,
+    "trusted_execution": true,
+    "val_score_std": 0.0
+  }
+}

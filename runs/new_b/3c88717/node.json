@@ -1,0 +1,277 @@
+{
+  "artifact_sha": "3c88717",
+  "edge_type": "research_root",
+  "effects": {
+    "analyzer_verdict": "failure",
+    "expected_effects": [
+      {
+        "direction": "increase",
+        "metric": "val_score",
+        "minimum_effect": 0.005
+      },
+      {
+        "direction": "increase",
+        "metric": "sample_efficiency_auc",
+        "minimum_effect": 0.005
+      }
+    ],
+    "mechanism_verdict": "failure",
+    "observed_effects": [
+      {
+        "current": null,
+        "delta": null,
+        "direction": "increase",
+        "metric": "val_score",
+        "minimum_effect": 0.005,
+        "outcome": "inconclusive",
+        "parent": null
+      },
+      {
+        "current": 0.37645765543013987,
+        "delta": null,
+        "direction": "increase",
+        "metric": "sample_efficiency_auc",
+        "minimum_effect": 0.005,
+        "outcome": "inconclusive",
+        "parent": null
+      }
+    ],
+    "overall_outcome": "inconclusive",
+    "schema_version": 1,
+    "val_score_delta": null
+  },
+  "evaluation_status": "buggy",
+  "finalized_at": "2026-08-29T03:09:09.157839+00:00",
+  "finding": "failure — The main K=4 pCN/MTM mechanism executed in 5/5 tasks and β=1 chain-local fill executed in 3/5, but the 32-fill cap crashed zaleplon_mpo, drd2_docking, and sitagliptin_mpo at 60/70/130 calls, leaving val_score and suite sample_efficiency_auc unavailable; on this parentless root, the two completions (Top-1 0.581981 and 0.207262, both with zero duplicate/invalid rates) cannot establish either registered +0.005 gain.",
+  "hypothesis": "Freezing a 64-dimensional SELFIES-VAE trained only on the unlabeled corpus and refitting one task-local 2048-bin radius-3 count-Morgan/Tanimoto GP after every observed batch, then advancing ten persistent chains with eight vectorized K=4 pCN transitions at β=0.20 (up to 32 chain-local fill steps) targeting π̃(z,s)∝N(z;0,I)pθ(s|z)exp(φ(s)), where s is a freshly sampled decoder state and φ is the common frozen log-PI GP potential, will improve escape from poor local states over single-try COWBOYS: from x draw four forward trials, select y using log weights 0.5[φ(yj)−φ(x)], draw three reverse references from y and append x using log weights 0.5[φ(ri)−φ(y)], and accept with log α=min(0,LSE(forward)−LSE(reverse)), exactly preserving π̃ because pCN prior and decoder factors cancel; invalid decodes receive −∞ and an all-invalid set self-loops, repeated canonical decodes retain multiplicity in both MTM sums but only accepted unseen valid states are emitted one per chain, and bounded β=1 K=4 chain-local refreshes under the same φ, with φ≡0 only for tied or failed GP cold starts, fill exactly ten unique de novo proposals without global resampling or corpus selection and increase both val_score and sample_efficiency_auc by at least 0.005.",
+  "lifecycle_status": "finalized",
+  "method_references": [
+    {
+      "kind": "paper",
+      "supports": "base method: preserves the decoupled SELFIES-VAE prior, structure-space Tanimoto GP updating, and GP-tilted pCN de novo sampler",
+      "title": "Return of the Latent Space COWBOYS: Re-thinking the use of VAEs for Bayesian Optimisation of Structured Spaces",
+      "url": "https://proceedings.mlr.press/v267/moss25a.html"
+    },
+    {
+      "kind": "code",
+      "supports": "base method: official implementation of the separate generative prior, molecular GP, and pCN proposal loop",
+      "title": "henrymoss/ROTLSC",
+      "url": "https://github.com/henrymoss/ROTLSC"
+    },
+    {
+      "kind": "paper",
+      "supports": "improvement: compound trial generation, importance-weighted trial selection, and backward reference-set acceptance correction adapted to prior-reversible pCN proposals",
+      "title": "The Multiple-Try Method and Local Optimization in Metropolis Sampling",
+      "url": "https://doi.org/10.1080/01621459.2000.10473908"
+    },
+    {
+      "kind": "paper",
+      "supports": "improvement: square-root locally balanced trial weights and guidance for bounding the number of trials, adapted to COWBOYS GP log-potential ratios",
+      "title": "Rapidly Mixing Multiple-try Metropolis Algorithms for Model Selection Problems",
+      "url": "https://proceedings.neurips.cc/paper_files/paper/2022/hash/a600cdf3a53f93bcb85cb37343a8d831-Abstract-Conference.html"
+    },
+    {
+      "kind": "code",
+      "supports": "improvement: official reference implementation of locally balanced multiple-try weighting and trial-count logic",
+      "title": "changwoo-lee/rapidMTM",
+      "url": "https://github.com/changwoo-lee/rapidMTM"
+    }
+  ],
+  "method_tags": {
+    "acquisition_mechanism": [
+      "logpi-posterior-tilt",
+      "multiple-try-metropolis-selection"
+    ],
+    "base_method": "cowboys",
+    "change_tags": [
+      "compound-pcn-trials",
+      "sqrt-locally-balanced-weights",
+      "reverse-reference-correction"
+    ],
+    "learning_mechanism": [
+      "decoupled-structure-gp",
+      "online-tanimoto-gp"
+    ],
+    "paradigm": "latent-bo",
+    "proposal_mechanism": "locally-balanced-multiple-try-pcn",
+    "representation": "selfies-vae-tanimoto-fingerprint"
+  },
+  "metrics": {
+    "accepted_attempts": 580,
+    "budget_full_attempts": 0,
+    "duplicate_attempts": 0,
+    "duplicate_rate": null,
+    "invalid_attempts": 0,
+    "method_novelty": 0.8105263157894738,
+    "oracle_seconds": null,
+    "parent_improvement": 0.0,
+    "parent_improvement_applicable": false,
+    "per_task": {
+      "deco_hop": {
+        "auc": 0.5718040609959616,
+        "final_top1": 0.5819810682893847,
+        "oracle_seconds": 229.26730898814276,
+        "validity": 1.0,
+        "wall_seconds": 275.24536007712595
+      },
+      "drd2_docking": {
+        "auc": null,
+        "final_top1": null,
+        "oracle_seconds": null,
+        "validity": null,
+        "wall_seconds": 26.00982720591128
+      },
+      "median_2": {
+        "auc": 0.18111124986431817,
+        "final_top1": 0.20726219527671264,
+        "oracle_seconds": 0.40944929840043187,
+        "validity": 1.0,
+        "wall_seconds": 43.029278941918164
+      },
+      "sitagliptin_mpo": {
+        "auc": null,
+        "final_top1": null,
+        "oracle_seconds": null,
+        "validity": null,
+        "wall_seconds": 32.80562767293304
+      },
+      "zaleplon_mpo": {
+        "auc": null,
+        "final_top1": null,
+        "oracle_seconds": null,
+        "validity": null,
+        "wall_seconds": 29.6914181180764
+      }
+    },
+    "proposal_acceptance_efficiency": null,
+    "proposal_attempts": 580,
+    "sample_efficiency_auc": null,
+    "val_score": null,
+    "validity": null,
+    "wall_seconds": 406.9856780790724
+  },
+  "node_sha": "3c88717088f4bee9bf08e39d00ce442e974aa6e7",
+  "operator": "draft",
+  "pair": "COWBOYS latent Bayesian optimization + locally balanced multiple-try SELFIES-VAE pCN generation",
+  "research_parent": null,
+  "resource_audit": {
+    "allocation": {
+      "acquired_at": "2026-08-29T02:53:13.821112+00:00",
+      "cpu_cores": 6,
+      "device": "cuda",
+      "enforcement": "slurm-step",
+      "gpu_count": 1,
+      "gpu_id": null,
+      "gpu_memory_mb": 46068,
+      "gpu_pool_id": "0",
+      "memory_mb": 16000,
+      "resource_id": "cuda-0",
+      "resource_index": 0,
+      "run_tag": "new_b",
+      "schema_version": 1,
+      "slot": 0
+    },
+    "compliance_only": true,
+    "device": "cuda",
+    "usage": {
+      "cpu_cores": 6,
+      "cuda_visible_devices": "0",
+      "device": "cuda",
+      "hostname": "agc08",
+      "platform": "Linux-4.18.0-553.148.1.el8_10.x86_64-x86_64-with-glibc2.28",
+      "task_workers": 1,
+      "wall_seconds": 406.9856780790724
+    }
+  },
+  "schema_version": 2,
+  "selection": {
+    "evidence": {
+      "method_novelty": 0.8105263157894738
+    },
+    "focus_anchor_node": null,
+    "focus_id": null,
+    "human_feedback_ids": [],
+    "human_intervention_ids": [],
+    "intent": {
+      "change_tags": [
+        "compound-pcn-trials",
+        "sqrt-locally-balanced-weights",
+        "reverse-reference-correction"
+      ],
+      "expected_effects": [
+        {
+          "direction": "increase",
+          "metric": "val_score",
+          "minimum_effect": 0.005
+        },
+        {
+          "direction": "increase",
+          "metric": "sample_efficiency_auc",
+          "minimum_effect": 0.005
+        }
+      ],
+      "focus_id": null,
+      "hypothesis": "Freezing a 64-dimensional SELFIES-VAE trained only on the unlabeled corpus and refitting one task-local 2048-bin radius-3 count-Morgan/Tanimoto GP after every observed batch, then advancing ten persistent chains with eight vectorized K=4 pCN transitions at β=0.20 (up to 32 chain-local fill steps) targeting π̃(z,s)∝N(z;0,I)pθ(s|z)exp(φ(s)), where s is a freshly sampled decoder state and φ is the common frozen log-PI GP potential, will improve escape from poor local states over single-try COWBOYS: from x draw four forward trials, select y using log weights 0.5[φ(yj)−φ(x)], draw three reverse references from y and append x using log weights 0.5[φ(ri)−φ(y)], and accept with log α=min(0,LSE(forward)−LSE(reverse)), exactly preserving π̃ because pCN prior and decoder factors cancel; invalid decodes receive −∞ and an all-invalid set self-loops, repeated canonical decodes retain multiplicity in both MTM sums but only accepted unseen valid states are emitted one per chain, and bounded β=1 K=4 chain-local refreshes under the same φ, with φ≡0 only for tied or failed GP cold starts, fill exactly ten unique de novo proposals without global resampling or corpus selection and increase both val_score and sample_efficiency_auc by at least 0.005.",
+      "intent_signature": "911cd6b59252ba1659eb4005f9d0c8e5476400ab6d47b51911c751ecaaeb8f15",
+      "method_references": [
+        {
+          "kind": "paper",
+          "supports": "Decoupled SELFIES-VAE prior, structure-space Tanimoto GP, log-PI acquisition, and prior-reversible pCN generation.",
+          "title": "Return of the Latent Space COWBOYS: Re-thinking the use of VAEs for Bayesian Optimisation of Structured Spaces",
+          "url": "https://proceedings.mlr.press/v267/moss25a.html"
+        },
+        {
+          "kind": "code",
+          "supports": "Official COWBOYS implementation with ten pCN chains, SELFIES decoding, Morgan fingerprints, and Tanimoto GP acquisition.",
+          "title": "henrymoss/ROTLSC",
+          "url": "https://github.com/henrymoss/ROTLSC"
+        },
+        {
+          "kind": "paper",
+          "supports": "Forward trial selection and reverse reference-set acceptance correction for exact multiple-try Metropolis transitions.",
+          "title": "The Multiple-Try Method and Local Optimization in Metropolis Sampling",
+          "url": "https://doi.org/10.1080/01621459.2000.10473908"
+        },
+        {
+          "kind": "paper",
+          "supports": "Square-root locally balanced trial weights and bounded multiple-try construction.",
+          "title": "Rapidly Mixing Multiple-try Metropolis Algorithms for Model Selection Problems",
+          "url": "https://proceedings.neurips.cc/paper_files/paper/2022/hash/a600cdf3a53f93bcb85cb37343a8d831-Abstract-Conference.html"
+        },
+        {
+          "kind": "code",
+          "supports": "Official log-domain square-root MTM weighting and reverse-set correction implementation.",
+          "title": "changwoo-lee/rapidMTM",
+          "url": "https://github.com/changwoo-lee/rapidMTM"
+        }
+      ],
+      "pair": "COWBOYS latent Bayesian optimization + locally balanced multiple-try SELFIES-VAE pCN generation",
+      "parent_node": "",
+      "required_methods": {}
+    },
+    "phase": "regular",
+    "policy_revision": 2,
+    "policy_snapshot_hash": "bbcfa60572790b7a6af0f6a2f4cb3bbc0770252e7cccf7d7e72f6330a4333385",
+    "policy_version": "graph-policy-v2",
+    "reason": "autonomous portfolio novelty exploration; bound highest-novelty eligible idea (0.810526)",
+    "round": 19,
+    "selected_parent": null,
+    "shortlist": [],
+    "super_cycle": 10,
+    "ticket_id": "r0019-novel_method-1",
+    "ticket_role": "novel_method"
+  },
+  "standard": true,
+  "target_sha": null,
+  "total_oracle_evaluations": 860,
+  "validation": {
+    "candidate_fingerprint": "8bac89058af7c674c073b1ea157d87331354e9dcfb035798e68d79946a37f005",
+    "evaluation_contract_error": null,
+    "evaluation_contract_valid": true,
+    "replica_index": 0,
+    "sample_efficiency_auc_std": 0.0,
+    "successful_replica_count": 0,
+    "trusted_execution": true,
+    "val_score_std": 0.0
+  }
+}

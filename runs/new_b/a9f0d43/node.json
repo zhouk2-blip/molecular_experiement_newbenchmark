@@ -1,0 +1,234 @@
+{
+  "artifact_sha": "a9f0d43",
+  "edge_type": "research_root",
+  "effects": {
+    "analyzer_verdict": "inconclusive",
+    "expected_effects": [
+      {
+        "direction": "increase",
+        "metric": "val_score",
+        "minimum_effect": 0.005
+      },
+      {
+        "direction": "increase",
+        "metric": "sample_efficiency_auc",
+        "minimum_effect": 0.005
+      }
+    ],
+    "mechanism_verdict": "inconclusive",
+    "observed_effects": [
+      {
+        "current": 0.214383479565531,
+        "delta": null,
+        "direction": "increase",
+        "metric": "val_score",
+        "minimum_effect": 0.005,
+        "outcome": "inconclusive",
+        "parent": null
+      },
+      {
+        "current": 0.21219079312412345,
+        "delta": null,
+        "direction": "increase",
+        "metric": "sample_efficiency_auc",
+        "minimum_effect": 0.005,
+        "outcome": "inconclusive",
+        "parent": null
+      }
+    ],
+    "overall_outcome": "no_parent_baseline",
+    "schema_version": 1,
+    "val_score_delta": null
+  },
+  "evaluation_status": "ok",
+  "finalized_at": "2026-08-28T02:23:29.460997+00:00",
+  "finding": "inconclusive — This parentless research root has no comparator, so the registered +0.005 val_score and AUC effects are undefined despite full mechanism activation: the prepared GraphEBM used 12,000 graphs, 420 persistent-CD steps and 192 chains; 145 posterior fits contracted trace from 31.194 at 10 records to a 3.606 mean at 290; 27,840 fresh particles traversed 890,880 projected Langevin steps in six guided/two prior islands; all terminals were valid and unique with no fallback; and 145 upper-tail/Morgan-logdet selections chose 1,115 guided and 335 prior candidates. Absolute evidence was weak: val_score was 0.214383 and macro AUC 0.212191, only DRD2 and sitagliptin improved while three tasks retained their initial incumbent.",
+  "hypothesis": "Preparing a compact permutation-invariant GraphEBM solely on unlabeled atom/bond tensors, then fitting a conjugate Bayesian linear head from every task-local score to prequential rank on its frozen differentiable graph embedding and composing independent Thompson reward draws into six of eight fresh-noise particle islands while keeping two islands prior-only, will let 192 particles undergo 32-step annealed Langevin refinement with stepwise bond-symmetry, valence, connectivity, and atom-count projection; selecting ten sanitized unseen terminals by sampled upper-tail utility plus Morgan log-determinant diversity will make feedback steer generation upstream without collapsing prior support, increasing terminal val_score and discovering improvements earlier.",
+  "lifecycle_status": "finalized",
+  "method_references": [
+    {
+      "kind": "paper",
+      "supports": "base method: permutation-invariant molecular graph energies, Langevin generation, and goal-directed energy shaping",
+      "title": "GraphEBM: Molecular Graph Generation with Energy-Based Models",
+      "url": "https://arxiv.org/abs/2102.00546"
+    },
+    {
+      "kind": "code",
+      "supports": "official implementation reference for molecular GraphEBM training, random generation, and goal-directed sampling",
+      "title": "DIG GraphEBM implementation",
+      "url": "https://github.com/divelab/DIG/tree/dig-stable/examples/ggraph/GraphEBM"
+    },
+    {
+      "kind": "paper",
+      "supports": "stepwise projection of relaxed graph particles onto hard molecular constraints during iterative sampling",
+      "title": "Diffuse, Sample, Project: Plug-And-Play Controllable Graph Generation",
+      "url": "https://openreview.net/forum?id=ia0Z8d1DbY"
+    }
+  ],
+  "method_tags": {
+    "acquisition_mechanism": [
+      "posterior-thompson-energy-guidance",
+      "fingerprint-logdet-batch-selection"
+    ],
+    "base_method": "graphebm",
+    "change_tags": [
+      "thompson-composed-graph-energy",
+      "fresh-noise-projected-langevin-islands",
+      "soft-graph-upper-tail-posterior"
+    ],
+    "learning_mechanism": [
+      "unlabeled-contrastive-divergence-graph-energy",
+      "task-local-bayesian-soft-graph-reward-composition"
+    ],
+    "paradigm": "energy-based-molecular-generation",
+    "proposal_mechanism": "annealed-langevin-random-graph-particles-with-stepwise-valence-projection",
+    "representation": "relaxed-categorical-atom-bond-tensors"
+  },
+  "metrics": {
+    "accepted_attempts": 1450,
+    "budget_full_attempts": 0,
+    "duplicate_attempts": 0,
+    "duplicate_rate": 0.0,
+    "invalid_attempts": 0,
+    "method_novelty": 0.96,
+    "oracle_seconds": 18.978897478897125,
+    "parent_improvement": 0.0,
+    "parent_improvement_applicable": false,
+    "per_task": {
+      "deco_hop": {
+        "auc": 0.5483814827706227,
+        "final_top1": 0.548381482770623,
+        "oracle_seconds": 16.618518529925495,
+        "validity": 1.0,
+        "wall_seconds": 33.62296057603089
+      },
+      "drd2_docking": {
+        "auc": 0.026921744719881974,
+        "final_top1": 0.02876942914371955,
+        "oracle_seconds": 1.1029970070812851,
+        "validity": 1.0,
+        "wall_seconds": 18.226235583017115
+      },
+      "median_2": {
+        "auc": 0.16783865947913237,
+        "final_top1": 0.1678386594791329,
+        "oracle_seconds": 0.16038362303515896,
+        "validity": 1.0,
+        "wall_seconds": 18.16914245800581
+      },
+      "sitagliptin_mpo": {
+        "auc": 0.012707270281364608,
+        "final_top1": 0.02182301806456678,
+        "oracle_seconds": 0.6108391839079559,
+        "validity": 1.0,
+        "wall_seconds": 17.22358804702526
+      },
+      "zaleplon_mpo": {
+        "auc": 0.3051048083696155,
+        "final_top1": 0.3051048083696145,
+        "oracle_seconds": 0.4861591349472292,
+        "validity": 1.0,
+        "wall_seconds": 20.90928707103012
+      }
+    },
+    "proposal_acceptance_efficiency": 1.0,
+    "proposal_attempts": 1450,
+    "sample_efficiency_auc": 0.21219079312412345,
+    "val_score": 0.214383479565531,
+    "validity": 1.0,
+    "wall_seconds": 108.40316163998796
+  },
+  "node_sha": "a9f0d4350ba782346945fa4b3125a406e5c5cdc6",
+  "operator": "draft",
+  "pair": "Permutation-invariant GraphEBM + Thompson-composed reward-energy annealed Langevin graph particles",
+  "research_parent": null,
+  "resource_audit": {
+    "allocation": {
+      "acquired_at": "2026-08-28T02:10:28.620667+00:00",
+      "cpu_cores": 6,
+      "device": "cuda",
+      "enforcement": "slurm-step",
+      "gpu_count": 1,
+      "gpu_id": null,
+      "gpu_memory_mb": 46068,
+      "gpu_pool_id": "3",
+      "memory_mb": 16000,
+      "resource_id": "cuda-3",
+      "resource_index": 3,
+      "run_tag": "new_b",
+      "schema_version": 1,
+      "slot": 2
+    },
+    "compliance_only": true,
+    "device": "cuda",
+    "usage": {
+      "cpu_cores": 6,
+      "cuda_visible_devices": "0",
+      "device": "cuda",
+      "hostname": "agc07",
+      "platform": "Linux-4.18.0-553.148.1.el8_10.x86_64-x86_64-with-glibc2.28",
+      "task_workers": 1,
+      "wall_seconds": 108.40316163998796
+    }
+  },
+  "schema_version": 2,
+  "selection": {
+    "evidence": {
+      "method_novelty": 0.9571428571428571
+    },
+    "focus_anchor_node": null,
+    "focus_id": null,
+    "human_feedback_ids": [],
+    "human_intervention_ids": [],
+    "intent": {
+      "change_tags": [
+        "thompson-composed-graph-energy",
+        "fresh-noise-projected-langevin-islands",
+        "soft-graph-upper-tail-posterior"
+      ],
+      "expected_effects": [
+        {
+          "direction": "increase",
+          "metric": "val_score",
+          "minimum_effect": 0.005
+        },
+        {
+          "direction": "increase",
+          "metric": "sample_efficiency_auc",
+          "minimum_effect": 0.005
+        }
+      ],
+      "focus_id": null,
+      "hypothesis": "Preparing a compact permutation-invariant GraphEBM solely on unlabeled atom/bond tensors, then fitting a conjugate Bayesian linear head from every task-local score to prequential rank on its frozen differentiable graph embedding and composing independent Thompson reward draws into six of eight fresh-noise particle islands while keeping two islands prior-only, will let 192 particles undergo 32-step annealed Langevin refinement with stepwise bond-symmetry, valence, connectivity, and atom-count projection; selecting ten sanitized unseen terminals by sampled upper-tail utility plus Morgan log-determinant diversity will make feedback steer generation upstream without collapsing prior support, increasing terminal val_score and discovering improvements earlier.",
+      "intent_signature": "ce406f92de15300355a2a758ef17968cfd257cafb8a330946dbf2a76e32471d8",
+      "method_references": [],
+      "pair": "Permutation-invariant GraphEBM + Thompson-composed reward-energy annealed Langevin graph particles",
+      "parent_node": "",
+      "required_methods": {}
+    },
+    "phase": "regular",
+    "policy_revision": 0,
+    "policy_snapshot_hash": "a4b4e983aa63b0fb6a890af432b7b397c9a7849317246a7b11f71133d8fe5b4b",
+    "policy_version": "graph-policy-v2",
+    "reason": "autonomous portfolio novelty exploration; bound highest-novelty eligible idea (0.957143)",
+    "round": 12,
+    "selected_parent": null,
+    "shortlist": [],
+    "super_cycle": 6,
+    "ticket_id": "r0012-novel_method-1",
+    "ticket_role": "novel_method"
+  },
+  "standard": true,
+  "target_sha": null,
+  "total_oracle_evaluations": 1500,
+  "validation": {
+    "candidate_fingerprint": "4957d245a6ef75310952dd52af468c592f8c60f8c1c7e97b48d1251c001e3c80",
+    "evaluation_contract_error": null,
+    "evaluation_contract_valid": true,
+    "replica_index": 1,
+    "sample_efficiency_auc_std": 0.0,
+    "successful_replica_count": 1,
+    "trusted_execution": true,
+    "val_score_std": 0.0
+  }
+}

@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "verdict": "failure",
+  "finding": "BUGGY deterministic smoke exited 2 after only 50 fake-oracle initial calls: val_score, every final Top-1, all three diagnostics, runtime comparison, and both registered +0.01 effects are unassessable against this research root; the full changed mechanism executed in 0/5 sessions (inversion was entered in 5/5) because each crashed before its first proposal, while CUDA correctly routed to the assigned logical cuda:0 with no affecting resource breach evident.",
+  "possible_failure_causes": [
+    "load_artifact sets the frozen GRU decoder to eval mode, but DecoderInverter.invert differentiates through it; every session therefore raises ‘cudnn RNN backward can only be called in training mode’ at the first latent loss backward pass."
+  ],
+  "applicability_conditions": [
+    "The frozen-weight decoder must support latent-gradient inversion on CUDA and complete initialization before potential-aware GP and multi-anchor pCN generation can be tested.",
+    "Transfer evidence requires the repaired mechanism to execute across all five full 300-call sessions so terminal val_score, per-task Top-1 values, registered diagnostics, and time can be evaluated."
+  ]
+}

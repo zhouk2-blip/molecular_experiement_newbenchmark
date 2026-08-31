@@ -1,0 +1,254 @@
+{
+  "artifact_sha": "45bbbe4",
+  "edge_type": "research_parent",
+  "effects": {
+    "analyzer_verdict": "refuted",
+    "expected_effects": [
+      {
+        "direction": "increase",
+        "metric": "val_score",
+        "minimum_effect": 0.005
+      }
+    ],
+    "mechanism_verdict": "refuted",
+    "observed_effects": [
+      {
+        "current": 0.460090726525582,
+        "delta": -0.01042535471529904,
+        "direction": "increase",
+        "metric": "val_score",
+        "minimum_effect": 0.005,
+        "outcome": "refuted",
+        "parent": 0.470516081240881
+      }
+    ],
+    "overall_outcome": "not_improved",
+    "schema_version": 1,
+    "val_score_delta": -0.01042535471529904
+  },
+  "evaluation_status": "ok",
+  "finalized_at": "2026-08-29T02:56:31.997480+00:00",
+  "finding": "refuted — The registered increase was contradicted: val_score fell 0.470516→0.460091 (Δ−0.010425); Top-1 deltas were zaleplon +0.000015 (below ε), deco +0.002618, drd2 −0.022981, median +0.019860, and sitagliptin −0.051638 (severe), while macro AUC fell 0.416890→0.395001, duplicate/invalid rates remained zero, and time improved 206.39→200.60 s; the relay executed in 5/5 runs with 28 suggestions each but only 4–10 lineage advances, the 5+5 split held, and CUDA/resource checks passed.",
+  "hypothesis": "Because the parent discards Graph-GA parentage and collapses prefix-flow discoveries into one global rank archive, it cannot ensure or credit genetic follow-up even though prefix proposals produced interim incumbents in four objectives and every final incumbent was Graph-GA; carrying full prefix ancestry and adding a rank-only promotion queue that assigns one Graph-GA suggestion to crossover/mutation descendants of the best under-expanded prefix lineage, advances that lineage only after child-over-parent ordinal improvement, and otherwise restores the unchanged global Graph-GA path—while retaining the exact 5+5 split, decaying count pseudoflows, detached protected terminal flow, and rank-weighted replay—will convert useful early prefix exploration into sustained multi-round optimization without displacing the proven GA baseline and increase val_score.",
+  "lifecycle_status": "finalized",
+  "method_references": [
+    {
+      "kind": "paper",
+      "supports": "base method: preserves the pretrained factorized SMILES GFlowNet, rank-reweighted trajectory-balance replay, and Graph-GA crossover/mutation loop for de novo generation",
+      "title": "Genetic-guided GFlowNets for Sample Efficient Molecular Optimization",
+      "url": "https://arxiv.org/abs/2402.05961"
+    },
+    {
+      "kind": "code",
+      "supports": "base method: official implementation of the preserved Genetic GFN training and Graph-GA proposal loop",
+      "title": "hyeonahkimm/genetic_gfn",
+      "url": "https://github.com/hyeonahkimm/genetic_gfn"
+    },
+    {
+      "kind": "paper",
+      "supports": "improvement: edge- and state-based intrinsic augmented flows provide intermediate exploration signal while retaining the terminal target distribution",
+      "title": "Generative Augmented Flow Networks",
+      "url": "https://arxiv.org/abs/2210.03308"
+    },
+    {
+      "kind": "code",
+      "supports": "improvement: official molecular GAFlowNet components for intrinsic intermediate-flow learning",
+      "title": "ling-pan/GAFN",
+      "url": "https://github.com/ling-pan/GAFN"
+    }
+  ],
+  "method_tags": {
+    "acquisition_mechanism": [
+      "annealed-prefix-novelty-exploration",
+      "rank-weighted-policy-ga-allocation"
+    ],
+    "base_method": "genetic-gfn",
+    "change_tags": [
+      "rank-only-prefix-lineage-relay",
+      "ancestry-aware-graph-ga-credit",
+      "protected-global-graph-ga-baseline"
+    ],
+    "learning_mechanism": [
+      "rank-weighted-off-policy-replay",
+      "edge-state-intrinsic-flow-learning"
+    ],
+    "paradigm": "genetic-gflownet-hybrid",
+    "proposal_mechanism": "graph-ga-distilled-intrinsic-flow-generation",
+    "representation": "pretrained-smiles-rnn-molecular-graph"
+  },
+  "metrics": {
+    "accepted_attempts": 1450,
+    "budget_full_attempts": 0,
+    "duplicate_attempts": 0,
+    "duplicate_rate": 0.0,
+    "invalid_attempts": 0,
+    "method_novelty": 0.5181818181818182,
+    "oracle_seconds": 61.97460952703841,
+    "parent_improvement": -0.01042535471529904,
+    "parent_improvement_applicable": true,
+    "per_task": {
+      "deco_hop": {
+        "auc": 0.5887996461353951,
+        "final_top1": 0.6003392559369789,
+        "oracle_seconds": 56.992004172177985,
+        "validity": 1.0,
+        "wall_seconds": 84.36842048401013
+      },
+      "drd2_docking": {
+        "auc": 0.74396504079647,
+        "final_top1": 0.9415254727090884,
+        "oracle_seconds": 1.987143790582195,
+        "validity": 1.0,
+        "wall_seconds": 30.944858481176198
+      },
+      "median_2": {
+        "auc": 0.1870021591476477,
+        "final_top1": 0.19540168418367887,
+        "oracle_seconds": 0.46798766939900815,
+        "validity": 1.0,
+        "wall_seconds": 24.90585896698758
+      },
+      "sitagliptin_mpo": {
+        "auc": 0.1360066749946047,
+        "final_top1": 0.21462296501234163,
+        "oracle_seconds": 1.2344155344180763,
+        "validity": 1.0,
+        "wall_seconds": 26.506162971025333
+      },
+      "zaleplon_mpo": {
+        "auc": 0.31923369279738467,
+        "final_top1": 0.34856425478582337,
+        "oracle_seconds": 1.2930583604611456,
+        "validity": 1.0,
+        "wall_seconds": 33.644245316972956
+      }
+    },
+    "proposal_acceptance_efficiency": 1.0,
+    "proposal_attempts": 1450,
+    "sample_efficiency_auc": 0.39500144277430044,
+    "val_score": 0.460090726525582,
+    "validity": 1.0,
+    "wall_seconds": 200.60181687795557
+  },
+  "node_sha": "45bbbe4578d508841f14a12823a42b165401b578",
+  "operator": "improve",
+  "pair": "Genetic GFN graph-GA/GFlowNet optimization + decaying GAFlowNet intrinsic prefix-flow exploration for de novo SMILES generation",
+  "research_parent": "ca077102956b78334461409998cadc8b4b1d8257",
+  "resource_audit": {
+    "allocation": {
+      "acquired_at": "2026-08-29T02:42:57.995483+00:00",
+      "cpu_cores": 6,
+      "device": "cuda",
+      "enforcement": "slurm-step",
+      "gpu_count": 1,
+      "gpu_id": null,
+      "gpu_memory_mb": 46068,
+      "gpu_pool_id": "0",
+      "memory_mb": 16000,
+      "resource_id": "cuda-0",
+      "resource_index": 0,
+      "run_tag": "new_b",
+      "schema_version": 1,
+      "slot": 1
+    },
+    "compliance_only": true,
+    "device": "cuda",
+    "usage": {
+      "cpu_cores": 6,
+      "cuda_visible_devices": "0",
+      "device": "cuda",
+      "hostname": "agc08",
+      "platform": "Linux-4.18.0-553.148.1.el8_10.x86_64-x86_64-with-glibc2.28",
+      "task_workers": 1,
+      "wall_seconds": 200.60181687795557
+    }
+  },
+  "schema_version": 2,
+  "selection": {
+    "evidence": {
+      "balance_bonus": 1.0,
+      "compensation_score": 0.8411548243722642,
+      "effective_lineage_load": 0,
+      "historical_load": 0,
+      "lineage_best_val_score": 0.470516081240881,
+      "lineage_compensation_weights": {
+        "balance": 0.7,
+        "val_score": 0.3
+      },
+      "lineage_min_val_score": 0.35,
+      "maximum_eligible_lineage_load": 24,
+      "provisional_active_round_reservations": 0,
+      "selected_candidate_sha": "ca077102956b78334461409998cadc8b4b1d8257",
+      "selected_fingerprint": "490dfa77f6914af13eda505a8188aef0480232b69dbf901049ab01346fba97af",
+      "selected_lineage_root": "ca077102956b78334461409998cadc8b4b1d8257",
+      "selector": "lineage_compensation"
+    },
+    "focus_anchor_node": null,
+    "focus_id": null,
+    "human_feedback_ids": [],
+    "human_intervention_ids": [],
+    "intent": {
+      "change_tags": [
+        "rank-only-prefix-lineage-relay",
+        "ancestry-aware-graph-ga-credit",
+        "protected-global-graph-ga-baseline"
+      ],
+      "expected_effects": [
+        {
+          "direction": "increase",
+          "metric": "val_score",
+          "minimum_effect": 0.005
+        }
+      ],
+      "focus_id": null,
+      "hypothesis": "Because the parent discards Graph-GA parentage and collapses prefix-flow discoveries into one global rank archive, it cannot ensure or credit genetic follow-up even though prefix proposals produced interim incumbents in four objectives and every final incumbent was Graph-GA; carrying full prefix ancestry and adding a rank-only promotion queue that assigns one Graph-GA suggestion to crossover/mutation descendants of the best under-expanded prefix lineage, advances that lineage only after child-over-parent ordinal improvement, and otherwise restores the unchanged global Graph-GA path—while retaining the exact 5+5 split, decaying count pseudoflows, detached protected terminal flow, and rank-weighted replay—will convert useful early prefix exploration into sustained multi-round optimization without displacing the proven GA baseline and increase val_score.",
+      "intent_signature": "0030b9d4be148082f572a2ab34a44142d47fc1edbcc81d5a8a420126f9bf7305",
+      "method_references": [],
+      "pair": "Genetic GFN graph-GA/GFlowNet optimization + decaying GAFlowNet intrinsic prefix-flow exploration for de novo SMILES generation",
+      "parent_node": "ca077102956b78334461409998cadc8b4b1d8257",
+      "required_methods": {}
+    },
+    "phase": "regular",
+    "policy_revision": 2,
+    "policy_snapshot_hash": "bbcfa60572790b7a6af0f6a2f4cb3bbc0770252e7cccf7d7e72f6330a4333385",
+    "policy_version": "graph-policy-v2",
+    "reason": "quality-gated lineage compensation: 0.7 * low-load balance bonus + 0.3 * lineage-best val_score",
+    "round": 19,
+    "selected_parent": "ca077102956b78334461409998cadc8b4b1d8257",
+    "shortlist": [
+      {
+        "balance_bonus": 1.0,
+        "compensation_score": 0.8411548243722642,
+        "effective_lineage_load": 0,
+        "fingerprint": "490dfa77f6914af13eda505a8188aef0480232b69dbf901049ab01346fba97af",
+        "historical_load": 0,
+        "lineage_best_val_score": 0.470516081240881,
+        "lineage_root": "ca077102956b78334461409998cadc8b4b1d8257",
+        "maximum_eligible_lineage_load": 24,
+        "node_sha": "ca077102956b78334461409998cadc8b4b1d8257",
+        "pair": "Genetic GFN graph-GA/GFlowNet optimization + decaying GAFlowNet intrinsic prefix-flow exploration for de novo SMILES generation",
+        "provisional_active_round_reservations": 0,
+        "sample_efficiency_auc": 0.4168896783890926,
+        "val_score": 0.470516081240881,
+        "val_score_std": 0.0,
+        "validation_count": 1
+      }
+    ],
+    "super_cycle": 10,
+    "ticket_id": "r0019-lineage_compensation-1",
+    "ticket_role": "lineage_compensation"
+  },
+  "standard": true,
+  "target_sha": null,
+  "total_oracle_evaluations": 1500,
+  "validation": {
+    "candidate_fingerprint": "36a0df8be3db073e350b174d6c6633b76c3d332de34d9d52379d7b7ff2d32b18",
+    "evaluation_contract_error": null,
+    "evaluation_contract_valid": true,
+    "replica_index": 1,
+    "sample_efficiency_auc_std": 0.0,
+    "successful_replica_count": 1,
+    "trusted_execution": true,
+    "val_score_std": 0.0
+  }
+}

@@ -1,0 +1,271 @@
+{
+  "artifact_sha": "2554102",
+  "edge_type": "research_parent",
+  "effects": {
+    "analyzer_verdict": "confirmed",
+    "expected_effects": [
+      {
+        "direction": "increase",
+        "metric": "val_score",
+        "minimum_effect": 0.01
+      },
+      {
+        "direction": "increase",
+        "metric": "sample_efficiency_auc",
+        "minimum_effect": 0.005
+      }
+    ],
+    "mechanism_verdict": "supported",
+    "observed_effects": [
+      {
+        "current": 0.500728905375734,
+        "delta": 0.017942073002395975,
+        "direction": "increase",
+        "metric": "val_score",
+        "minimum_effect": 0.01,
+        "outcome": "supported",
+        "parent": 0.482786832373338
+      },
+      {
+        "current": 0.41987142638716124,
+        "delta": 0.05754904912413383,
+        "direction": "increase",
+        "metric": "sample_efficiency_auc",
+        "minimum_effect": 0.005,
+        "outcome": "supported",
+        "parent": 0.3623223772630274
+      }
+    ],
+    "overall_outcome": "improved",
+    "schema_version": 1,
+    "val_score_delta": 0.017942073002395975
+  },
+  "evaluation_status": "ok",
+  "finalized_at": "2026-08-27T13:47:39.483221+00:00",
+  "finding": "confirmed — The three-view attachment-typed prior drove whole-fragment repair in 5/5 runs and all 145 batches—each emitted five direct-diffusion and five Graph-GA-repair molecules, followed by six replay steps, without fallback—and raised val_score from 0.482786832373338 to 0.500728905375734 (+0.017942073002396, exceeding the registered +0.01) and macro AUC from 0.3623223772630274 to 0.41987142638716124 (+0.05754904912413383, exceeding +0.005); Top-1 changed by +0.053076 on zaleplon, -0.026439 on deco (the sole material regression), +0.000004 on DRD2, +0.011975 on median, and +0.051093 on sitagliptin, evaluator duplicate/invalid rates remained zero while locally filtered duplicates/invalids fell from 3,603/1,275 to 1,089/0, wall time rose from 191.41 to 227.97 seconds, and CUDA routed correctly to logical cuda:0 without an affecting resource breach.",
+  "hypothesis": "Because the parent diffuses individual SMILES tokens inside fixed fragments without representing attachment-compatible fragments as the generative unit, rank replay becomes largely exact-string reconstruction and repair produces syntactic copies or broken chemistry—consistent with 3,603 local duplicates, 1,275 invalid decodes, and weak median_2/sitagliptin results; replacing content-token states with an attachment-typed fragment-graph vocabulary and masked whole-fragment diffusion trained across randomized BRICS decompositions, while retaining Graph-GA seeds and rank-weighted replay, will make normal-path repairs de novo port-compatible motif substitutions rather than character perturbations, open broader chemically coherent neighborhoods around elites, and increase val_score.",
+  "lifecycle_status": "finalized",
+  "method_references": [
+    {
+      "kind": "paper",
+      "supports": "base method: de novo SAFE masked diffusion with molecular-context guidance and fragment remasking as the defining molecular proposal mechanism",
+      "title": "GenMol: A Drug Discovery Generalist with Discrete Diffusion",
+      "url": "https://proceedings.mlr.press/v267/lee25o.html"
+    },
+    {
+      "kind": "code",
+      "supports": "base method: official implementation of SAFE diffusion training, fragment-constrained generation, and goal-directed fragment remasking",
+      "title": "GenMol",
+      "url": "https://github.com/NVIDIA-BioNeMo/genmol"
+    },
+    {
+      "kind": "paper",
+      "supports": "improvement: alternating graph crossover and mutation with a learned generative policy, followed by rank-based off-policy replay that distills genetically discovered molecules",
+      "title": "Genetic-guided GFlowNets for Sample Efficient Molecular Optimization",
+      "url": "https://arxiv.org/abs/2402.05961"
+    },
+    {
+      "kind": "code",
+      "supports": "improvement: official implementation of graph-genetic offspring generation, rank-based replay, and coordination between genetic search and a molecular generative policy",
+      "title": "genetic_gfn",
+      "url": "https://github.com/hyeonahkimm/genetic_gfn"
+    }
+  ],
+  "method_tags": {
+    "acquisition_mechanism": [
+      "quantile-parent-selection",
+      "dual-generator-batch-allocation"
+    ],
+    "base_method": "genmol",
+    "change_tags": [
+      "attachment-typed-whole-fragment-diffusion",
+      "multiview-brics-fragment-graph-representation"
+    ],
+    "learning_mechanism": [
+      "rank-weighted-denoising-replay",
+      "ga-to-diffusion-distillation"
+    ],
+    "paradigm": "genetic-diffusion-hybrid",
+    "proposal_mechanism": "graph-ga-seeded-fragment-remasking",
+    "representation": "safe-fragment-sequences"
+  },
+  "metrics": {
+    "accepted_attempts": 1450,
+    "budget_full_attempts": 0,
+    "duplicate_attempts": 0,
+    "duplicate_rate": 0.0,
+    "invalid_attempts": 0,
+    "method_novelty": 0.4636363636363636,
+    "oracle_seconds": 8.928269075113349,
+    "parent_improvement": 0.017942073002395975,
+    "parent_improvement_applicable": true,
+    "per_task": {
+      "deco_hop": {
+        "auc": 0.5858651844681381,
+        "final_top1": 0.5976155371396614,
+        "oracle_seconds": 6.465040622919332,
+        "validity": 1.0,
+        "wall_seconds": 50.718757085036486
+      },
+      "drd2_docking": {
+        "auc": 0.6937884310849808,
+        "final_top1": 0.9999998855425986,
+        "oracle_seconds": 1.0266186041408218,
+        "validity": 1.0,
+        "wall_seconds": 44.14073802798521
+      },
+      "median_2": {
+        "auc": 0.2060925712901986,
+        "final_top1": 0.21430090054520579,
+        "oracle_seconds": 0.19376412412384525,
+        "validity": 1.0,
+        "wall_seconds": 43.478183891042136
+      },
+      "sitagliptin_mpo": {
+        "auc": 0.23945910360556993,
+        "final_top1": 0.28261929123995105,
+        "oracle_seconds": 0.6619736170396209,
+        "validity": 1.0,
+        "wall_seconds": 40.54083554400131
+      },
+      "zaleplon_mpo": {
+        "auc": 0.37415184148691877,
+        "final_top1": 0.40910891241125485,
+        "oracle_seconds": 0.5808721068897285,
+        "validity": 1.0,
+        "wall_seconds": 48.75264393299585
+      }
+    },
+    "proposal_acceptance_efficiency": 1.0,
+    "proposal_attempts": 1450,
+    "sample_efficiency_auc": 0.41987142638716124,
+    "val_score": 0.500728905375734,
+    "validity": 1.0,
+    "wall_seconds": 227.97068801498972
+  },
+  "node_sha": "25541025123e5c4a96f353ce5eb50f148bc63e5e",
+  "operator": "improve",
+  "pair": "GenMol masked discrete-diffusion optimization + Graph-GA offspring injection, GenMol fragment repair, and rank-weighted denoising replay",
+  "research_parent": "9304ba1cc13e4f8e712b176925e0ca83cfab4e3a",
+  "resource_audit": {
+    "allocation": {
+      "acquired_at": "2026-08-27T13:11:23.545156+00:00",
+      "cpu_cores": 6,
+      "device": "cuda",
+      "enforcement": "slurm-step",
+      "gpu_count": 1,
+      "gpu_id": null,
+      "gpu_memory_mb": 46068,
+      "gpu_pool_id": "3",
+      "memory_mb": 16000,
+      "resource_id": "cuda-3",
+      "resource_index": 3,
+      "run_tag": "new_b",
+      "schema_version": 1,
+      "slot": 3
+    },
+    "compliance_only": true,
+    "device": "cuda",
+    "usage": {
+      "cpu_cores": 6,
+      "cuda_visible_devices": "0",
+      "device": "cuda",
+      "hostname": "agc07",
+      "platform": "Linux-4.18.0-553.148.1.el8_10.x86_64-x86_64-with-glibc2.28",
+      "task_workers": 1,
+      "wall_seconds": 227.97068801498972
+    }
+  },
+  "schema_version": 2,
+  "selection": {
+    "evidence": {
+      "balance_bonus": 0.8333333333333334,
+      "compensation_score": 0.7281693830453347,
+      "effective_lineage_load": 1,
+      "historical_load": 0,
+      "lineage_best_val_score": 0.482786832373338,
+      "lineage_compensation_weights": {
+        "balance": 0.7,
+        "val_score": 0.3
+      },
+      "lineage_min_val_score": 0.35,
+      "maximum_eligible_lineage_load": 5,
+      "provisional_active_round_reservations": 1,
+      "selected_candidate_sha": "9304ba1cc13e4f8e712b176925e0ca83cfab4e3a",
+      "selected_fingerprint": "1ac15091e7a1a20558af58dcea6849f87fcea5f5e1418b0c97a4d1ced1dd2a2b",
+      "selected_lineage_root": "9304ba1cc13e4f8e712b176925e0ca83cfab4e3a",
+      "selector": "lineage_compensation"
+    },
+    "focus_anchor_node": null,
+    "focus_id": null,
+    "human_feedback_ids": [],
+    "human_intervention_ids": [],
+    "intent": {
+      "change_tags": [
+        "attachment-typed-whole-fragment-diffusion",
+        "multiview-brics-fragment-graph-representation"
+      ],
+      "expected_effects": [
+        {
+          "direction": "increase",
+          "metric": "val_score",
+          "minimum_effect": 0.01
+        },
+        {
+          "direction": "increase",
+          "metric": "sample_efficiency_auc",
+          "minimum_effect": 0.005
+        }
+      ],
+      "focus_id": null,
+      "hypothesis": "Because the parent diffuses individual SMILES tokens inside fixed fragments without representing attachment-compatible fragments as the generative unit, rank replay becomes largely exact-string reconstruction and repair produces syntactic copies or broken chemistry—consistent with 3,603 local duplicates, 1,275 invalid decodes, and weak median_2/sitagliptin results; replacing content-token states with an attachment-typed fragment-graph vocabulary and masked whole-fragment diffusion trained across randomized BRICS decompositions, while retaining Graph-GA seeds and rank-weighted replay, will make normal-path repairs de novo port-compatible motif substitutions rather than character perturbations, open broader chemically coherent neighborhoods around elites, and increase val_score.",
+      "intent_signature": "41483f1606644f8d3631662c40f2100a88580b6860af0c04d9d91e864368c174",
+      "method_references": [],
+      "pair": "GenMol masked discrete-diffusion optimization + Graph-GA offspring injection, GenMol fragment repair, and rank-weighted denoising replay",
+      "parent_node": "9304ba1cc13e4f8e712b176925e0ca83cfab4e3a",
+      "required_methods": {}
+    },
+    "phase": "regular",
+    "policy_revision": 0,
+    "policy_snapshot_hash": "76f8e1e1ebc8db1f8d0bdaf8f8803ea2c8a97691397bda2136fac8ad0565ccc8",
+    "policy_version": "graph-policy-v2",
+    "reason": "quality-gated lineage compensation: 0.7 * low-load balance bonus + 0.3 * lineage-best val_score",
+    "round": 5,
+    "selected_parent": "9304ba1cc13e4f8e712b176925e0ca83cfab4e3a",
+    "shortlist": [
+      {
+        "balance_bonus": 0.8333333333333334,
+        "compensation_score": 0.7281693830453347,
+        "effective_lineage_load": 1,
+        "fingerprint": "1ac15091e7a1a20558af58dcea6849f87fcea5f5e1418b0c97a4d1ced1dd2a2b",
+        "historical_load": 0,
+        "lineage_best_val_score": 0.482786832373338,
+        "lineage_root": "9304ba1cc13e4f8e712b176925e0ca83cfab4e3a",
+        "maximum_eligible_lineage_load": 5,
+        "node_sha": "9304ba1cc13e4f8e712b176925e0ca83cfab4e3a",
+        "pair": "GenMol masked discrete-diffusion optimization + Graph-GA offspring injection, GenMol fragment repair, and rank-weighted denoising replay",
+        "provisional_active_round_reservations": 1,
+        "sample_efficiency_auc": 0.3623223772630274,
+        "val_score": 0.482786832373338,
+        "val_score_std": 0.0,
+        "validation_count": 1
+      }
+    ],
+    "super_cycle": 3,
+    "ticket_id": "r0005-lineage_compensation-1",
+    "ticket_role": "lineage_compensation"
+  },
+  "standard": true,
+  "target_sha": null,
+  "total_oracle_evaluations": 1500,
+  "validation": {
+    "candidate_fingerprint": "db6bd76b1a2a67a6fba35dff71e0c67d4b8cb5d502c86721e88e09e2535f3dee",
+    "evaluation_contract_error": null,
+    "evaluation_contract_valid": true,
+    "replica_index": 1,
+    "sample_efficiency_auc_std": 0.0,
+    "successful_replica_count": 1,
+    "trusted_execution": true,
+    "val_score_std": 0.0
+  }
+}

@@ -1,0 +1,17 @@
+{
+  "schema_version": 1,
+  "verdict": "refuted",
+  "finding": "Against parent 4ff30cfc9fa80d819d94400424e796528caf4573, the origin-routed four-island ecology lowered val_score by 0.052634 to 0.517445, missing the registered +0.015 effect despite improving four terminal objectives: Top-1 deltas were +0.044322 Zaleplon, +0.014796 Deco, +0.014631 DRD2, +0.004922 Median, and -0.341843 Sitagliptin. Mean AUC rose 0.063223 to 0.467334, driven largely by a +0.350560 DRD2 AUC delta, and all 1500 calls were valid and unique. Routing was mechanically exact with zero mismatches and clean selector/cardinality invariants, but specialist selection was highly uneven and usually label-starved: specialist totals were 56 Zaleplon calls, 10 Deco, 37 DRD2, 46 Median, and only 20 Sitagliptin, while the control still missed the historically solved basin. The child rebuilt a different 16000-step artifact and every trajectory diverged from the parent at evaluation 11, so neither the four gains nor the Sitagliptin collapse isolate ecology-only effects.",
+  "possible_failure_causes": [
+    "Origin-only oracle credit created a winner-take-all ecology rather than four well-informed niches: on Deco the three specialists received only 4, 4, and 2 labels, while on Zaleplon one specialist received 50 and the other two only 3 each, so early selector luck determined which generators could learn.",
+    "The global control selector pooled proposals but did not reserve the control-selected ten; even the 20 specialist calls admitted on Sitagliptin displaced control opportunities without finding the rare upper basin, while control itself followed a different rebuilt prior.",
+    "Source-keyed preparation trained 16000 rather than the parent's 15800 steps and produced a different artifact; all five trajectories diverged at evaluation 11, so the supposed reliable control was not a matched historical control and could not preserve the evaluation-272 Sitagliptin route.",
+    "The aggregate efficiency gain was landscape-concentrated: the +0.350560 DRD2 AUC delta dominated the mean while Sitagliptin lost 0.109305 AUC and 0.341843 terminal Top-1, reproducing the campaign's consistency failure despite four positive terminal deltas."
+  ],
+  "applicability_conditions": [
+    "Persistent specialist populations need a minimum evidence floor, shared low-weight real labels, or large surrogate pseudo-label streams before origin-only credit can support stable specialization; otherwise most islands remain close to their initial ten labels.",
+    "A reliability-oriented ecology should reserve the full control-selected batch or a protected control quota before specialists compete for remaining calls, particularly on objectives with rare late breakthroughs.",
+    "Claims that an ecology preserves a parent require a byte-identical prepared artifact or a matched single-population control on the child's artifact; source ancestry and a control role do not make trajectories comparable after preparation drift.",
+    "Evaluation should retain the unweighted per-objective terminal criterion rather than accepting mean-AUC gains driven by one docking landscape when an already solved objective collapses."
+  ]
+}

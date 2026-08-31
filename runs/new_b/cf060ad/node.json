@@ -1,0 +1,234 @@
+{
+  "artifact_sha": "cf060ad",
+  "edge_type": "research_root",
+  "effects": {
+    "analyzer_verdict": "inconclusive",
+    "expected_effects": [
+      {
+        "direction": "increase",
+        "metric": "val_score",
+        "minimum_effect": 0.01
+      },
+      {
+        "direction": "increase",
+        "metric": "sample_efficiency_auc",
+        "minimum_effect": 0.005
+      }
+    ],
+    "mechanism_verdict": "inconclusive",
+    "observed_effects": [
+      {
+        "current": 0.371724144713812,
+        "delta": null,
+        "direction": "increase",
+        "metric": "val_score",
+        "minimum_effect": 0.01,
+        "outcome": "inconclusive",
+        "parent": null
+      },
+      {
+        "current": 0.28046488798982705,
+        "delta": null,
+        "direction": "increase",
+        "metric": "sample_efficiency_auc",
+        "minimum_effect": 0.005,
+        "outcome": "inconclusive",
+        "parent": null
+      }
+    ],
+    "overall_outcome": "no_parent_baseline",
+    "schema_version": 1,
+    "val_score_delta": null
+  },
+  "evaluation_status": "ok",
+  "finalized_at": "2026-08-29T14:31:08.711199+00:00",
+  "finding": "inconclusive — This valid parentless root has no matched parent or static-schedule control, so neither the registered +0.01 val_score nor +0.005 sample-efficiency-AUC effect, nor any task-level delta, is identifiable; the discounted Thompson scheduler, 0.15 floor, and round-robin protection were materially active in all 145 batches across 5/5 runs, assigning operator credit to all 1,450 children and forcing every arm 20-25 times, while yielding val_score 0.371724144713812, final Top-1 0.412376502629549/0.604304548101869/0.440239385320637/0.175482377156140/0.226217910360865 for zaleplon/deco/DRD2/median_2/sitagliptin, macro AUC 0.280464887989827, zero duplicate and invalid rates, and 118.823188924929 seconds; logical cuda:0 routing and profile checks passed without an affecting resource breach, although the NumPy/RDKit optimizer itself is CPU-bound.",
+  "hypothesis": "Maintaining a greedy 64-member Mol-GA population with top-half quantile parent sampling, generating every 10-molecule batch from separate ring/non-ring crossover, atom, bond, insertion, deletion, and fragment-mutation arms, and after each scored batch discounting every arm’s Beta sufficient statistics by 0.9 before adding fractional success/failure from each child’s clipped positive percentile-rank gain over its best parent when inserted into the pre-update population, while assigning one lane by deterministic round-robin and sampling the other nine from Thompson probabilities mixed with a 0.15 uniform floor, will track changing productive edit regimes without eliminating rare chemistry and increase val_score by at least 0.01.",
+  "lifecycle_status": "finalized",
+  "method_references": [
+    {
+      "kind": "paper",
+      "supports": "base method: preserve Mol GA quantile parent selection, small-offspring updates, and molecular-graph crossover/mutation",
+      "title": "Genetic algorithms are strong baselines for molecule generation",
+      "url": "https://arxiv.org/abs/2310.09267"
+    },
+    {
+      "kind": "code",
+      "supports": "base method: preserve the official modular de novo Mol GA operator interface and batch loop",
+      "title": "mol-ga",
+      "url": "https://pypi.org/project/mol-ga/"
+    },
+    {
+      "kind": "paper",
+      "supports": "improvement: transfer discounted nonstationary Thompson posteriors that select reproduction operators from their observed offspring performance",
+      "title": "Adaptive Operator Selection Based on Dynamic Thompson Sampling for MOEA/D",
+      "url": "https://arxiv.org/abs/2004.10874"
+    }
+  ],
+  "method_tags": {
+    "acquisition_mechanism": [
+      "quantile-parent-selection",
+      "protected-operator-exploration"
+    ],
+    "base_method": "mol-ga",
+    "change_tags": [
+      "nonstationary-operator-bandit",
+      "rank-improvement-credit",
+      "minimum-probability-operator-protection"
+    ],
+    "learning_mechanism": [
+      "discounted-dynamic-thompson-sampling",
+      "offspring-operator-credit"
+    ],
+    "paradigm": "genetic-algorithm",
+    "proposal_mechanism": "bandit-scheduled-graph-crossover-mutation",
+    "representation": "molecular-graph"
+  },
+  "metrics": {
+    "accepted_attempts": 1450,
+    "budget_full_attempts": 0,
+    "duplicate_attempts": 0,
+    "duplicate_rate": 0.0,
+    "invalid_attempts": 0,
+    "method_novelty": 0.8933333333333333,
+    "oracle_seconds": 99.51139235822484,
+    "parent_improvement": 0.0,
+    "parent_improvement_applicable": false,
+    "per_task": {
+      "deco_hop": {
+        "auc": 0.592052550275917,
+        "final_top1": 0.604304548101869,
+        "oracle_seconds": 94.75262195756659,
+        "validity": 1.0,
+        "wall_seconds": 98.64483692799695
+      },
+      "drd2_docking": {
+        "auc": 0.12474792643717708,
+        "final_top1": 0.44023938532063744,
+        "oracle_seconds": 1.8288327630143613,
+        "validity": 1.0,
+        "wall_seconds": 5.807564571965486
+      },
+      "median_2": {
+        "auc": 0.1715676627579176,
+        "final_top1": 0.17548237715614004,
+        "oracle_seconds": 0.44599485606886446,
+        "validity": 1.0,
+        "wall_seconds": 3.326705259969458
+      },
+      "sitagliptin_mpo": {
+        "auc": 0.13111509727136242,
+        "final_top1": 0.22621791036086525,
+        "oracle_seconds": 1.3238979172892869,
+        "validity": 1.0,
+        "wall_seconds": 3.756145055172965
+      },
+      "zaleplon_mpo": {
+        "auc": 0.3828412032067612,
+        "final_top1": 0.41237650262954906,
+        "oracle_seconds": 1.1600448642857373,
+        "validity": 1.0,
+        "wall_seconds": 7.096085081109777
+      }
+    },
+    "proposal_acceptance_efficiency": 1.0,
+    "proposal_attempts": 1450,
+    "sample_efficiency_auc": 0.28046488798982705,
+    "val_score": 0.371724144713812,
+    "validity": 1.0,
+    "wall_seconds": 118.82318892492913
+  },
+  "node_sha": "cf060ad7638cad020b31abd59f0c65e450993691",
+  "operator": "draft",
+  "pair": "Mol GA genetic optimization + discounted dynamic-Thompson scheduling of chemically distinct graph crossover and mutation operators",
+  "research_parent": null,
+  "resource_audit": {
+    "allocation": {
+      "acquired_at": "2026-08-29T14:22:11.441826+00:00",
+      "cpu_cores": 6,
+      "device": "cuda",
+      "enforcement": "slurm-step",
+      "gpu_count": 1,
+      "gpu_id": null,
+      "gpu_memory_mb": 46068,
+      "gpu_pool_id": "3",
+      "memory_mb": 16000,
+      "resource_id": "cuda-3",
+      "resource_index": 3,
+      "run_tag": "new_b",
+      "schema_version": 1,
+      "slot": 0
+    },
+    "compliance_only": true,
+    "device": "cuda",
+    "usage": {
+      "cpu_cores": 6,
+      "cuda_visible_devices": "0",
+      "device": "cuda",
+      "hostname": "agc08",
+      "platform": "Linux-4.18.0-553.148.1.el8_10.x86_64-x86_64-with-glibc2.28",
+      "task_workers": 1,
+      "wall_seconds": 118.82318892492913
+    }
+  },
+  "schema_version": 2,
+  "selection": {
+    "evidence": {
+      "method_novelty": 0.8933333333333333
+    },
+    "focus_anchor_node": null,
+    "focus_id": null,
+    "human_feedback_ids": [],
+    "human_intervention_ids": [],
+    "intent": {
+      "change_tags": [
+        "nonstationary-operator-bandit",
+        "rank-improvement-credit",
+        "minimum-probability-operator-protection"
+      ],
+      "expected_effects": [
+        {
+          "direction": "increase",
+          "metric": "val_score",
+          "minimum_effect": 0.01
+        },
+        {
+          "direction": "increase",
+          "metric": "sample_efficiency_auc",
+          "minimum_effect": 0.005
+        }
+      ],
+      "focus_id": null,
+      "hypothesis": "Maintaining a greedy 64-member Mol-GA population with top-half quantile parent sampling, generating every 10-molecule batch from separate ring/non-ring crossover, atom, bond, insertion, deletion, and fragment-mutation arms, and after each scored batch discounting every arm’s Beta sufficient statistics by 0.9 before adding fractional success/failure from each child’s clipped positive percentile-rank gain over its best parent when inserted into the pre-update population, while assigning one lane by deterministic round-robin and sampling the other nine from Thompson probabilities mixed with a 0.15 uniform floor, will track changing productive edit regimes without eliminating rare chemistry and increase val_score by at least 0.01.",
+      "intent_signature": "6cf8bed37d8040cc78e3b2a376ea0678d70b9abcdb42b27bff20e5d2221f482a",
+      "method_references": [],
+      "pair": "Mol GA genetic optimization + discounted dynamic-Thompson scheduling of chemically distinct graph crossover and mutation operators",
+      "parent_node": "",
+      "required_methods": {}
+    },
+    "phase": "regular",
+    "policy_revision": 2,
+    "policy_snapshot_hash": "11b46b402774e2f13d5acc29142844f0889108c76009e137bde2cacd54536103",
+    "policy_version": "graph-policy-v2",
+    "reason": "autonomous portfolio novelty exploration; bound highest-novelty eligible idea (0.893333)",
+    "round": 25,
+    "selected_parent": null,
+    "shortlist": [],
+    "super_cycle": 13,
+    "ticket_id": "r0025-novel_method-1",
+    "ticket_role": "novel_method"
+  },
+  "standard": true,
+  "target_sha": null,
+  "total_oracle_evaluations": 1500,
+  "validation": {
+    "candidate_fingerprint": "49f61998c48fbb11d6578116d1661146eacf10c0d78a84c4cb68cbaa6f3b5a6a",
+    "evaluation_contract_error": null,
+    "evaluation_contract_valid": true,
+    "replica_index": 1,
+    "sample_efficiency_auc_std": 0.0,
+    "successful_replica_count": 1,
+    "trusted_execution": true,
+    "val_score_std": 0.0
+  }
+}

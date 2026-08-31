@@ -1,0 +1,14 @@
+{
+  "schema_version": 1,
+  "verdict": "refuted",
+  "finding": "The replay coreset executed in 5/5 runs and all 145 fine-tunes, with active >48-item stratified down-selection in 105, but val_score fell from 0.57007935480589 to 0.557988116005374 (-0.012091238800515991), missing the registered +0.005 effect. Final Top-1 changed by zaleplon_mpo +0.10533516726027764, deco_hop -0.002243677733353655, drd2_docking +0.02622602839316268, median_2 +0.0011343439823384982, and sitagliptin_mpo -0.1909080559050063, a severe regression that outweighed three gains. Macro sample_efficiency_auc rose from 0.40411126327371727 to 0.4874165272979233, duplicate_rate and invalid_rate remained zero, and wall time fell from 912.5136103208642 to 754.7849537860602 seconds, but those diagnostics do not substitute for val_score; CUDA routed correctly to logical cuda:0 and all fixed-profile checks passed. Evidence: .worktrees/slot-1/runs/staging/summary.json and runs/new_b/4ff30cf/summary.json.",
+  "possible_failure_causes": [
+    "The hard scaffold-first allocation appears to over-diversify replay on the gated sitagliptin landscape: from batch 17 onward its 48 replay slots held 48 scaffolds with largest-scaffold count 1, despite a terminal positive pool of 150, so global-best protection retained one molecule but not repeated analog evidence around its productive scaffold. Evidence: .worktrees/slot-1/runs/staging/logs/sitagliptin_mpo.log and .worktrees/slot-1/optimize.py.",
+    "The coreset improved sitagliptin early search but not late exploitation: it reached 0.4043589290420172 by evaluation 169 and plateaued at 0.42276757924732844 by evaluation 226, whereas the parent continued through late records at evaluations 233–272 to 0.6136756351523347. Evidence: .worktrees/slot-1/runs/staging/trajectories/sitagliptin_mpo.jsonl and runs/new_b/4ff30cf/trajectories/sitagliptin_mpo.jsonl."
+  ],
+  "applicability_conditions": [
+    "Objectives whose useful signal is distributed across many distinct chemotypes and does not require repeated within-scaffold reinforcement; the zaleplon and drd2 terminal gains and their large AUC gains are consistent with this regime.",
+    "Early-search or sample-efficiency settings where broad scaffold coverage is itself valuable and a lower terminal Top-1 on a narrow gated landscape is not the objective.",
+    "A replay design with enough capacity after chemotype protection to retain multiple high-advantage representatives from record-producing scaffolds may preserve the observed breadth without discarding the local evidence needed for late exploitation."
+  ]
+}

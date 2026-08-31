@@ -1,0 +1,240 @@
+{
+  "artifact_sha": "2fbc336",
+  "edge_type": "repair_of",
+  "effects": {
+    "analyzer_verdict": "inconclusive",
+    "expected_effects": [
+      {
+        "direction": "increase",
+        "metric": "val_score",
+        "minimum_effect": 0.005
+      },
+      {
+        "direction": "increase",
+        "metric": "sample_efficiency_auc",
+        "minimum_effect": 0.005
+      }
+    ],
+    "mechanism_verdict": "refuted",
+    "observed_effects": [
+      {
+        "current": 0.302303768701206,
+        "delta": null,
+        "direction": "increase",
+        "metric": "val_score",
+        "minimum_effect": 0.005,
+        "outcome": "inconclusive",
+        "parent": null
+      },
+      {
+        "current": 0.27261673883976634,
+        "delta": -0.12139808427499676,
+        "direction": "increase",
+        "metric": "sample_efficiency_auc",
+        "minimum_effect": 0.005,
+        "outcome": "refuted",
+        "parent": 0.3940148231147631
+      }
+    ],
+    "overall_outcome": "no_parent_baseline",
+    "schema_version": 1,
+    "val_score_delta": null
+  },
+  "evaluation_status": "ok",
+  "finalized_at": "2026-08-27T07:27:01.672716+00:00",
+  "finding": "inconclusive — The debug repair was operationally successful, converting the BUGGY 1,230-call parent into a valid 1,500-call evaluation in which the repaired six-GP likelihood-weighted pCN path executed through all 29 post-initial batches in 5/5 sessions; it achieved val_score 0.302303768701206, macro AUC 0.2726167388397663, zero duplicate and invalid rates, and Top-1s of 0.49065338146265813 versus 0.4629100498862757 on zaleplon_mpo, 0.5878267973856209 versus 0.6142417751414291 on deco_hop, 0.028858621544547117 with no valid parent final on drd2_docking, 0.22651159226752812 versus 0.21256951065968382 on median_2, and 0.17766845084567776 with no valid parent final on sitagliptin_mpo; thus the deco_hop regression is explicit, while neither registered +0.005 suite effect can be judged because the parent has no val_score or macro AUC. The complete repair took 2261.4237450429937 seconds versus 7106.004497947986 seconds for the incomplete parent, routed CUDA correctly to logical cuda:0 under the fixed one-GPU profile, and shows no affecting resource-limit breach.",
+  "hypothesis": "Bounding generation to 40 heavy atoms and memoizing unchanged six-GP pCN scores prevents timeout, while matching accepted records by submitted SMILES prevents canonicalization-drift crashes.",
+  "lifecycle_status": "finalized",
+  "method_references": [
+    {
+      "kind": "paper",
+      "supports": "base method: decoupled generative prior and structure-space Gaussian process combined by a Bayesian update, with pCN MCMC producing de novo proposals",
+      "title": "Return of the Latent Space COWBOYS: Re-thinking the use of VAEs for Bayesian Optimisation of Structured Spaces",
+      "url": "https://proceedings.mlr.press/v267/moss25a.html"
+    },
+    {
+      "kind": "code",
+      "supports": "base method: official COWBOYS implementation of the structured-space GP and pCN proposal loop",
+      "title": "henrymoss/ROTLSC",
+      "url": "https://github.com/henrymoss/ROTLSC"
+    },
+    {
+      "kind": "paper",
+      "supports": "improvement: six molecular-fingerprint Tanimoto GPs with online predictive-likelihood updates of model-selection probabilities",
+      "title": "MolLIBRA: Genetic Molecular Optimization with Multi-Fingerprint Surrogates and Text-Molecule Aligned Critic",
+      "url": "https://arxiv.org/html/2602.07002v1"
+    }
+  ],
+  "method_tags": {
+    "acquisition_mechanism": [
+      "likelihood-weighted-pi"
+    ],
+    "base_method": "cowboys",
+    "change_tags": [
+      "six-fingerprint-ensemble",
+      "predictive-likelihood-weighting"
+    ],
+    "learning_mechanism": [
+      "structure-space-gp-ensemble",
+      "online-model-weighting"
+    ],
+    "paradigm": "latent-bo",
+    "proposal_mechanism": "gp-conditioned-pcn-mcmc",
+    "representation": "selfies-vae-multi-fingerprint"
+  },
+  "metrics": {
+    "accepted_attempts": 1450,
+    "budget_full_attempts": 0,
+    "duplicate_attempts": 0,
+    "duplicate_rate": 0.0,
+    "invalid_attempts": 0,
+    "method_novelty": 0.30000000000000004,
+    "oracle_seconds": 13.318236279243138,
+    "parent_improvement": 0.0,
+    "parent_improvement_applicable": false,
+    "per_task": {
+      "deco_hop": {
+        "auc": 0.5783536033839386,
+        "final_top1": 0.5878267973856209,
+        "oracle_seconds": 10.619929339154623,
+        "validity": 1.0,
+        "wall_seconds": 478.3864182239631
+      },
+      "drd2_docking": {
+        "auc": 0.028491761566875436,
+        "final_top1": 0.028858621544547117,
+        "oracle_seconds": 1.3614844332332723,
+        "validity": 1.0,
+        "wall_seconds": 941.0814271559939
+      },
+      "median_2": {
+        "auc": 0.19743741585336033,
+        "final_top1": 0.22651159226752812,
+        "oracle_seconds": 0.20348927605664358,
+        "validity": 1.0,
+        "wall_seconds": 233.1829262470128
+      },
+      "sitagliptin_mpo": {
+        "auc": 0.1320588484349634,
+        "final_top1": 0.17766845084567776,
+        "oracle_seconds": 0.5391286960220896,
+        "validity": 1.0,
+        "wall_seconds": 315.74353911401704
+      },
+      "zaleplon_mpo": {
+        "auc": 0.4267420649596938,
+        "final_top1": 0.49065338146265813,
+        "oracle_seconds": 0.5942045347765088,
+        "validity": 1.0,
+        "wall_seconds": 292.82526815799065
+      }
+    },
+    "proposal_acceptance_efficiency": 1.0,
+    "proposal_attempts": 1450,
+    "sample_efficiency_auc": 0.27261673883976634,
+    "val_score": 0.302303768701206,
+    "validity": 1.0,
+    "wall_seconds": 2261.4237450429937
+  },
+  "node_sha": "2fbc3363f705105fb7a67aaa0881b6cd1fe4eb11",
+  "operator": "debug",
+  "pair": "latent BO + COWBOYS pCN generation with an online-selected multi-fingerprint structure-space GP ensemble",
+  "research_parent": "1257b792693309abfa40073e5ee5d2d322b6a7e4",
+  "resource_audit": {
+    "allocation": {
+      "acquired_at": "2026-08-27T06:39:45.360601+00:00",
+      "cpu_cores": 6,
+      "device": "cuda",
+      "enforcement": "slurm-step",
+      "gpu_count": 1,
+      "gpu_id": null,
+      "gpu_memory_mb": 46068,
+      "gpu_pool_id": "0",
+      "memory_mb": 16000,
+      "resource_id": "cuda-0",
+      "resource_index": 0,
+      "run_tag": "new_b",
+      "schema_version": 1,
+      "slot": 2
+    },
+    "compliance_only": true,
+    "device": "cuda",
+    "usage": {
+      "cpu_cores": 6,
+      "cuda_visible_devices": "0",
+      "device": "cuda",
+      "hostname": "agc07",
+      "platform": "Linux-4.18.0-553.148.1.el8_10.x86_64-x86_64-with-glibc2.28",
+      "task_workers": 1,
+      "wall_seconds": 2261.4237450429937
+    }
+  },
+  "schema_version": 2,
+  "selection": {
+    "evidence": {},
+    "focus_anchor_node": null,
+    "focus_id": null,
+    "human_feedback_ids": [],
+    "human_intervention_ids": [],
+    "intent": {
+      "change_tags": [
+        "six-fingerprint-ensemble",
+        "predictive-likelihood-weighting"
+      ],
+      "expected_effects": [
+        {
+          "direction": "increase",
+          "metric": "val_score",
+          "minimum_effect": 0.005
+        },
+        {
+          "direction": "increase",
+          "metric": "sample_efficiency_auc",
+          "minimum_effect": 0.005
+        }
+      ],
+      "focus_id": null,
+      "hypothesis": "Starting six uniformly weighted Tanimoto-kernel GPs over ECFP, FCFP, Avalon, pharmacophore, MAP, and BoC fingerprints from the 10 task-local observations, then updating their probabilities after every accepted batch by predictive likelihood and using the likelihood-weighted probability of improvement as the COWBOYS pCN acceptance tilt, will adapt the structural view to each objective and increase terminal val_score.",
+      "intent_signature": "de682b0b353457a4b23dd0e822331ff869e79ce24085a7a737f8de7d4afcd766",
+      "method_references": [],
+      "pair": "latent BO + COWBOYS pCN generation with an online-selected multi-fingerprint structure-space GP ensemble",
+      "parent_node": "",
+      "required_methods": {}
+    },
+    "phase": "regular",
+    "policy_revision": 0,
+    "policy_snapshot_hash": "623e047421d10f133e958e8d6b128fe0aa25c6e9361a2b493dd81effb7e09c62",
+    "policy_version": "graph-policy-v2",
+    "reason": "one permitted debug recovery of 1257b792693309abfa40073e5ee5d2d322b6a7e4",
+    "round": 1,
+    "selected_parent": "1257b792693309abfa40073e5ee5d2d322b6a7e4",
+    "shortlist": [
+      {
+        "fingerprint": "453f8b89aa6ef2461534aabc11fc6188c4739dfc9e4baa169f93447e4bb0da3b",
+        "lineage_root": "1257b792693309abfa40073e5ee5d2d322b6a7e4",
+        "node_sha": "1257b792693309abfa40073e5ee5d2d322b6a7e4",
+        "pair": "latent BO + COWBOYS pCN generation with an online-selected multi-fingerprint structure-space GP ensemble",
+        "sample_efficiency_auc": 0.0,
+        "val_score": 0.0,
+        "val_score_std": 0.0,
+        "validation_count": 0
+      }
+    ],
+    "super_cycle": 1,
+    "ticket_id": "r0001-novel_method-1-debug",
+    "ticket_role": "recovery"
+  },
+  "standard": true,
+  "target_sha": "1257b792693309abfa40073e5ee5d2d322b6a7e4",
+  "total_oracle_evaluations": 1500,
+  "validation": {
+    "candidate_fingerprint": "9874cc322425bae8164fa31be7584a401b2a1a558daf769307ce8ff8879cca2a",
+    "evaluation_contract_error": null,
+    "evaluation_contract_valid": true,
+    "replica_index": 1,
+    "sample_efficiency_auc_std": 0.0,
+    "successful_replica_count": 1,
+    "trusted_execution": true,
+    "val_score_std": 0.0
+  }
+}

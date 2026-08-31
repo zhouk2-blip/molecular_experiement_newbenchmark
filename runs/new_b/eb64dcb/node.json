@@ -1,0 +1,241 @@
+{
+  "artifact_sha": "eb64dcb",
+  "edge_type": "research_root",
+  "effects": {
+    "analyzer_verdict": "inconclusive",
+    "expected_effects": [
+      {
+        "direction": "increase",
+        "metric": "val_score",
+        "minimum_effect": 0.005
+      },
+      {
+        "direction": "increase",
+        "metric": "sample_efficiency_auc",
+        "minimum_effect": 0.005
+      }
+    ],
+    "mechanism_verdict": "inconclusive",
+    "observed_effects": [
+      {
+        "current": 0.305800900235468,
+        "delta": null,
+        "direction": "increase",
+        "metric": "val_score",
+        "minimum_effect": 0.005,
+        "outcome": "inconclusive",
+        "parent": null
+      },
+      {
+        "current": 0.2678258406520688,
+        "delta": null,
+        "direction": "increase",
+        "metric": "sample_efficiency_auc",
+        "minimum_effect": 0.005,
+        "outcome": "inconclusive",
+        "parent": null
+      }
+    ],
+    "overall_outcome": "no_parent_baseline",
+    "schema_version": 1,
+    "val_score_delta": null
+  },
+  "evaluation_status": "ok",
+  "finalized_at": "2026-08-27T20:20:47.107017+00:00",
+  "finding": "inconclusive — The core eight-slot/128-code VQ-VAE/CMA-ME mechanism was materially active in all 5 tasks: all 145 batches used ten cma_decode proposals, all four source-attributed diagonal emitters were pulled and updated, UCB allocations adapted, 14,490 of 14,500 sampled vectors changed snapped codes, and the 6x6 archives grew from 9 occupied cells to 34-36 with 418 insertions and 19 archive-stall restarts. The learned-prior restart/rescue path was not exercised (0 prior restarts and 0 code/token-prior proposals). Evaluation completed all 1,500 calls with zero submitted invalids or duplicates, val_score 0.305800900235468 and macro AUC 0.2678258406520689; every task improved over initialization, but final Top-1 remained 0.420703/0.576593/0.154929/0.174361/0.202418 and trailed established graph leaders. Because this is a research root with no parent or ablation, neither preregistered +0.005 effect has an identifiable delta, so the result is inconclusive rather than confirmed or refuted.",
+  "hypothesis": "An eight-slot, 128-entry SELFIES VQ-VAE/code prior trained only on the unlabeled corpus, coupled after the ten supplied labels to a 6x6 corpus-quantile MolLogP/FractionCSP3 archive whose four diagonal CMA-ME emitters receive source-attributed rank-and-cell-improvement ask/tell updates after every returned batch and whose UCB scheduler allocates all ten proposal slots with bounded prior restarts, will keep the selected mechanism active, yield only unseen de novo decodes, and increase terminal val_score.",
+  "lifecycle_status": "finalized",
+  "method_references": [
+    {
+      "kind": "paper",
+      "supports": "Vector-quantized autoencoding, learned discrete codebooks, and resistance to latent posterior collapse.",
+      "title": "Neural Discrete Representation Learning",
+      "url": "https://arxiv.org/abs/1711.00937"
+    },
+    {
+      "kind": "code",
+      "supports": "Official reference implementation of vector quantization and commitment losses.",
+      "title": "DeepMind Sonnet VQ-VAE module",
+      "url": "https://github.com/google-deepmind/sonnet/blob/v2/sonnet/src/nets/vqvae.py"
+    },
+    {
+      "kind": "paper",
+      "supports": "CMA-ME emitters and archive-driven quality-diversity search in continuous latent spaces.",
+      "title": "Covariance Matrix Adaptation for the Rapid Illumination of Behavior Space",
+      "url": "https://arxiv.org/abs/1912.02400"
+    },
+    {
+      "kind": "code",
+      "supports": "Official ask-tell archive, emitter, and scheduler implementation for CMA-ME.",
+      "title": "icaros-usc/pyribs",
+      "url": "https://github.com/icaros-usc/pyribs"
+    }
+  ],
+  "method_tags": {
+    "acquisition_mechanism": [
+      "upper-confidence-emitter-scheduling",
+      "map-elites-cell-insertion"
+    ],
+    "base_method": "cma-me-vq-vae",
+    "change_tags": [
+      "discrete-codebook-molecular-prior",
+      "corpus-quantile-behavior-grid",
+      "ask-tell-unseen-decode-loop"
+    ],
+    "learning_mechanism": [
+      "unlabeled-vector-quantized-autoencoding",
+      "rank-utility-covariance-matrix-adaptation",
+      "archive-improvement-emitter-restarts"
+    ],
+    "paradigm": "quality-diversity-evolution-strategy",
+    "proposal_mechanism": "descriptor-niche-covariance-emitter-decoding",
+    "representation": "vector-quantized-selfies-code-lattice"
+  },
+  "metrics": {
+    "accepted_attempts": 1450,
+    "budget_full_attempts": 0,
+    "duplicate_attempts": 0,
+    "duplicate_rate": 0.0,
+    "invalid_attempts": 0,
+    "method_novelty": 0.9731343283582088,
+    "oracle_seconds": 6.450830369722098,
+    "parent_improvement": 0.0,
+    "parent_improvement_applicable": false,
+    "per_task": {
+      "deco_hop": {
+        "auc": 0.5678684344348598,
+        "final_top1": 0.576593137254902,
+        "oracle_seconds": 3.9578491011052392,
+        "validity": 1.0,
+        "wall_seconds": 14.432039910985623
+      },
+      "drd2_docking": {
+        "auc": 0.14593683203027344,
+        "final_top1": 0.15492944501252043,
+        "oracle_seconds": 0.9312728568329476,
+        "validity": 1.0,
+        "wall_seconds": 11.667249657970387
+      },
+      "median_2": {
+        "auc": 0.1735128936836491,
+        "final_top1": 0.17436076776018702,
+        "oracle_seconds": 0.2174539250554517,
+        "validity": 1.0,
+        "wall_seconds": 11.470600175962318
+      },
+      "sitagliptin_mpo": {
+        "auc": 0.0757224426320869,
+        "final_top1": 0.20241798923805934,
+        "oracle_seconds": 0.7476484538055956,
+        "validity": 1.0,
+        "wall_seconds": 10.944860670948401
+      },
+      "zaleplon_mpo": {
+        "auc": 0.37608860047947495,
+        "final_top1": 0.4207031619116713,
+        "oracle_seconds": 0.596606032922864,
+        "validity": 1.0,
+        "wall_seconds": 14.478776238975115
+      }
+    },
+    "proposal_acceptance_efficiency": 1.0,
+    "proposal_attempts": 1450,
+    "sample_efficiency_auc": 0.2678258406520688,
+    "val_score": 0.305800900235468,
+    "validity": 1.0,
+    "wall_seconds": 63.282054180977866
+  },
+  "node_sha": "eb64dcb5d5bd10e714e4fadccc8fc0ecd1038d38",
+  "operator": "draft",
+  "pair": "SELFIES VQ-VAE + bandit-scheduled CMA-ME latent emitters over corpus-calibrated descriptor niches",
+  "research_parent": null,
+  "resource_audit": {
+    "allocation": {
+      "acquired_at": "2026-08-27T20:01:54.782952+00:00",
+      "cpu_cores": 6,
+      "device": "cuda",
+      "enforcement": "slurm-step",
+      "gpu_count": 1,
+      "gpu_id": null,
+      "gpu_memory_mb": 46068,
+      "gpu_pool_id": "3",
+      "memory_mb": 16000,
+      "resource_id": "cuda-3",
+      "resource_index": 3,
+      "run_tag": "new_b",
+      "schema_version": 1,
+      "slot": 2
+    },
+    "compliance_only": true,
+    "device": "cuda",
+    "usage": {
+      "cpu_cores": 6,
+      "cuda_visible_devices": "0",
+      "device": "cuda",
+      "hostname": "agc07",
+      "platform": "Linux-4.18.0-553.148.1.el8_10.x86_64-x86_64-with-glibc2.28",
+      "task_workers": 1,
+      "wall_seconds": 63.282054180977866
+    }
+  },
+  "schema_version": 2,
+  "selection": {
+    "evidence": {
+      "method_novelty": 0.9731343283582088
+    },
+    "focus_anchor_node": null,
+    "focus_id": null,
+    "human_feedback_ids": [],
+    "human_intervention_ids": [],
+    "intent": {
+      "change_tags": [
+        "discrete-codebook-molecular-prior",
+        "corpus-quantile-behavior-grid",
+        "ask-tell-unseen-decode-loop"
+      ],
+      "expected_effects": [
+        {
+          "direction": "increase",
+          "metric": "val_score",
+          "minimum_effect": 0.005
+        },
+        {
+          "direction": "increase",
+          "metric": "sample_efficiency_auc",
+          "minimum_effect": 0.005
+        }
+      ],
+      "focus_id": null,
+      "hypothesis": "An eight-slot, 128-entry SELFIES VQ-VAE/code prior trained only on the unlabeled corpus, coupled after the ten supplied labels to a 6x6 corpus-quantile MolLogP/FractionCSP3 archive whose four diagonal CMA-ME emitters receive source-attributed rank-and-cell-improvement ask/tell updates after every returned batch and whose UCB scheduler allocates all ten proposal slots with bounded prior restarts, will keep the selected mechanism active, yield only unseen de novo decodes, and increase terminal val_score.",
+      "intent_signature": "fd654322e206d8350e4995c57c67cc99d7309ce2e9fc234c379f218ba4d49fcd",
+      "method_references": [],
+      "pair": "SELFIES VQ-VAE + bandit-scheduled CMA-ME latent emitters over corpus-calibrated descriptor niches",
+      "parent_node": "",
+      "required_methods": {}
+    },
+    "phase": "regular",
+    "policy_revision": 0,
+    "policy_snapshot_hash": "7e5eb819d04a74f2d0f06f2420eea8fd00480b34708b2aec478bb35599c4f1c8",
+    "policy_version": "graph-policy-v2",
+    "reason": "autonomous portfolio novelty exploration; bound highest-novelty eligible idea (0.973134)",
+    "round": 9,
+    "selected_parent": null,
+    "shortlist": [],
+    "super_cycle": 5,
+    "ticket_id": "r0009-novel_method-1",
+    "ticket_role": "novel_method"
+  },
+  "standard": true,
+  "target_sha": null,
+  "total_oracle_evaluations": 1500,
+  "validation": {
+    "candidate_fingerprint": "77d7e1c958308375f635a28d0852e0e5106b266c8f4da7d33430d7b412142adb",
+    "evaluation_contract_error": null,
+    "evaluation_contract_valid": true,
+    "replica_index": 1,
+    "sample_efficiency_auc_std": 0.0,
+    "successful_replica_count": 1,
+    "trusted_execution": true,
+    "val_score_std": 0.0
+  }
+}

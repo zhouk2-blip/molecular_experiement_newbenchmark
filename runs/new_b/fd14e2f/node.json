@@ -1,0 +1,297 @@
+{
+  "artifact_sha": "fd14e2f",
+  "edge_type": "research_parent",
+  "effects": {
+    "analyzer_verdict": "inconclusive",
+    "expected_effects": [
+      {
+        "direction": "increase",
+        "metric": "val_score",
+        "minimum_effect": 0.005
+      }
+    ],
+    "mechanism_verdict": "partially_supported",
+    "observed_effects": [
+      {
+        "current": 0.491991181038952,
+        "delta": 0.0026522641516090184,
+        "direction": "increase",
+        "metric": "val_score",
+        "minimum_effect": 0.005,
+        "outcome": "partially_supported",
+        "parent": 0.489338916887343
+      }
+    ],
+    "overall_outcome": "improved",
+    "schema_version": 1,
+    "val_score_delta": 0.0026522641516090184
+  },
+  "evaluation_status": "ok",
+  "finalized_at": "2026-08-27T22:12:25.312866+00:00",
+  "finding": "inconclusive — The registered batch mechanism was materially active without fallback in all 145 batches across 5/5 tasks: four ten-coordinate states persisted in 140 post-initial batches, 97,440/97,440 pCN decoder draws were valid, 7,786/24,360 coordinate moves were accepted, 1,367 consumed coordinates were repaired, conditional BARK information was nonzero, and cross-task repeated optimizer proposals fell from 62/1,450 to 36/1,450. Nevertheless val_score rose only from 0.489338916887343 to 0.491991181038952 (+0.002652264151609, above improvement_epsilon=0.0001 but below the registered +0.005): Top-1 changed by +0.017695902239149 on zaleplon, +0.016994893743820 on deco, +0.007044095651067 on DRD2, -0.028627836038346 on median, and +0.000154265162357 on sitagliptin, while macro AUC fell from 0.434639463541261 to 0.421636211559095 and evaluator duplicate/invalid rates remained zero.",
+  "hypothesis": "Although tail-resolved BARK LogPI eliminated saturation, the parent still drives each pCN state with one stochastic decoder draw and chooses the ten oracle calls pointwise from only about 50–80 late trace molecules, so replacing that noisy independent target with a persistent ten-coordinate decoder-marginalized BARK batch target—MC log-mean-exp over canonical-output LogPI plus each coordinate's conditional BARK information/correlation contribution, while retaining eligibility-safe log-domain exploitation—will make accepted moves robust to decoder noise and complementary to the other nine calls, extending productive task-local search and increasing val_score.",
+  "lifecycle_status": "finalized",
+  "method_references": [
+    {
+      "kind": "paper",
+      "supports": "base method: separately trained SELFIES-VAE generator and structure-space GP combined by a Bayesian update, with de novo proposals drawn by pCN MCMC",
+      "title": "Return of the Latent Space COWBOYS: Re-thinking the use of VAEs for Bayesian Optimisation of Structured Spaces",
+      "url": "https://proceedings.mlr.press/v267/moss25a.html"
+    },
+    {
+      "kind": "code",
+      "supports": "base method: official COWBOYS implementation of the decoupled surrogate, LogPI acquisition, and pCN proposal loop",
+      "title": "ROTLSC",
+      "url": "https://github.com/henrymoss/ROTLSC"
+    },
+    {
+      "kind": "paper",
+      "supports": "improvement: tree-agreement Gaussian-process kernels and MCMC uncertainty over both function values and tree structure for sparse mixed-feature feedback",
+      "title": "BARK: A Fully Bayesian Tree Kernel for Black-box Optimization",
+      "url": "https://proceedings.mlr.press/v267/boyne25a.html"
+    },
+    {
+      "kind": "code",
+      "supports": "improvement: official implementation of BARK tree-kernel construction and posterior MCMC; only these surrogate components are adapted, while COWBOYS pCN remains the acquisition optimizer",
+      "title": "TobyBoyne/bark",
+      "url": "https://github.com/TobyBoyne/bark"
+    },
+    {
+      "kind": "paper",
+      "supports": "improvement: conditional max-value information gain and posterior-correlation contributions for joint batch selection, retained alongside the parent's tail-resolved BARK LogPI exploitation term",
+      "title": "GIBBON: General-purpose Information-Based Bayesian Optimisation",
+      "url": "https://jmlr.org/papers/v22/21-0120.html"
+    }
+  ],
+  "method_tags": {
+    "acquisition_mechanism": [
+      "posterior-averaged-logpi"
+    ],
+    "base_method": "cowboys",
+    "change_tags": [
+      "decoder-marginalized-conditional-bark-batch-pcn"
+    ],
+    "learning_mechanism": [
+      "fully-bayesian-tree-kernel",
+      "tree-structure-mcmc",
+      "decoupled-generator-surrogate"
+    ],
+    "paradigm": "latent-bo",
+    "proposal_mechanism": "bark-posterior-tilted-pcn",
+    "representation": "brics-fragment-incidence-mixed-descriptors"
+  },
+  "metrics": {
+    "accepted_attempts": 1450,
+    "budget_full_attempts": 0,
+    "duplicate_attempts": 0,
+    "duplicate_rate": 0.0,
+    "invalid_attempts": 0,
+    "method_novelty": 0.3881720430107527,
+    "oracle_seconds": 11.20712539757369,
+    "parent_improvement": 0.0026522641516090184,
+    "parent_improvement_applicable": true,
+    "per_task": {
+      "deco_hop": {
+        "auc": 0.5862845769559155,
+        "final_top1": 0.5967852257181943,
+        "oracle_seconds": 8.54725780384615,
+        "validity": 1.0,
+        "wall_seconds": 204.75184270500904
+      },
+      "drd2_docking": {
+        "auc": 0.7684498178436062,
+        "final_top1": 0.9846262233289342,
+        "oracle_seconds": 0.9990812339819968,
+        "validity": 1.0,
+        "wall_seconds": 196.91134982096264
+      },
+      "median_2": {
+        "auc": 0.16917522890477338,
+        "final_top1": 0.17000606935854845,
+        "oracle_seconds": 0.2218973120325245,
+        "validity": 1.0,
+        "wall_seconds": 195.77426910598297
+      },
+      "sitagliptin_mpo": {
+        "auc": 0.2461907564093452,
+        "final_top1": 0.2911396320513739,
+        "oracle_seconds": 0.7954252129420638,
+        "validity": 1.0,
+        "wall_seconds": 198.3843067800044
+      },
+      "zaleplon_mpo": {
+        "auc": 0.3380806776818349,
+        "final_top1": 0.4173987547377105,
+        "oracle_seconds": 0.6434638347709551,
+        "validity": 1.0,
+        "wall_seconds": 197.6731227549608
+      }
+    },
+    "proposal_acceptance_efficiency": 1.0,
+    "proposal_attempts": 1450,
+    "sample_efficiency_auc": 0.42163621155909503,
+    "val_score": 0.491991181038952,
+    "validity": 1.0,
+    "wall_seconds": 993.7535442790249
+  },
+  "node_sha": "fd14e2fbbb49af3e0434ba8d2cc62e9cd64e4739",
+  "operator": "improve",
+  "pair": "COWBOYS latent Bayesian optimization + BRICS-fragment/descriptor BARK-GP-tilted SELFIES-VAE pCN generation",
+  "research_parent": "6a3003f42c19481e9fd1c1c5e9d6fb3e28a0b840",
+  "resource_audit": {
+    "allocation": {
+      "acquired_at": "2026-08-27T21:45:48.797101+00:00",
+      "cpu_cores": 6,
+      "device": "cuda",
+      "enforcement": "slurm-step",
+      "gpu_count": 1,
+      "gpu_id": null,
+      "gpu_memory_mb": 46068,
+      "gpu_pool_id": "3",
+      "memory_mb": 16000,
+      "resource_id": "cuda-3",
+      "resource_index": 3,
+      "run_tag": "new_b",
+      "schema_version": 1,
+      "slot": 3
+    },
+    "compliance_only": true,
+    "device": "cuda",
+    "usage": {
+      "cpu_cores": 6,
+      "cuda_visible_devices": "0",
+      "device": "cuda",
+      "hostname": "agc07",
+      "platform": "Linux-4.18.0-553.148.1.el8_10.x86_64-x86_64-with-glibc2.28",
+      "task_workers": 1,
+      "wall_seconds": 993.7535442790249
+    }
+  },
+  "schema_version": 2,
+  "selection": {
+    "evidence": {
+      "balance_bonus": 0.6363636363636364,
+      "compensation_score": 0.5922562205207483,
+      "effective_lineage_load": 4,
+      "historical_load": 4,
+      "lineage_best_val_score": 0.489338916887343,
+      "lineage_compensation_weights": {
+        "balance": 0.7,
+        "val_score": 0.3
+      },
+      "lineage_min_val_score": 0.35,
+      "maximum_eligible_lineage_load": 10,
+      "provisional_active_round_reservations": 0,
+      "selected_candidate_sha": "6a3003f42c19481e9fd1c1c5e9d6fb3e28a0b840",
+      "selected_fingerprint": "ea70e2f4672ff7a3bcb68a96cceb44757110007d7be4c70fd8cd2794d2c26bf9",
+      "selected_lineage_root": "ab6cc277cc66af48fcc9e44745613aa826500819",
+      "selector": "lineage_compensation"
+    },
+    "focus_anchor_node": null,
+    "focus_id": null,
+    "human_feedback_ids": [],
+    "human_intervention_ids": [],
+    "intent": {
+      "change_tags": [
+        "decoder-marginalized-conditional-bark-batch-pcn"
+      ],
+      "expected_effects": [
+        {
+          "direction": "increase",
+          "metric": "val_score",
+          "minimum_effect": 0.005
+        }
+      ],
+      "focus_id": null,
+      "hypothesis": "Although tail-resolved BARK LogPI eliminated saturation, the parent still drives each pCN state with one stochastic decoder draw and chooses the ten oracle calls pointwise from only about 50–80 late trace molecules, so replacing that noisy independent target with a persistent ten-coordinate decoder-marginalized BARK batch target—MC log-mean-exp over canonical-output LogPI plus each coordinate's conditional BARK information/correlation contribution, while retaining eligibility-safe log-domain exploitation—will make accepted moves robust to decoder noise and complementary to the other nine calls, extending productive task-local search and increasing val_score.",
+      "intent_signature": "168f19dc08a6663bb4873eba49f001cf3723819b20d758ebcb445e5b42f97297",
+      "method_references": [
+        {
+          "kind": "paper",
+          "supports": "improvement: conditional max-value information gain and posterior-correlation contributions for joint batch selection, retained alongside the parent's tail-resolved BARK LogPI exploitation term",
+          "title": "GIBBON: General-purpose Information-Based Bayesian Optimisation",
+          "url": "https://jmlr.org/papers/v22/21-0120.html"
+        }
+      ],
+      "pair": "COWBOYS latent Bayesian optimization + BRICS-fragment/descriptor BARK-GP-tilted SELFIES-VAE pCN generation",
+      "parent_node": "6a3003f42c19481e9fd1c1c5e9d6fb3e28a0b840",
+      "required_methods": {}
+    },
+    "phase": "regular",
+    "policy_revision": 0,
+    "policy_snapshot_hash": "0dc8e2887d19aa681dfd642ee1713b56358707818bdf282ed2e588d23965dc78",
+    "policy_version": "graph-policy-v2",
+    "reason": "quality-gated lineage compensation: 0.7 * low-load balance bonus + 0.3 * lineage-best val_score",
+    "round": 10,
+    "selected_parent": "6a3003f42c19481e9fd1c1c5e9d6fb3e28a0b840",
+    "shortlist": [
+      {
+        "balance_bonus": 0.6363636363636364,
+        "compensation_score": 0.5922562205207483,
+        "effective_lineage_load": 4,
+        "fingerprint": "ea70e2f4672ff7a3bcb68a96cceb44757110007d7be4c70fd8cd2794d2c26bf9",
+        "historical_load": 4,
+        "lineage_best_val_score": 0.489338916887343,
+        "lineage_root": "ab6cc277cc66af48fcc9e44745613aa826500819",
+        "maximum_eligible_lineage_load": 10,
+        "node_sha": "6a3003f42c19481e9fd1c1c5e9d6fb3e28a0b840",
+        "pair": "COWBOYS latent Bayesian optimization + BRICS-fragment/descriptor BARK-GP-tilted SELFIES-VAE pCN generation",
+        "provisional_active_round_reservations": 0,
+        "sample_efficiency_auc": 0.4346394635412607,
+        "val_score": 0.489338916887343,
+        "val_score_std": 0.0,
+        "validation_count": 1
+      },
+      {
+        "balance_bonus": 0.6363636363636364,
+        "compensation_score": 0.5922562205207483,
+        "effective_lineage_load": 4,
+        "fingerprint": "7e57ae1f771947c57d7709e1c23b09460b70607c22bd8e9bfe8814a68ebf7476",
+        "historical_load": 4,
+        "lineage_best_val_score": 0.489338916887343,
+        "lineage_root": "ab6cc277cc66af48fcc9e44745613aa826500819",
+        "maximum_eligible_lineage_load": 10,
+        "node_sha": "791aabcf56e31ad60a722b76edfff7ff514fb070",
+        "pair": "COWBOYS latent Bayesian optimization + BRICS-fragment/descriptor BARK-GP-tilted SELFIES-VAE pCN generation",
+        "provisional_active_round_reservations": 0,
+        "sample_efficiency_auc": 0.3959639617569663,
+        "val_score": 0.469277696460741,
+        "val_score_std": 0.0,
+        "validation_count": 1
+      },
+      {
+        "balance_bonus": 0.6363636363636364,
+        "compensation_score": 0.5922562205207483,
+        "effective_lineage_load": 4,
+        "fingerprint": "66ced43a78de08ea2cd834220a4d3ef02db477085d1c0665452016bc0cb6c0b4",
+        "historical_load": 4,
+        "lineage_best_val_score": 0.489338916887343,
+        "lineage_root": "ab6cc277cc66af48fcc9e44745613aa826500819",
+        "maximum_eligible_lineage_load": 10,
+        "node_sha": "ab6cc277cc66af48fcc9e44745613aa826500819",
+        "pair": "COWBOYS latent Bayesian optimization + BRICS-fragment/descriptor BARK-GP-tilted SELFIES-VAE pCN generation",
+        "provisional_active_round_reservations": 0,
+        "sample_efficiency_auc": 0.3186060848829918,
+        "val_score": 0.442425490196777,
+        "val_score_std": 0.0,
+        "validation_count": 1
+      }
+    ],
+    "super_cycle": 5,
+    "ticket_id": "r0010-lineage_compensation-1",
+    "ticket_role": "lineage_compensation"
+  },
+  "standard": true,
+  "target_sha": null,
+  "total_oracle_evaluations": 1500,
+  "validation": {
+    "candidate_fingerprint": "61e8ecca06354b9e52e2f018cab5c003ff4e6f98553c700172319e8e96e56713",
+    "evaluation_contract_error": null,
+    "evaluation_contract_valid": true,
+    "replica_index": 1,
+    "sample_efficiency_auc_std": 0.0,
+    "successful_replica_count": 1,
+    "trusted_execution": true,
+    "val_score_std": 0.0
+  }
+}

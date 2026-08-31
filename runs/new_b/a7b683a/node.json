@@ -1,0 +1,301 @@
+{
+  "artifact_sha": "a7b683a",
+  "edge_type": "research_parent",
+  "effects": {
+    "analyzer_verdict": "refuted",
+    "expected_effects": [
+      {
+        "direction": "increase",
+        "metric": "val_score",
+        "minimum_effect": 0.01
+      },
+      {
+        "direction": "increase",
+        "metric": "sample_efficiency_auc",
+        "minimum_effect": 0.005
+      }
+    ],
+    "mechanism_verdict": "refuted",
+    "observed_effects": [
+      {
+        "current": 0.469756360235799,
+        "delta": -0.0007597210050820369,
+        "direction": "increase",
+        "metric": "val_score",
+        "minimum_effect": 0.01,
+        "outcome": "no_material_effect",
+        "parent": 0.470516081240881
+      },
+      {
+        "current": 0.3789361570827102,
+        "delta": -0.037953521306382354,
+        "direction": "increase",
+        "metric": "sample_efficiency_auc",
+        "minimum_effect": 0.005,
+        "outcome": "refuted",
+        "parent": 0.4168896783890926
+      }
+    ],
+    "overall_outcome": "not_improved",
+    "schema_version": 1,
+    "val_score_delta": -0.0007597210050820369
+  },
+  "evaluation_status": "ok",
+  "finalized_at": "2026-08-30T17:28:15.438195+00:00",
+  "finding": "refuted — The prescreener executed for all 29 batches in 5/5 tasks, but versus the parent val_score fell from 0.470516 to 0.469756 and macro sample-efficiency AUC from 0.416890 to 0.378936; four Top-1s improved, yet drd2_docking severely regressed from 0.964507 to 0.841625, duplicates and invalids remained zero, wall time rose from 206.39 to 214.94 seconds, and CUDA/resource checks passed.",
+  "hypothesis": "The parent submits the first five valid molecules from each lane even though each prefix-flow call already generates roughly 96 trajectories and every final incumbent came from Graph-GA, so fitting a task-local prequential-likelihood-weighted ensemble of complementary-fingerprint Tanimoto GPs after every accepted batch and using uncertainty-aware expected improvement with fingerprint diversity to select five molecules from an expanded prefix-flow pool and five from an expanded Graph-GA pool will preserve the decaying intrinsic generator and fixed 5+5 Genetic-GFN allocation while making oracle feedback determine which generated molecules consume the next ten calls, increasing val_score.",
+  "lifecycle_status": "finalized",
+  "method_references": [
+    {
+      "kind": "paper",
+      "supports": "base method: preserves the pretrained factorized SMILES GFlowNet, rank-reweighted trajectory-balance replay, and Graph-GA crossover/mutation loop for de novo generation",
+      "title": "Genetic-guided GFlowNets for Sample Efficient Molecular Optimization",
+      "url": "https://arxiv.org/abs/2402.05961"
+    },
+    {
+      "kind": "code",
+      "supports": "base method: official implementation of the preserved Genetic GFN training and Graph-GA proposal loop",
+      "title": "hyeonahkimm/genetic_gfn",
+      "url": "https://github.com/hyeonahkimm/genetic_gfn"
+    },
+    {
+      "kind": "paper",
+      "supports": "improvement: edge- and state-based intrinsic augmented flows provide intermediate exploration signal while retaining the terminal target distribution",
+      "title": "Generative Augmented Flow Networks",
+      "url": "https://arxiv.org/abs/2210.03308"
+    },
+    {
+      "kind": "code",
+      "supports": "improvement: official molecular GAFlowNet components for intrinsic intermediate-flow learning",
+      "title": "ling-pan/GAFN",
+      "url": "https://github.com/ling-pan/GAFN"
+    },
+    {
+      "kind": "paper",
+      "supports": "improvement: online likelihood-weighted multi-fingerprint Tanimoto-GP ensemble with uncertainty-aware expected-improvement pre-oracle screening of generated candidates",
+      "title": "MolLIBRA: Genetic Molecular Optimization with Multi-Fingerprint Surrogates and Text-Molecule Aligned Critic",
+      "url": "https://arxiv.org/abs/2602.07002"
+    }
+  ],
+  "method_tags": {
+    "acquisition_mechanism": [
+      "annealed-prefix-novelty-exploration",
+      "rank-weighted-policy-ga-allocation"
+    ],
+    "base_method": "genetic-gfn",
+    "change_tags": [
+      "prequential-likelihood-weighted-multifingerprint-tanimoto-gp",
+      "lane-preserving-expected-improvement-prescreening"
+    ],
+    "learning_mechanism": [
+      "rank-weighted-off-policy-replay",
+      "edge-state-intrinsic-flow-learning"
+    ],
+    "paradigm": "genetic-gflownet-hybrid",
+    "proposal_mechanism": "graph-ga-distilled-intrinsic-flow-generation",
+    "representation": "pretrained-smiles-rnn-molecular-graph"
+  },
+  "metrics": {
+    "accepted_attempts": 1450,
+    "budget_full_attempts": 0,
+    "duplicate_attempts": 0,
+    "duplicate_rate": 0.0,
+    "invalid_attempts": 0,
+    "method_novelty": 0.4144927536231884,
+    "oracle_seconds": 33.965459459344856,
+    "parent_improvement": -0.0007597210050820369,
+    "parent_improvement_applicable": true,
+    "per_task": {
+      "deco_hop": {
+        "auc": 0.5845079012859999,
+        "final_top1": 0.59845998485231,
+        "oracle_seconds": 31.26836809713859,
+        "validity": 1.0,
+        "wall_seconds": 75.23267244105227
+      },
+      "drd2_docking": {
+        "auc": 0.5179899149564481,
+        "final_top1": 0.8416252228245751,
+        "oracle_seconds": 1.0913069599773735,
+        "validity": 1.0,
+        "wall_seconds": 41.72146525001153
+      },
+      "median_2": {
+        "auc": 0.1889852209220508,
+        "final_top1": 0.19714468423051001,
+        "oracle_seconds": 0.24005642253905535,
+        "validity": 1.0,
+        "wall_seconds": 29.209976181969978
+      },
+      "sitagliptin_mpo": {
+        "auc": 0.20516056106059555,
+        "final_top1": 0.279615328289496,
+        "oracle_seconds": 0.7397003979422152,
+        "validity": 1.0,
+        "wall_seconds": 26.70288066600915
+      },
+      "zaleplon_mpo": {
+        "auc": 0.39803718718845665,
+        "final_top1": 0.43193658098210286,
+        "oracle_seconds": 0.6260275817476213,
+        "validity": 1.0,
+        "wall_seconds": 41.896234613028355
+      }
+    },
+    "proposal_acceptance_efficiency": 1.0,
+    "proposal_attempts": 1450,
+    "sample_efficiency_auc": 0.3789361570827102,
+    "val_score": 0.469756360235799,
+    "validity": 1.0,
+    "wall_seconds": 214.94331174297258
+  },
+  "node_sha": "a7b683ac27ad4e8532967286267770c4515cb60b",
+  "operator": "improve",
+  "pair": "Genetic GFN graph-GA/GFlowNet optimization + decaying GAFlowNet intrinsic prefix-flow exploration for de novo SMILES generation",
+  "research_parent": "ca077102956b78334461409998cadc8b4b1d8257",
+  "resource_audit": {
+    "allocation": {
+      "acquired_at": "2026-08-30T17:07:07.280164+00:00",
+      "cpu_cores": 6,
+      "device": "cuda",
+      "enforcement": "slurm-step",
+      "gpu_count": 1,
+      "gpu_id": null,
+      "gpu_memory_mb": 46068,
+      "gpu_pool_id": "3",
+      "memory_mb": 16000,
+      "resource_id": "cuda-3",
+      "resource_index": 3,
+      "run_tag": "new_b",
+      "schema_version": 1,
+      "slot": 0
+    },
+    "compliance_only": true,
+    "device": "cuda",
+    "usage": {
+      "cpu_cores": 6,
+      "cuda_visible_devices": "0",
+      "device": "cuda",
+      "hostname": "agc07",
+      "platform": "Linux-4.18.0-553.148.1.el8_10.x86_64-x86_64-with-glibc2.28",
+      "task_workers": 1,
+      "wall_seconds": 214.94331174297258
+    }
+  },
+  "schema_version": 2,
+  "selection": {
+    "evidence": {
+      "balance_bonus": 0.9743589743589743,
+      "compensation_score": 0.8232061064235463,
+      "effective_lineage_load": 1,
+      "historical_load": 1,
+      "lineage_best_val_score": 0.470516081240881,
+      "lineage_compensation_weights": {
+        "balance": 0.7,
+        "val_score": 0.3
+      },
+      "lineage_min_val_score": 0.35,
+      "maximum_eligible_lineage_load": 38,
+      "provisional_active_round_reservations": 0,
+      "selected_candidate_sha": "ca077102956b78334461409998cadc8b4b1d8257",
+      "selected_fingerprint": "490dfa77f6914af13eda505a8188aef0480232b69dbf901049ab01346fba97af",
+      "selected_lineage_root": "ca077102956b78334461409998cadc8b4b1d8257",
+      "selector": "lineage_compensation"
+    },
+    "focus_anchor_node": null,
+    "focus_id": null,
+    "human_feedback_ids": [],
+    "human_intervention_ids": [],
+    "intent": {
+      "change_tags": [
+        "prequential-likelihood-weighted-multifingerprint-tanimoto-gp",
+        "lane-preserving-expected-improvement-prescreening"
+      ],
+      "expected_effects": [
+        {
+          "direction": "increase",
+          "metric": "val_score",
+          "minimum_effect": 0.01
+        },
+        {
+          "direction": "increase",
+          "metric": "sample_efficiency_auc",
+          "minimum_effect": 0.005
+        }
+      ],
+      "focus_id": null,
+      "hypothesis": "The parent submits the first five valid molecules from each lane even though each prefix-flow call already generates roughly 96 trajectories and every final incumbent came from Graph-GA, so fitting a task-local prequential-likelihood-weighted ensemble of complementary-fingerprint Tanimoto GPs after every accepted batch and using uncertainty-aware expected improvement with fingerprint diversity to select five molecules from an expanded prefix-flow pool and five from an expanded Graph-GA pool will preserve the decaying intrinsic generator and fixed 5+5 Genetic-GFN allocation while making oracle feedback determine which generated molecules consume the next ten calls, increasing val_score.",
+      "intent_signature": "c2eaf0f806455ef55f70bc5e15491e6e5b450c1b0157f8bfc02cb7c2e8eacbaa",
+      "method_references": [
+        {
+          "kind": "paper",
+          "supports": "improvement: online likelihood-weighted multi-fingerprint Tanimoto-GP ensemble with uncertainty-aware expected-improvement pre-oracle screening of generated candidates",
+          "title": "MolLIBRA: Genetic Molecular Optimization with Multi-Fingerprint Surrogates and Text-Molecule Aligned Critic",
+          "url": "https://arxiv.org/abs/2602.07002"
+        }
+      ],
+      "pair": "Genetic GFN graph-GA/GFlowNet optimization + decaying GAFlowNet intrinsic prefix-flow exploration for de novo SMILES generation",
+      "parent_node": "ca077102956b78334461409998cadc8b4b1d8257",
+      "required_methods": {}
+    },
+    "phase": "regular",
+    "policy_revision": 2,
+    "policy_snapshot_hash": "c60871c8ce3e2f6df724829493e3bdddbc63d46f28b5c5e404b978b477380f1c",
+    "policy_version": "graph-policy-v2",
+    "reason": "quality-gated lineage compensation: 0.7 * low-load balance bonus + 0.3 * lineage-best val_score",
+    "round": 26,
+    "selected_parent": "ca077102956b78334461409998cadc8b4b1d8257",
+    "shortlist": [
+      {
+        "balance_bonus": 0.9743589743589743,
+        "compensation_score": 0.8232061064235463,
+        "effective_lineage_load": 1,
+        "fingerprint": "490dfa77f6914af13eda505a8188aef0480232b69dbf901049ab01346fba97af",
+        "historical_load": 1,
+        "lineage_best_val_score": 0.470516081240881,
+        "lineage_root": "ca077102956b78334461409998cadc8b4b1d8257",
+        "maximum_eligible_lineage_load": 38,
+        "node_sha": "ca077102956b78334461409998cadc8b4b1d8257",
+        "pair": "Genetic GFN graph-GA/GFlowNet optimization + decaying GAFlowNet intrinsic prefix-flow exploration for de novo SMILES generation",
+        "provisional_active_round_reservations": 0,
+        "sample_efficiency_auc": 0.4168896783890926,
+        "val_score": 0.470516081240881,
+        "val_score_std": 0.0,
+        "validation_count": 1
+      },
+      {
+        "balance_bonus": 0.9743589743589743,
+        "compensation_score": 0.8232061064235463,
+        "effective_lineage_load": 1,
+        "fingerprint": "36a0df8be3db073e350b174d6c6633b76c3d332de34d9d52379d7b7ff2d32b18",
+        "historical_load": 1,
+        "lineage_best_val_score": 0.470516081240881,
+        "lineage_root": "ca077102956b78334461409998cadc8b4b1d8257",
+        "maximum_eligible_lineage_load": 38,
+        "node_sha": "45bbbe4578d508841f14a12823a42b165401b578",
+        "pair": "Genetic GFN graph-GA/GFlowNet optimization + decaying GAFlowNet intrinsic prefix-flow exploration for de novo SMILES generation",
+        "provisional_active_round_reservations": 0,
+        "sample_efficiency_auc": 0.39500144277430044,
+        "val_score": 0.460090726525582,
+        "val_score_std": 0.0,
+        "validation_count": 1
+      }
+    ],
+    "super_cycle": 13,
+    "ticket_id": "r0026-lineage_compensation-1",
+    "ticket_role": "lineage_compensation"
+  },
+  "standard": true,
+  "target_sha": null,
+  "total_oracle_evaluations": 1500,
+  "validation": {
+    "candidate_fingerprint": "5cd7e1240e82bd2772c87c268f5c7574e8678846542d674dd7a008d64fa89a1f",
+    "evaluation_contract_error": null,
+    "evaluation_contract_valid": true,
+    "replica_index": 1,
+    "sample_efficiency_auc_std": 0.0,
+    "successful_replica_count": 1,
+    "trusted_execution": true,
+    "val_score_std": 0.0
+  }
+}

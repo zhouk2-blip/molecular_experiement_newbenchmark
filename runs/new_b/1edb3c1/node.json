@@ -1,0 +1,271 @@
+{
+  "artifact_sha": "1edb3c1",
+  "edge_type": "research_parent",
+  "effects": {
+    "analyzer_verdict": "confirmed",
+    "expected_effects": [
+      {
+        "direction": "increase",
+        "metric": "val_score",
+        "minimum_effect": 0.005
+      }
+    ],
+    "mechanism_verdict": "supported",
+    "observed_effects": [
+      {
+        "current": 0.470819720502357,
+        "delta": 0.046567706969880995,
+        "direction": "increase",
+        "metric": "val_score",
+        "minimum_effect": 0.005,
+        "outcome": "supported",
+        "parent": 0.424252013532476
+      }
+    ],
+    "overall_outcome": "improved",
+    "schema_version": 1,
+    "val_score_delta": 0.046567706969880995
+  },
+  "evaluation_status": "ok",
+  "finalized_at": "2026-08-29T04:46:17.068536+00:00",
+  "finding": "confirmed — The selector executed in 5/5 runs and all 145 batches, using 559–560 current-trace candidates per batch without reserve, fill, or direct fallback; val_score rose from 0.424252013532476 to 0.470819720502357, exceeding the registered +0.005 effect. Top-1 changed as follows: zaleplon 0.4020361505269851→0.3726974864119989 (serious regression), deco 0.5819810682893847→0.5842276864556446, DRD2 0.6672702441494803→0.9251562943144094, median 0.20726219527671264→0.21324508233597947, and sitagliptin 0.26271040941981527→0.25877205299375194; macro AUC fell from 0.39504247284586097 to 0.3417461179655495, duplicate and invalid rates remained zero, and wall time fell from 610.2259387881495s to 250.5829820970539s with compliant cuda:0 routing and no resource breach.",
+  "hypothesis": "The recovered parent completes only by enforcing one emitted state per chain and draining reserves that can contain molecules banked under obsolete GP fits, while discarding roughly 560 valid forward and reverse-reference decodes scored by the current LogPI potential each batch; retaining the exact locally balanced K=4 MTM transitions but replacing reserve-backed chain-slot emission with chain-agnostic pre-oracle selection of ten canonical unseen molecules from the complete current-batch MTM trace—quality-first by current LogPI with sequential Tanimoto repulsion among competitive candidates—will make every oracle call compete under the latest feedback instead of evaluating arbitrary accepted or stale states, expose higher-scoring candidates throughout the remaining budget, and increase val_score.",
+  "lifecycle_status": "finalized",
+  "method_references": [
+    {
+      "kind": "paper",
+      "supports": "base method: preserves the decoupled SELFIES-VAE prior, structure-space Tanimoto GP updating, and GP-tilted pCN de novo sampler",
+      "title": "Return of the Latent Space COWBOYS: Re-thinking the use of VAEs for Bayesian Optimisation of Structured Spaces",
+      "url": "https://proceedings.mlr.press/v267/moss25a.html"
+    },
+    {
+      "kind": "code",
+      "supports": "base method: official implementation of the separate generative prior, molecular GP, and pCN proposal loop",
+      "title": "henrymoss/ROTLSC",
+      "url": "https://github.com/henrymoss/ROTLSC"
+    },
+    {
+      "kind": "paper",
+      "supports": "improvement: compound trial generation, importance-weighted trial selection, and backward reference-set acceptance correction adapted to prior-reversible pCN proposals",
+      "title": "The Multiple-Try Method and Local Optimization in Metropolis Sampling",
+      "url": "https://doi.org/10.1080/01621459.2000.10473908"
+    },
+    {
+      "kind": "paper",
+      "supports": "improvement: square-root locally balanced trial weights and guidance for bounding the number of trials, adapted to COWBOYS GP log-potential ratios",
+      "title": "Rapidly Mixing Multiple-try Metropolis Algorithms for Model Selection Problems",
+      "url": "https://proceedings.neurips.cc/paper_files/paper/2022/hash/a600cdf3a53f93bcb85cb37343a8d831-Abstract-Conference.html"
+    },
+    {
+      "kind": "code",
+      "supports": "improvement: official reference implementation of locally balanced multiple-try weighting and trial-count logic",
+      "title": "changwoo-lee/rapidMTM",
+      "url": "https://github.com/changwoo-lee/rapidMTM"
+    },
+    {
+      "kind": "paper",
+      "supports": "improvement: pre-oracle surrogate screening of a dynamically generated molecular pool so limited oracle calls are spent on the most promising candidates",
+      "title": "MolLIBRA: Genetic Molecular Optimization with Multi-Fingerprint Surrogates and Text-Molecule Aligned Critic",
+      "url": "https://arxiv.org/abs/2602.07002"
+    }
+  ],
+  "method_tags": {
+    "acquisition_mechanism": [
+      "logpi-posterior-tilt",
+      "multiple-try-metropolis-selection"
+    ],
+    "base_method": "cowboys",
+    "change_tags": [
+      "mtm-trace-acquisition-prescreening",
+      "chain-agnostic-quality-diverse-emission"
+    ],
+    "learning_mechanism": [
+      "decoupled-structure-gp",
+      "online-tanimoto-gp"
+    ],
+    "paradigm": "latent-bo",
+    "proposal_mechanism": "locally-balanced-multiple-try-pcn",
+    "representation": "selfies-vae-tanimoto-fingerprint"
+  },
+  "metrics": {
+    "accepted_attempts": 1450,
+    "budget_full_attempts": 0,
+    "duplicate_attempts": 0,
+    "duplicate_rate": 0.0,
+    "invalid_attempts": 0,
+    "method_novelty": 0.5261261261261261,
+    "oracle_seconds": 45.00824876315892,
+    "parent_improvement": 0.046567706969880995,
+    "parent_improvement_applicable": true,
+    "per_task": {
+      "deco_hop": {
+        "auc": 0.5728890726191079,
+        "final_top1": 0.5842276864556446,
+        "oracle_seconds": 41.58222389151342,
+        "validity": 1.0,
+        "wall_seconds": 86.34883622592315
+      },
+      "drd2_docking": {
+        "auc": 0.4325013532643347,
+        "final_top1": 0.9251562943144094,
+        "oracle_seconds": 1.467351219151169,
+        "validity": 1.0,
+        "wall_seconds": 43.01021657907404
+      },
+      "median_2": {
+        "auc": 0.1982483824161989,
+        "final_top1": 0.21324508233597947,
+        "oracle_seconds": 0.29108069255016744,
+        "validity": 1.0,
+        "wall_seconds": 39.63588449591771
+      },
+      "sitagliptin_mpo": {
+        "auc": 0.190335449206157,
+        "final_top1": 0.25877205299375194,
+        "oracle_seconds": 0.981350643094629,
+        "validity": 1.0,
+        "wall_seconds": 39.53668089583516
+      },
+      "zaleplon_mpo": {
+        "auc": 0.31475633232194883,
+        "final_top1": 0.3726974864119989,
+        "oracle_seconds": 0.6862423168495297,
+        "validity": 1.0,
+        "wall_seconds": 41.8410141619388
+      }
+    },
+    "proposal_acceptance_efficiency": 1.0,
+    "proposal_attempts": 1450,
+    "sample_efficiency_auc": 0.3417461179655495,
+    "val_score": 0.470819720502357,
+    "validity": 1.0,
+    "wall_seconds": 250.5829820970539
+  },
+  "node_sha": "1edb3c1446a025b45374d89562daecaf326f2846",
+  "operator": "improve",
+  "pair": "COWBOYS latent Bayesian optimization + locally balanced multiple-try SELFIES-VAE pCN generation",
+  "research_parent": "3122e8d21fd8fa0e1f62949d538432998af10bcf",
+  "resource_audit": {
+    "allocation": {
+      "acquired_at": "2026-08-29T04:32:16.390143+00:00",
+      "cpu_cores": 6,
+      "device": "cuda",
+      "enforcement": "slurm-step",
+      "gpu_count": 1,
+      "gpu_id": null,
+      "gpu_memory_mb": 46068,
+      "gpu_pool_id": "0",
+      "memory_mb": 16000,
+      "resource_id": "cuda-0",
+      "resource_index": 0,
+      "run_tag": "new_b",
+      "schema_version": 1,
+      "slot": 1
+    },
+    "compliance_only": true,
+    "device": "cuda",
+    "usage": {
+      "cpu_cores": 6,
+      "cuda_visible_devices": "0",
+      "device": "cuda",
+      "hostname": "agc08",
+      "platform": "Linux-4.18.0-553.148.1.el8_10.x86_64-x86_64-with-glibc2.28",
+      "task_workers": 1,
+      "wall_seconds": 250.5829820970539
+    }
+  },
+  "schema_version": 2,
+  "selection": {
+    "evidence": {
+      "balance_bonus": 1.0,
+      "compensation_score": 0.8272756040597428,
+      "effective_lineage_load": 0,
+      "historical_load": 0,
+      "lineage_best_val_score": 0.424252013532476,
+      "lineage_compensation_weights": {
+        "balance": 0.7,
+        "val_score": 0.3
+      },
+      "lineage_min_val_score": 0.35,
+      "maximum_eligible_lineage_load": 26,
+      "provisional_active_round_reservations": 0,
+      "selected_candidate_sha": "3122e8d21fd8fa0e1f62949d538432998af10bcf",
+      "selected_fingerprint": "0d5ce45ea365d3093aa0d0362cd91129dfbfcea5bf0cb224f6549ae2050ece11",
+      "selected_lineage_root": "3c88717088f4bee9bf08e39d00ce442e974aa6e7",
+      "selector": "lineage_compensation"
+    },
+    "focus_anchor_node": null,
+    "focus_id": null,
+    "human_feedback_ids": [],
+    "human_intervention_ids": [],
+    "intent": {
+      "change_tags": [
+        "mtm-trace-acquisition-prescreening",
+        "chain-agnostic-quality-diverse-emission"
+      ],
+      "expected_effects": [
+        {
+          "direction": "increase",
+          "metric": "val_score",
+          "minimum_effect": 0.005
+        }
+      ],
+      "focus_id": null,
+      "hypothesis": "The recovered parent completes only by enforcing one emitted state per chain and draining reserves that can contain molecules banked under obsolete GP fits, while discarding roughly 560 valid forward and reverse-reference decodes scored by the current LogPI potential each batch; retaining the exact locally balanced K=4 MTM transitions but replacing reserve-backed chain-slot emission with chain-agnostic pre-oracle selection of ten canonical unseen molecules from the complete current-batch MTM trace—quality-first by current LogPI with sequential Tanimoto repulsion among competitive candidates—will make every oracle call compete under the latest feedback instead of evaluating arbitrary accepted or stale states, expose higher-scoring candidates throughout the remaining budget, and increase val_score.",
+      "intent_signature": "5c268b79491bcd828525014ad6ca8129b2e3911c8189c16a168c7be78de565ef",
+      "method_references": [
+        {
+          "kind": "paper",
+          "supports": "improvement: pre-oracle surrogate screening of a dynamically generated molecular pool so limited oracle calls are spent on the most promising candidates",
+          "title": "MolLIBRA: Genetic Molecular Optimization with Multi-Fingerprint Surrogates and Text-Molecule Aligned Critic",
+          "url": "https://arxiv.org/abs/2602.07002"
+        }
+      ],
+      "pair": "COWBOYS latent Bayesian optimization + locally balanced multiple-try SELFIES-VAE pCN generation",
+      "parent_node": "3122e8d21fd8fa0e1f62949d538432998af10bcf",
+      "required_methods": {}
+    },
+    "phase": "regular",
+    "policy_revision": 2,
+    "policy_snapshot_hash": "75e0941d47036de478a72b5c974d4f5a265936744a24769f468ee509b8125e65",
+    "policy_version": "graph-policy-v2",
+    "reason": "quality-gated lineage compensation: 0.7 * low-load balance bonus + 0.3 * lineage-best val_score",
+    "round": 20,
+    "selected_parent": "3122e8d21fd8fa0e1f62949d538432998af10bcf",
+    "shortlist": [
+      {
+        "balance_bonus": 1.0,
+        "compensation_score": 0.8272756040597428,
+        "effective_lineage_load": 0,
+        "fingerprint": "0d5ce45ea365d3093aa0d0362cd91129dfbfcea5bf0cb224f6549ae2050ece11",
+        "historical_load": 0,
+        "lineage_best_val_score": 0.424252013532476,
+        "lineage_root": "3c88717088f4bee9bf08e39d00ce442e974aa6e7",
+        "maximum_eligible_lineage_load": 26,
+        "node_sha": "3122e8d21fd8fa0e1f62949d538432998af10bcf",
+        "pair": "COWBOYS latent Bayesian optimization + locally balanced multiple-try SELFIES-VAE pCN generation",
+        "provisional_active_round_reservations": 0,
+        "sample_efficiency_auc": 0.39504247284586097,
+        "val_score": 0.424252013532476,
+        "val_score_std": 0.0,
+        "validation_count": 1
+      }
+    ],
+    "super_cycle": 10,
+    "ticket_id": "r0020-lineage_compensation-1",
+    "ticket_role": "lineage_compensation"
+  },
+  "standard": true,
+  "target_sha": null,
+  "total_oracle_evaluations": 1500,
+  "validation": {
+    "candidate_fingerprint": "f1edccdf478c6d46542451090185fe0fa8f96363533742378e1152e5a79923ea",
+    "evaluation_contract_error": null,
+    "evaluation_contract_valid": true,
+    "replica_index": 1,
+    "sample_efficiency_auc_std": 0.0,
+    "successful_replica_count": 1,
+    "trusted_execution": true,
+    "val_score_std": 0.0
+  }
+}

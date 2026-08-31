@@ -1,0 +1,265 @@
+{
+  "artifact_sha": "fd152f2",
+  "edge_type": "research_parent",
+  "effects": {
+    "analyzer_verdict": "confirmed",
+    "expected_effects": [
+      {
+        "direction": "increase",
+        "metric": "val_score",
+        "minimum_effect": 0.01
+      }
+    ],
+    "mechanism_verdict": "supported",
+    "observed_effects": [
+      {
+        "current": 0.426909556868791,
+        "delta": 0.030387308317542994,
+        "direction": "increase",
+        "metric": "val_score",
+        "minimum_effect": 0.01,
+        "outcome": "supported",
+        "parent": 0.396522248551248
+      }
+    ],
+    "overall_outcome": "improved",
+    "schema_version": 1,
+    "val_score_delta": 0.030387308317542994
+  },
+  "evaluation_status": "ok",
+  "finalized_at": "2026-08-28T21:32:42.194547+00:00",
+  "finding": "confirmed — val_score increased from 0.396522 to 0.426910, exceeding the registered +0.01 effect; the five-view local-mixture qLogEI path executed in 5/5 tasks and all 29 batches per task, with Top-1 changes of zaleplon 0.347209→0.464991, deco 0.562198→0.567552, DRD2 0.698478→0.663035 (severe regression), median 0.177715→0.174874, and sitagliptin 0.197012→0.264097; mean AUC improved from 0.315553 to 0.329827, duplicate and invalid rates remained zero, while wall time increased from 809.7 to 2769.2 seconds under correctly routed CUDA execution.",
+  "hypothesis": "The parent's single Morgan-count Tanimoto GP produces qLogEI values with little or negative relationship to realized batch maxima and collapses into extreme negative tails after rare hits, so replacing it inside the unchanged joint-pCN generator with a prequential candidate-local mixture of complementary Tanimoto GPs—gated by neighborhood leave-one-out predictive likelihood and combined as model-averaged joint qLogEI—will make every feedback batch trust the structural view that is locally predictive rather than one globally miscalibrated kernel, route oracle calls to higher-scoring de novo molecules, and increase val_score.",
+  "lifecycle_status": "finalized",
+  "method_references": [
+    {
+      "kind": "paper",
+      "supports": "base method: decoupled SELFIES-VAE generation, structure-space GP updating, and pCN sampling under constrained oracle budgets",
+      "title": "Return of the Latent Space COWBOYS: Re-thinking the use of VAEs for Bayesian Optimisation of Structured Spaces",
+      "url": "https://proceedings.mlr.press/v267/moss25a.html"
+    },
+    {
+      "kind": "code",
+      "supports": "base method: official COWBOYS implementation of the decoupled VAE/GP and pCN proposal loop",
+      "title": "henrymoss/ROTLSC",
+      "url": "https://github.com/henrymoss/ROTLSC"
+    },
+    {
+      "kind": "paper",
+      "supports": "improvement: numerically stable log-domain expected-improvement formulations, including the parallel qLogEI family",
+      "title": "Unexpected Improvements to Expected Improvement for Bayesian Optimization",
+      "url": "https://proceedings.neurips.cc/paper_files/paper/2023/hash/419f72cbd568ad62183f8132a3605a2a-Abstract-Conference.html"
+    },
+    {
+      "kind": "code",
+      "supports": "improvement: official qLogExpectedImprovement implementation primitives for joint Monte Carlo batch acquisition",
+      "title": "BoTorch",
+      "url": "https://github.com/meta-pytorch/botorch"
+    },
+    {
+      "kind": "paper",
+      "supports": "improvement: multi-fingerprint Gaussian-process surrogate ensembling with adaptive selection of task-appropriate structural views before oracle calls",
+      "title": "MolLIBRA: Genetic Molecular Optimization with Multi-Fingerprint Surrogates and Text-Molecule Aligned Critic",
+      "url": "https://arxiv.org/abs/2602.07002"
+    }
+  ],
+  "method_tags": {
+    "acquisition_mechanism": [
+      "qlogei",
+      "joint-batch-expected-improvement"
+    ],
+    "base_method": "cowboys",
+    "change_tags": [
+      "candidate-local-multifingerprint-tanimoto-stacking",
+      "posterior-mixture-joint-qlogei"
+    ],
+    "learning_mechanism": [
+      "decoupled-vae-gp",
+      "online-tanimoto-gp"
+    ],
+    "paradigm": "latent-bo",
+    "proposal_mechanism": "qlogei-joint-batch-pcn",
+    "representation": "selfies-vae-tanimoto-fingerprint"
+  },
+  "metrics": {
+    "accepted_attempts": 1450,
+    "budget_full_attempts": 0,
+    "duplicate_attempts": 0,
+    "duplicate_rate": 0.0,
+    "invalid_attempts": 0,
+    "method_novelty": 0.5800000000000001,
+    "oracle_seconds": 14.37027281569317,
+    "parent_improvement": 0.030387308317542994,
+    "parent_improvement_applicable": true,
+    "per_task": {
+      "deco_hop": {
+        "auc": 0.5608879192586248,
+        "final_top1": 0.5675521821631879,
+        "oracle_seconds": 9.894930254202336,
+        "validity": 1.0,
+        "wall_seconds": 560.9947311040014
+      },
+      "drd2_docking": {
+        "auc": 0.33433324645751095,
+        "final_top1": 0.6630345465378086,
+        "oracle_seconds": 1.6093489846680313,
+        "validity": 1.0,
+        "wall_seconds": 550.0186965470202
+      },
+      "median_2": {
+        "auc": 0.17438136987522398,
+        "final_top1": 0.17487383194804795,
+        "oracle_seconds": 0.391708854585886,
+        "validity": 1.0,
+        "wall_seconds": 552.4006176048424
+      },
+      "sitagliptin_mpo": {
+        "auc": 0.173296124757321,
+        "final_top1": 0.2640966687196345,
+        "oracle_seconds": 1.333734973333776,
+        "validity": 1.0,
+        "wall_seconds": 542.7657232722268
+      },
+      "zaleplon_mpo": {
+        "auc": 0.406238276876023,
+        "final_top1": 0.46499055497527714,
+        "oracle_seconds": 1.1405497489031404,
+        "validity": 1.0,
+        "wall_seconds": 562.7972290720791
+      }
+    },
+    "proposal_acceptance_efficiency": 1.0,
+    "proposal_attempts": 1450,
+    "sample_efficiency_auc": 0.3298273874449408,
+    "val_score": 0.426909556868791,
+    "validity": 1.0,
+    "wall_seconds": 2769.2361389589496
+  },
+  "node_sha": "fd152f287445dafba291089df7510b2837189ded",
+  "operator": "improve",
+  "pair": "COWBOYS latent Bayesian optimization + direct joint-qLogEI SELFIES-VAE pCN batch generation",
+  "research_parent": "532a51be1eaeab0c515614e362c68f894226f991",
+  "resource_audit": {
+    "allocation": {
+      "acquired_at": "2026-08-28T20:36:56.096504+00:00",
+      "cpu_cores": 6,
+      "device": "cuda",
+      "enforcement": "slurm-step",
+      "gpu_count": 1,
+      "gpu_id": null,
+      "gpu_memory_mb": 46068,
+      "gpu_pool_id": "0",
+      "memory_mb": 16000,
+      "resource_id": "cuda-0",
+      "resource_index": 0,
+      "run_tag": "new_b",
+      "schema_version": 1,
+      "slot": 1
+    },
+    "compliance_only": true,
+    "device": "cuda",
+    "usage": {
+      "cpu_cores": 6,
+      "cuda_visible_devices": "0",
+      "device": "cuda",
+      "hostname": "agc08",
+      "platform": "Linux-4.18.0-553.148.1.el8_10.x86_64-x86_64-with-glibc2.28",
+      "task_workers": 1,
+      "wall_seconds": 2769.2361389589496
+    }
+  },
+  "schema_version": 2,
+  "selection": {
+    "evidence": {
+      "balance_bonus": 1.0,
+      "compensation_score": 0.8189566745653744,
+      "effective_lineage_load": 0,
+      "historical_load": 0,
+      "lineage_best_val_score": 0.396522248551248,
+      "lineage_compensation_weights": {
+        "balance": 0.7,
+        "val_score": 0.3
+      },
+      "lineage_min_val_score": 0.35,
+      "maximum_eligible_lineage_load": 18,
+      "provisional_active_round_reservations": 0,
+      "selected_candidate_sha": "532a51be1eaeab0c515614e362c68f894226f991",
+      "selected_fingerprint": "8a54bd55d5c89f1b5d952666ffd666959f3db48105d6d7c1a9bafc61ea6be83f",
+      "selected_lineage_root": "532a51be1eaeab0c515614e362c68f894226f991",
+      "selector": "lineage_compensation"
+    },
+    "focus_anchor_node": null,
+    "focus_id": null,
+    "human_feedback_ids": [],
+    "human_intervention_ids": [],
+    "intent": {
+      "change_tags": [
+        "candidate-local-multifingerprint-tanimoto-stacking",
+        "posterior-mixture-joint-qlogei"
+      ],
+      "expected_effects": [
+        {
+          "direction": "increase",
+          "metric": "val_score",
+          "minimum_effect": 0.01
+        }
+      ],
+      "focus_id": null,
+      "hypothesis": "The parent's single Morgan-count Tanimoto GP produces qLogEI values with little or negative relationship to realized batch maxima and collapses into extreme negative tails after rare hits, so replacing it inside the unchanged joint-pCN generator with a prequential candidate-local mixture of complementary Tanimoto GPs—gated by neighborhood leave-one-out predictive likelihood and combined as model-averaged joint qLogEI—will make every feedback batch trust the structural view that is locally predictive rather than one globally miscalibrated kernel, route oracle calls to higher-scoring de novo molecules, and increase val_score.",
+      "intent_signature": "7a1857a2d23409badb03bbdab9a4acfcc5f283cf8e047eb529b3bafbace0ad2e",
+      "method_references": [
+        {
+          "kind": "paper",
+          "supports": "improvement: multi-fingerprint Gaussian-process surrogate ensembling with adaptive selection of task-appropriate structural views before oracle calls",
+          "title": "MolLIBRA: Genetic Molecular Optimization with Multi-Fingerprint Surrogates and Text-Molecule Aligned Critic",
+          "url": "https://arxiv.org/abs/2602.07002"
+        }
+      ],
+      "pair": "COWBOYS latent Bayesian optimization + direct joint-qLogEI SELFIES-VAE pCN batch generation",
+      "parent_node": "532a51be1eaeab0c515614e362c68f894226f991",
+      "required_methods": {}
+    },
+    "phase": "regular",
+    "policy_revision": 2,
+    "policy_snapshot_hash": "532cecba6a1b65bcd5e36e78b5dfcd4529cb5c1ab4f61436176a7687c45773cf",
+    "policy_version": "graph-policy-v2",
+    "reason": "quality-gated lineage compensation: 0.7 * low-load balance bonus + 0.3 * lineage-best val_score",
+    "round": 16,
+    "selected_parent": "532a51be1eaeab0c515614e362c68f894226f991",
+    "shortlist": [
+      {
+        "balance_bonus": 1.0,
+        "compensation_score": 0.8189566745653744,
+        "effective_lineage_load": 0,
+        "fingerprint": "8a54bd55d5c89f1b5d952666ffd666959f3db48105d6d7c1a9bafc61ea6be83f",
+        "historical_load": 0,
+        "lineage_best_val_score": 0.396522248551248,
+        "lineage_root": "532a51be1eaeab0c515614e362c68f894226f991",
+        "maximum_eligible_lineage_load": 18,
+        "node_sha": "532a51be1eaeab0c515614e362c68f894226f991",
+        "pair": "COWBOYS latent Bayesian optimization + direct joint-qLogEI SELFIES-VAE pCN batch generation",
+        "provisional_active_round_reservations": 0,
+        "sample_efficiency_auc": 0.3155526400502534,
+        "val_score": 0.396522248551248,
+        "val_score_std": 0.0,
+        "validation_count": 1
+      }
+    ],
+    "super_cycle": 8,
+    "ticket_id": "r0016-lineage_compensation-1",
+    "ticket_role": "lineage_compensation"
+  },
+  "standard": true,
+  "target_sha": null,
+  "total_oracle_evaluations": 1500,
+  "validation": {
+    "candidate_fingerprint": "729a202548aaf47631ddd3ccbc92451c3ae31120f0f9df9295fe103854aa46e6",
+    "evaluation_contract_error": null,
+    "evaluation_contract_valid": true,
+    "replica_index": 1,
+    "sample_efficiency_auc_std": 0.0,
+    "successful_replica_count": 1,
+    "trusted_execution": true,
+    "val_score_std": 0.0
+  }
+}

@@ -1,0 +1,284 @@
+{
+  "artifact_sha": "6a3003f",
+  "edge_type": "research_parent",
+  "effects": {
+    "analyzer_verdict": "confirmed",
+    "expected_effects": [
+      {
+        "direction": "increase",
+        "metric": "val_score",
+        "minimum_effect": 0.005
+      }
+    ],
+    "mechanism_verdict": "supported",
+    "observed_effects": [
+      {
+        "current": 0.489338916887343,
+        "delta": 0.020061220426601967,
+        "direction": "increase",
+        "metric": "val_score",
+        "minimum_effect": 0.005,
+        "outcome": "supported",
+        "parent": 0.469277696460741
+      }
+    ],
+    "overall_outcome": "improved",
+    "schema_version": 1,
+    "val_score_delta": 0.020061220426601967
+  },
+  "evaluation_status": "ok",
+  "finalized_at": "2026-08-27T18:28:07.018773+00:00",
+  "finding": "confirmed — The tail-resolved LogPI/MH mechanism executed in all five runs and eliminated the diagnosed saturation: batches accepting all 840 pCN moves fell from 64/145 to 0/145 and cross-task repeated optimizer proposals fell from 651/1,450 to 62/1,450; val_score increased from 0.469277696460741 to 0.489338916887343 (+0.020061220426602, exceeding the registered +0.005), with Top-1 gains on deco_hop, drd2_docking, median_2, and sitagliptin_mpo but a -0.055429510711764 regression on zaleplon_mpo, while macro AUC rose by 0.038675501784294 and duplicate/invalid rates remained zero.",
+  "hypothesis": "Because probability-space erf evaluation floors posterior PI at 1e-12, causing 64 of 145 normal batches to accept all 840 pCN moves and 651 of 1,450 proposals to recur across tasks, replacing clipped probability averaging with raw-target Gaussian log-CDF/log-sum-exp posterior LogPI and eligibility-safe unbounded MH states while retaining the confirmed persistent stochastic-decoder chains will keep late proposals ordered by task-local BARK feedback instead of diffusing as a shared prior walk and increase val_score.",
+  "lifecycle_status": "finalized",
+  "method_references": [
+    {
+      "kind": "paper",
+      "supports": "base method: separately trained SELFIES-VAE generator and structure-space GP combined by a Bayesian update, with de novo proposals drawn by pCN MCMC",
+      "title": "Return of the Latent Space COWBOYS: Re-thinking the use of VAEs for Bayesian Optimisation of Structured Spaces",
+      "url": "https://proceedings.mlr.press/v267/moss25a.html"
+    },
+    {
+      "kind": "code",
+      "supports": "base method: official COWBOYS implementation of the decoupled surrogate, LogPI acquisition, and pCN proposal loop",
+      "title": "ROTLSC",
+      "url": "https://github.com/henrymoss/ROTLSC"
+    },
+    {
+      "kind": "paper",
+      "supports": "improvement: tree-agreement Gaussian-process kernels and MCMC uncertainty over both function values and tree structure for sparse mixed-feature feedback",
+      "title": "BARK: A Fully Bayesian Tree Kernel for Black-box Optimization",
+      "url": "https://proceedings.mlr.press/v267/boyne25a.html"
+    },
+    {
+      "kind": "code",
+      "supports": "improvement: official implementation of BARK tree-kernel construction and posterior MCMC; only these surrogate components are adapted, while COWBOYS pCN remains the acquisition optimizer",
+      "title": "TobyBoyne/bark",
+      "url": "https://github.com/TobyBoyne/bark"
+    }
+  ],
+  "method_tags": {
+    "acquisition_mechanism": [
+      "posterior-averaged-logpi"
+    ],
+    "base_method": "cowboys",
+    "change_tags": [
+      "tail-resolved-log-domain-bark-pcn"
+    ],
+    "learning_mechanism": [
+      "fully-bayesian-tree-kernel",
+      "tree-structure-mcmc",
+      "decoupled-generator-surrogate"
+    ],
+    "paradigm": "latent-bo",
+    "proposal_mechanism": "bark-posterior-tilted-pcn",
+    "representation": "brics-fragment-incidence-mixed-descriptors"
+  },
+  "metrics": {
+    "accepted_attempts": 1450,
+    "budget_full_attempts": 0,
+    "duplicate_attempts": 0,
+    "duplicate_rate": 0.0,
+    "invalid_attempts": 0,
+    "method_novelty": 0.2227586206896552,
+    "oracle_seconds": 12.476371587079484,
+    "parent_improvement": 0.020061220426601967,
+    "parent_improvement_applicable": true,
+    "per_task": {
+      "deco_hop": {
+        "auc": 0.576188968710555,
+        "final_top1": 0.5797903319743739,
+        "oracle_seconds": 9.898655803059228,
+        "validity": 1.0,
+        "wall_seconds": 152.1860912629636
+      },
+      "drd2_docking": {
+        "auc": 0.8409070453720497,
+        "final_top1": 0.9775821276778668,
+        "oracle_seconds": 0.9366243008989841,
+        "validity": 1.0,
+        "wall_seconds": 140.95249801396858
+      },
+      "median_2": {
+        "auc": 0.18200447260130392,
+        "final_top1": 0.19863390539689427,
+        "oracle_seconds": 0.2231495450832881,
+        "validity": 1.0,
+        "wall_seconds": 140.1390156400157
+      },
+      "sitagliptin_mpo": {
+        "auc": 0.18990239391331162,
+        "final_top1": 0.29098536688901655,
+        "oracle_seconds": 0.7864361210376956,
+        "validity": 1.0,
+        "wall_seconds": 141.24390456499532
+      },
+      "zaleplon_mpo": {
+        "auc": 0.3841944371090832,
+        "final_top1": 0.39970285249856186,
+        "oracle_seconds": 0.6315058170002885,
+        "validity": 1.0,
+        "wall_seconds": 147.46284597500926
+      }
+    },
+    "proposal_acceptance_efficiency": 1.0,
+    "proposal_attempts": 1450,
+    "sample_efficiency_auc": 0.4346394635412607,
+    "val_score": 0.489338916887343,
+    "validity": 1.0,
+    "wall_seconds": 722.2119335819734
+  },
+  "node_sha": "6a3003f42c19481e9fd1c1c5e9d6fb3e28a0b840",
+  "operator": "improve",
+  "pair": "COWBOYS latent Bayesian optimization + BRICS-fragment/descriptor BARK-GP-tilted SELFIES-VAE pCN generation",
+  "research_parent": "791aabcf56e31ad60a722b76edfff7ff514fb070",
+  "resource_audit": {
+    "allocation": {
+      "acquired_at": "2026-08-27T18:05:34.348732+00:00",
+      "cpu_cores": 6,
+      "device": "cuda",
+      "enforcement": "slurm-step",
+      "gpu_count": 1,
+      "gpu_id": null,
+      "gpu_memory_mb": 46068,
+      "gpu_pool_id": "2",
+      "memory_mb": 16000,
+      "resource_id": "cuda-2",
+      "resource_index": 2,
+      "run_tag": "new_b",
+      "schema_version": 1,
+      "slot": 1
+    },
+    "compliance_only": true,
+    "device": "cuda",
+    "usage": {
+      "cpu_cores": 6,
+      "cuda_visible_devices": "0",
+      "device": "cuda",
+      "hostname": "agc07",
+      "platform": "Linux-4.18.0-553.148.1.el8_10.x86_64-x86_64-with-glibc2.28",
+      "task_workers": 1,
+      "wall_seconds": 722.2119335819734
+    }
+  },
+  "schema_version": 2,
+  "selection": {
+    "evidence": {
+      "balance_bonus": 0.6666666666666667,
+      "compensation_score": 0.607449975604889,
+      "effective_lineage_load": 3,
+      "historical_load": 3,
+      "lineage_best_val_score": 0.469277696460741,
+      "lineage_compensation_weights": {
+        "balance": 0.7,
+        "val_score": 0.3
+      },
+      "lineage_min_val_score": 0.35,
+      "maximum_eligible_lineage_load": 8,
+      "provisional_active_round_reservations": 0,
+      "selected_candidate_sha": "791aabcf56e31ad60a722b76edfff7ff514fb070",
+      "selected_fingerprint": "7e57ae1f771947c57d7709e1c23b09460b70607c22bd8e9bfe8814a68ebf7476",
+      "selected_lineage_root": "ab6cc277cc66af48fcc9e44745613aa826500819",
+      "selector": "lineage_compensation"
+    },
+    "focus_anchor_node": null,
+    "focus_id": null,
+    "human_feedback_ids": [],
+    "human_intervention_ids": [],
+    "intent": {
+      "change_tags": [
+        "tail-resolved-log-domain-bark-pcn"
+      ],
+      "expected_effects": [
+        {
+          "direction": "increase",
+          "metric": "val_score",
+          "minimum_effect": 0.005
+        }
+      ],
+      "focus_id": null,
+      "hypothesis": "Because probability-space erf evaluation floors posterior PI at 1e-12, causing 64 of 145 normal batches to accept all 840 pCN moves and 651 of 1,450 proposals to recur across tasks, replacing clipped probability averaging with raw-target Gaussian log-CDF/log-sum-exp posterior LogPI and eligibility-safe unbounded MH states while retaining the confirmed persistent stochastic-decoder chains will keep late proposals ordered by task-local BARK feedback instead of diffusing as a shared prior walk and increase val_score.",
+      "intent_signature": "cb5f08b2cd74572ce806a4a0b5eeb081c58ecf9e9097dec9e1059cdedab3399d",
+      "method_references": [],
+      "pair": "COWBOYS latent Bayesian optimization + BRICS-fragment/descriptor BARK-GP-tilted SELFIES-VAE pCN generation",
+      "parent_node": "791aabcf56e31ad60a722b76edfff7ff514fb070",
+      "required_methods": {}
+    },
+    "phase": "regular",
+    "policy_revision": 0,
+    "policy_snapshot_hash": "9f13691c8f51f7143fdcc33fdccc2a6a728b4a5a8e473a8829538d42c7fefcf8",
+    "policy_version": "graph-policy-v2",
+    "reason": "quality-gated lineage compensation: 0.7 * low-load balance bonus + 0.3 * lineage-best val_score",
+    "round": 8,
+    "selected_parent": "791aabcf56e31ad60a722b76edfff7ff514fb070",
+    "shortlist": [
+      {
+        "balance_bonus": 0.6666666666666667,
+        "compensation_score": 0.607449975604889,
+        "effective_lineage_load": 3,
+        "fingerprint": "7e57ae1f771947c57d7709e1c23b09460b70607c22bd8e9bfe8814a68ebf7476",
+        "historical_load": 3,
+        "lineage_best_val_score": 0.469277696460741,
+        "lineage_root": "ab6cc277cc66af48fcc9e44745613aa826500819",
+        "maximum_eligible_lineage_load": 8,
+        "node_sha": "791aabcf56e31ad60a722b76edfff7ff514fb070",
+        "pair": "COWBOYS latent Bayesian optimization + BRICS-fragment/descriptor BARK-GP-tilted SELFIES-VAE pCN generation",
+        "provisional_active_round_reservations": 0,
+        "sample_efficiency_auc": 0.3959639617569663,
+        "val_score": 0.469277696460741,
+        "val_score_std": 0.0,
+        "validation_count": 1
+      },
+      {
+        "balance_bonus": 0.6666666666666667,
+        "compensation_score": 0.607449975604889,
+        "effective_lineage_load": 3,
+        "fingerprint": "66ced43a78de08ea2cd834220a4d3ef02db477085d1c0665452016bc0cb6c0b4",
+        "historical_load": 3,
+        "lineage_best_val_score": 0.469277696460741,
+        "lineage_root": "ab6cc277cc66af48fcc9e44745613aa826500819",
+        "maximum_eligible_lineage_load": 8,
+        "node_sha": "ab6cc277cc66af48fcc9e44745613aa826500819",
+        "pair": "COWBOYS latent Bayesian optimization + BRICS-fragment/descriptor BARK-GP-tilted SELFIES-VAE pCN generation",
+        "provisional_active_round_reservations": 0,
+        "sample_efficiency_auc": 0.3186060848829918,
+        "val_score": 0.442425490196777,
+        "val_score_std": 0.0,
+        "validation_count": 1
+      },
+      {
+        "balance_bonus": 0.6666666666666667,
+        "compensation_score": 0.607449975604889,
+        "effective_lineage_load": 3,
+        "fingerprint": "92822dbbffad1c389c18e67e25b7bc599297f9a748188cc7993e314eee9a810e",
+        "historical_load": 3,
+        "lineage_best_val_score": 0.469277696460741,
+        "lineage_root": "ab6cc277cc66af48fcc9e44745613aa826500819",
+        "maximum_eligible_lineage_load": 8,
+        "node_sha": "6980bb1e13f42f565b88b130bff3d06f92c19b96",
+        "pair": "COWBOYS latent Bayesian optimization + BRICS-fragment/descriptor BARK-GP-tilted SELFIES-VAE pCN generation",
+        "provisional_active_round_reservations": 0,
+        "sample_efficiency_auc": 0.3236396208825257,
+        "val_score": 0.381551795205454,
+        "val_score_std": 0.0,
+        "validation_count": 1
+      }
+    ],
+    "super_cycle": 4,
+    "ticket_id": "r0008-lineage_compensation-1",
+    "ticket_role": "lineage_compensation"
+  },
+  "standard": true,
+  "target_sha": null,
+  "total_oracle_evaluations": 1500,
+  "validation": {
+    "candidate_fingerprint": "ea70e2f4672ff7a3bcb68a96cceb44757110007d7be4c70fd8cd2794d2c26bf9",
+    "evaluation_contract_error": null,
+    "evaluation_contract_valid": true,
+    "replica_index": 1,
+    "sample_efficiency_auc_std": 0.0,
+    "successful_replica_count": 1,
+    "trusted_execution": true,
+    "val_score_std": 0.0
+  }
+}

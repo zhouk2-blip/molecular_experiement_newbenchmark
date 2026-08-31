@@ -1,0 +1,15 @@
+{
+  "schema_version": 1,
+  "verdict": "refuted",
+  "finding": "val_score fell from 0.570079 to 0.481097 (delta -0.088982 versus the registered +0.005 effect) and violated the focus's no-regression condition: terminal Top-1 changed by +0.037429 Zaleplon, +0.003437 Deco Hop, +0.014979 DRD2, +0.002131 Median, but -0.502886 Sitagliptin; mean AUC rose only from 0.404111 to 0.411892. The task-agnostic controller mechanically satisfied its safety limits—29/145 strictly gated challenger batches, 42 challenger calls with a per-batch maximum of two, all 30 protected-endgame batches exactly equal to control, 55 real-record checkpoints, zero whole-batch probes, and no task-identity access—but no saturation lock was confirmed in any task, so it improved four landscapes by sacrificing the already-solved bimodal landscape the focus explicitly required it to preserve.",
+  "possible_failure_causes": [
+    "The nominal control was not a protected counterfactual: when challenger molecules displaced up to two calls, the control optimizer still observed those challenger labels while its displaced proposals were marked seen, so early substitutions could permanently redirect control fine-tuning before the protected endgame.",
+    "The Tukey upper-cluster lock can preserve only a separated record reached within the current trajectory; Sitagliptin never approached the parent's solved basin, no provisional lock armed, and record checkpoints were therefore never restored despite the catastrophic miss.",
+    "The rebuilt prepared artifact had content hash 6846b31a... versus the finalized slot-1 fixed-step artifact's 63bf1214... and differed from the parent artifact, so generator nondeterminism confounds how much of the Sitagliptin loss came from adaptation versus the starting prior."
+  ],
+  "applicability_conditions": [
+    "Variance control requires a genuinely independent shadow control whose own selected labels and generator state remain recoverable after challenger experiments, not merely an endgame switch to a control already trained on pooled outcomes.",
+    "A saturation safeguard must be able to retain and compare multiple record-attaining checkpoints before a separated upper cluster is confirmed; a lock that never arms cannot protect a missed bimodal basin.",
+    "Per-objective nonnegative terminal deltas must be evaluated with a byte-identical prepared generator before attributing cross-landscape consistency to score-stream adaptation."
+  ]
+}

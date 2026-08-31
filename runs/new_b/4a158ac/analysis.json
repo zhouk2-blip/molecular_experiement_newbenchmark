@@ -1,0 +1,17 @@
+{
+  "schema_version": 1,
+  "verdict": "refuted",
+  "finding": "Against parent 4ff30cfc9fa80d819d94400424e796528caf4573, four all-label independent flow populations lowered val_score by 0.070841 to 0.499239, missing the registered +0.005 effect: terminal Top-1 deltas were +0.022920 Zaleplon, -0.023820 Deco, +0.022639 DRD2, +0.015017 Median, and -0.390961 Sitagliptin. Mean AUC rose 0.032893 to 0.437004 only because a +0.346201 DRD2 AUC delta outweighed negative Deco, Median, and Sitagliptin deltas. All 1500 calls were valid and unique; every population received all 290 labels on every task, final model hashes were distinct, selections were broadly balanced, and per-task wall times of 460-648 seconds remained far below 3600, so the run cleanly demonstrates that compute-scaled RNG breadth was exercised but ineffective for consistency. The child also rebuilt a different 16000-step artifact and all trajectories diverged from the parent at evaluation 11, confounding population-only attribution.",
+  "possible_failure_causes": [
+    "Independent seeds did not create independent search semantics: all four populations shared the same prepared prior, real-label stream, generator objective, proposal channels, and selector family, so distinct model hashes could still concentrate on correlated molecular support and miss the same rare Sitagliptin basin.",
+    "The pooled selector provided no protected control quota: population zero supplied only 61 of 290 Sitagliptin calls while the three replicas supplied 229, so breadth replaced most of the nominal control opportunities and collapsed the historically solved objective.",
+    "Pooling only each population's already-selected ten proposals exposed forty outer candidates but inherited four separately filtered local pools; cross-population selection therefore could not recover promising molecules discarded inside another population before the global comparison.",
+    "Source-keyed preparation trained 16000 rather than the parent's 15800 steps and produced a different artifact, causing every child trajectory to diverge at evaluation 11 and preventing a clean attribution of the three gains or two losses to replicated generation alone."
+  ],
+  "applicability_conditions": [
+    "Compute-scaled populations need structural diversity such as distinct persistent checkpoints, proposal objectives, or deliberately decorrelated internal search paths; RNG isolation plus identical all-label updates is insufficient evidence of support diversity.",
+    "A reliable population pool should reserve the inherited control-selected batch or a substantial control quota before replicas compete for extra calls, especially on landscapes with rare late breakthroughs.",
+    "A genuinely global compute-scaled selector should compare larger preselection candidate pools from every population rather than only ten locally filtered endpoints per population, while keeping the acquisition rule itself unchanged.",
+    "Parent comparisons require a byte-identical prepared artifact or a matched one-population control on the rebuilt artifact, and acceptance must reject mean-efficiency gains that coincide with regression on a solved objective."
+  ]
+}

@@ -1,0 +1,11 @@
+{
+  "schema_version": 1,
+  "verdict": "inconclusive",
+  "finding": "The operator/build interruption occurred before protected evaluation, leaving val_score, all Top-1 scores, registered diagnostics, and time unavailable; the connected-core mechanism executed in 0 of 5 runs, both pre-registered effects are untestable, and CUDA/resource compliance cannot be audited.",
+  "possible_failure_causes": [
+    "The operator/build step was interrupted before preparation or evaluation produced summary, task, run-log, resource-allocation, or resource-usage artifacts; this is a retryable infrastructure interruption rather than evidence against the algorithm."
+  ],
+  "applicability_conditions": [
+    "Retry the unchanged candidate through all five fresh Objective Sessions under the fixed slurm-step CUDA profile, with tensor work on logical cuda:0, before judging val_score or the connected-core mechanism."
+  ]
+}

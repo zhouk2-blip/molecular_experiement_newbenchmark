@@ -1,0 +1,14 @@
+{
+  "schema_version": 1,
+  "verdict": "inconclusive",
+  "finding": "The valid 1500-call retry yielded val_score 0.517243871840992 and Top-1s zaleplon_mpo=0.41624866741772837, deco_hop=0.6036206561832653, drd2_docking=0.9999962215908926, median_2=0.1990851041470709, and sitagliptin_mpo=0.36726870986600274, but its RETRYABLE parent has no protected scores, so objective and per-task deltas, any severe regression, both registered effect deltas, and time comparison are undefined; the connected-core mechanism executed in 5 of 5 runs, although the rare-hit gated regime executed in 0 of 5, while current macro AUC was 0.44065799296470526, duplicate and invalid rates were zero, wall time was 275.3037767140195 seconds, and CUDA routed correctly to logical cuda:0 with no affecting resource breach.",
+  "possible_failure_causes": [
+    "Parent a5c726851feaf505f6f1aba72fdab3d7c55f7c34 ended RETRYABLE before evaluation and published no summary or task scores, leaving no protected baseline for either registered effect.",
+    "All 145 proposal rounds were classified dense rather than gated, so the hypothesized conversion of a lone rare hit was never exercised; aggregate source logs and optimizer-only trajectory labels also prevent causal attribution of Top-1 gains to the constrained channel.",
+    "Local screening rejected 1199 invalid decoded candidates before batch emission, so the zero evaluator invalid rate reflects effective filtering rather than intrinsically near-perfect generator validity."
+  ],
+  "applicability_conditions": [
+    "Confirmation requires a protected comparable parent or ablation, ideally with proposal-source attribution, so val_score, every Top-1, registered diagnostics, and time have defined mechanism-specific comparisons.",
+    "The rare-hit claim is most transferable when an objective enters the gated regime and its distinguished hits share a connected MCS or BRICS block that can be retained while surrounding structure is re-refined."
+  ]
+}

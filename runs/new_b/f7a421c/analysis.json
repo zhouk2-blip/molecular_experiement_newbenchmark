@@ -1,0 +1,17 @@
+{
+  "schema_version": 1,
+  "verdict": "refuted",
+  "finding": "Against parent 4ff30cfc9fa80d819d94400424e796528caf4573, root-local checkpoint-beam polishing lowered val_score by 0.061788 to 0.508292 and failed the registered +0.005 terminal effect, while mean AUC rose 0.005504 to 0.409615 and narrowly met its +0.005 diagnostic effect: Top-1 deltas were +0.011298 Zaleplon, +0.004540 Deco, -0.007841 DRD2, +0.004204 Median, and -0.321140 Sitagliptin. The mechanism was strongly active across all 145 batches, performing 176156 depth attempts and 112495 free surrogate pseudo-queries over all 9280 protected roots, replacing 7756 second-sibling slots and contributing 694 of 1450 oracle selections, with zero endpoint, cardinality, slot, or RNG-restoration failures; suite wall time rose from 912.5 to 3476.9 seconds but every task remained far below its 3600-second budget, so this substantively refutes repeated GP-mean local polishing rather than compute scaling or activation, subject to a different rebuilt prepared artifact.",
+  "possible_failure_causes": [
+    "Repeatedly optimizing the same GP mean created a surrogate Goodhart loop: 8049 of 9280 roots produced a surrogate-improving beam candidate and 7756 original siblings were replaced, yet the large pseudo-label advantage did not transfer to terminal oracle score.",
+    "Beam candidates were scored by the same sparse-label surrogate family that later supplied unchanged LogEI selection, so model error could be reinforced twice; 694 beam candidates consumed 47.9% of all oracle calls, including 172 of 290 Sitagliptin calls where Top-1 fell 0.321140.",
+    "Uniform root-local depth expanded computation around the existing 64 endpoints without creating independent global populations; it searched each local trajectory more deeply but could repeatedly refine correlated or misranked neighborhoods instead of broadening support.",
+    "The child rebuilt a different source-keyed prepared artifact, training 15925 versus the parent's 15800 steps with different model and anchor hashes, so the exact magnitude of the beam-only effect remains confounded by generator-prior variation."
+  ],
+  "applicability_conditions": [
+    "Deep surrogate polishing should continue only while observed surrogate-versus-oracle rank agreement supports multi-step pseudo-label refinement; degrading agreement should cap depth or redirect compute to an independent population rather than another local step.",
+    "Free compute is still available—the slowest task took 801.9 seconds against 3600—but it should buy genuinely independent search breadth or generator learning, not repeated optimization of one surrogate prediction over the same protected roots.",
+    "A clean causal retest requires the identical frozen prepared artifact or a matched unchanged-control run on the child's artifact, plus direct oracle outcome accounting for polished versus inherited siblings.",
+    "The same-cardinality graft is safest only when surrogate gains on deeper descendants remain calibrated out of sample; sparse or bimodal Sitagliptin-like landscapes require a protected inherited population so local pseudo-optimization cannot dominate the oracle budget."
+  ]
+}

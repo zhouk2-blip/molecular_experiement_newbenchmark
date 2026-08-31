@@ -1,0 +1,240 @@
+{
+  "artifact_sha": "e98094c",
+  "edge_type": "research_root",
+  "effects": {
+    "analyzer_verdict": "inconclusive",
+    "expected_effects": [
+      {
+        "direction": "increase",
+        "metric": "val_score",
+        "minimum_effect": 0.005
+      },
+      {
+        "direction": "increase",
+        "metric": "sample_efficiency_auc",
+        "minimum_effect": 0.005
+      }
+    ],
+    "mechanism_verdict": "inconclusive",
+    "observed_effects": [
+      {
+        "current": 0.392867253549177,
+        "delta": null,
+        "direction": "increase",
+        "metric": "val_score",
+        "minimum_effect": 0.005,
+        "outcome": "inconclusive",
+        "parent": null
+      },
+      {
+        "current": 0.3159487205845747,
+        "delta": null,
+        "direction": "increase",
+        "metric": "sample_efficiency_auc",
+        "minimum_effect": 0.005,
+        "outcome": "inconclusive",
+        "parent": null
+      }
+    ],
+    "overall_outcome": "no_parent_baseline",
+    "schema_version": 1,
+    "val_score_delta": null
+  },
+  "evaluation_status": "ok",
+  "finalized_at": "2026-08-27T21:58:53.412159+00:00",
+  "finding": "inconclusive — The parentless research root completed all 1,500 calls at val_score 0.392867253549177 with task Top-1 values 0.326656/0.563725/0.645942/0.167839/0.260173 and task AUCs 0.313510/0.557542/0.380411/0.167839/0.160442, with zero invalid or duplicate attempts; the bound mechanism was materially active in all 145 proposal batches, each using 4,000/4,096 expansions, eight posterior-guided lanes, two prior-only lanes, four novelty reservations, proposal-time label counts rising from 10 to 290, and 9,555-10,700 cumulative prefix backups, while every lane supplied native tree candidates and both fallback totals stayed zero. All four tasks that improved ultimately set their final incumbent in a posterior-guided lane, but median_2 never improved and gains were strongly task-heterogeneous and often late. With no parent, ablation, or replicate, neither registered +0.005 val_score nor +0.005 sample-efficiency-AUC effect has an identifiable causal delta, so the effects are inconclusive rather than confirmed.",
+  "hypothesis": "Across all 29 post-initial batches, refitting a regularized conjugate Bayesian linear value posterior after every accepted batch from every scored molecule's frozen corpus-pretrained SELFIES-transformer prefix embeddings, with prequential rank and incumbent-improvement targets backed up to all prefixes, then using independent posterior draws in eight root-parallel progressive-widening PUCT searches while reserving two prior-only searches and fingerprint-novel terminals under a 4,096-expansion cap, will propagate sparse objective feedback before completion without gating off unseen sanitized de novo exploration and increase terminal val_score.",
+  "lifecycle_status": "finalized",
+  "method_references": [
+    {
+      "kind": "paper",
+      "supports": "semantically robust molecular token construction for valid neural rollouts",
+      "title": "SELFIES: a robust representation of semantically constrained graphs with an example application in chemistry",
+      "url": "https://arxiv.org/abs/1905.13741"
+    },
+    {
+      "kind": "code",
+      "supports": "reference encoder, decoder, and semantic constraints for SELFIES generation",
+      "title": "Official SELFIES implementation",
+      "url": "https://github.com/the-matter-lab/selfies"
+    },
+    {
+      "kind": "paper",
+      "supports": "neural-prior Monte Carlo tree search for sample-efficient de novo molecular construction",
+      "title": "ChemTS: An Efficient Python Library for de novo Molecular Generation",
+      "url": "https://arxiv.org/abs/1710.00616"
+    },
+    {
+      "kind": "code",
+      "supports": "reference progressive tree policies, predictor-guided PUCT, and SELFIES-compatible nodes",
+      "title": "ChemTSv3 unified molecular tree-search framework",
+      "url": "https://github.com/molecule-generator-collection/ChemTSv3"
+    }
+  ],
+  "method_tags": {
+    "acquisition_mechanism": [
+      "upper-confidence-tree-policy",
+      "root-parallel-novelty-reservation"
+    ],
+    "base_method": "chemts-puct",
+    "change_tags": [
+      "selfies-puct",
+      "posterior-prefix-backup",
+      "progressive-widening-de-novo-search"
+    ],
+    "learning_mechanism": [
+      "unlabeled-autoregressive-rollout-prior",
+      "prequential-bayesian-prefix-value-updates"
+    ],
+    "paradigm": "neural-tree-search",
+    "proposal_mechanism": "progressive-widening-puct-selfies-construction",
+    "representation": "selfies-prefix-derivations"
+  },
+  "metrics": {
+    "accepted_attempts": 1450,
+    "budget_full_attempts": 0,
+    "duplicate_attempts": 0,
+    "duplicate_rate": 0.0,
+    "invalid_attempts": 0,
+    "method_novelty": 0.9583333333333333,
+    "oracle_seconds": 7.725728910998441,
+    "parent_improvement": 0.0,
+    "parent_improvement_applicable": false,
+    "per_task": {
+      "deco_hop": {
+        "auc": 0.5575418158918023,
+        "final_top1": 0.5637254901960784,
+        "oracle_seconds": 4.990766252914909,
+        "validity": 1.0,
+        "wall_seconds": 98.4906264640158
+      },
+      "drd2_docking": {
+        "auc": 0.38041133235944846,
+        "final_top1": 0.6459422967343298,
+        "oracle_seconds": 1.1854134059976786,
+        "validity": 1.0,
+        "wall_seconds": 99.38475439697504
+      },
+      "median_2": {
+        "auc": 0.16783865947913237,
+        "final_top1": 0.1678386594791329,
+        "oracle_seconds": 0.20446028397418559,
+        "validity": 1.0,
+        "wall_seconds": 99.34999452601187
+      },
+      "sitagliptin_mpo": {
+        "auc": 0.16044182773164445,
+        "final_top1": 0.2601733229892144,
+        "oracle_seconds": 0.7453758331830613,
+        "validity": 1.0,
+        "wall_seconds": 99.74185982201016
+      },
+      "zaleplon_mpo": {
+        "auc": 0.313509967460846,
+        "final_top1": 0.32665649834712873,
+        "oracle_seconds": 0.5997131349286065,
+        "validity": 1.0,
+        "wall_seconds": 104.73006840399466
+      }
+    },
+    "proposal_acceptance_efficiency": 1.0,
+    "proposal_attempts": 1450,
+    "sample_efficiency_auc": 0.3159487205845747,
+    "val_score": 0.392867253549177,
+    "validity": 1.0,
+    "wall_seconds": 501.976961538021
+  },
+  "node_sha": "e98094c9832aeb9d62ccbe58c52ead82965227ca",
+  "operator": "draft",
+  "pair": "SELFIES transformer construction + prequential Bayesian prefix-value progressive-widening PUCT",
+  "research_parent": null,
+  "resource_audit": {
+    "allocation": {
+      "acquired_at": "2026-08-27T21:39:40.634253+00:00",
+      "cpu_cores": 6,
+      "device": "cuda",
+      "enforcement": "slurm-step",
+      "gpu_count": 1,
+      "gpu_id": null,
+      "gpu_memory_mb": 46068,
+      "gpu_pool_id": "1",
+      "memory_mb": 16000,
+      "resource_id": "cuda-1",
+      "resource_index": 1,
+      "run_tag": "new_b",
+      "schema_version": 1,
+      "slot": 2
+    },
+    "compliance_only": true,
+    "device": "cuda",
+    "usage": {
+      "cpu_cores": 6,
+      "cuda_visible_devices": "0",
+      "device": "cuda",
+      "hostname": "agc07",
+      "platform": "Linux-4.18.0-553.148.1.el8_10.x86_64-x86_64-with-glibc2.28",
+      "task_workers": 1,
+      "wall_seconds": 501.976961538021
+    }
+  },
+  "schema_version": 2,
+  "selection": {
+    "evidence": {
+      "method_novelty": 0.9583333333333333
+    },
+    "focus_anchor_node": null,
+    "focus_id": null,
+    "human_feedback_ids": [],
+    "human_intervention_ids": [],
+    "intent": {
+      "change_tags": [
+        "selfies-puct",
+        "posterior-prefix-backup",
+        "progressive-widening-de-novo-search"
+      ],
+      "expected_effects": [
+        {
+          "direction": "increase",
+          "metric": "val_score",
+          "minimum_effect": 0.005
+        },
+        {
+          "direction": "increase",
+          "metric": "sample_efficiency_auc",
+          "minimum_effect": 0.005
+        }
+      ],
+      "focus_id": null,
+      "hypothesis": "Across all 29 post-initial batches, refitting a regularized conjugate Bayesian linear value posterior after every accepted batch from every scored molecule's frozen corpus-pretrained SELFIES-transformer prefix embeddings, with prequential rank and incumbent-improvement targets backed up to all prefixes, then using independent posterior draws in eight root-parallel progressive-widening PUCT searches while reserving two prior-only searches and fingerprint-novel terminals under a 4,096-expansion cap, will propagate sparse objective feedback before completion without gating off unseen sanitized de novo exploration and increase terminal val_score.",
+      "intent_signature": "68b58b206a9c1cd52a72f8df25435f23b16565b248bb2be0ba0b420c5d3a71af",
+      "method_references": [],
+      "pair": "SELFIES transformer construction + prequential Bayesian prefix-value progressive-widening PUCT",
+      "parent_node": "",
+      "required_methods": {}
+    },
+    "phase": "regular",
+    "policy_revision": 0,
+    "policy_snapshot_hash": "0dc8e2887d19aa681dfd642ee1713b56358707818bdf282ed2e588d23965dc78",
+    "policy_version": "graph-policy-v2",
+    "reason": "autonomous portfolio novelty exploration; bound highest-novelty eligible idea (0.958333)",
+    "round": 10,
+    "selected_parent": null,
+    "shortlist": [],
+    "super_cycle": 5,
+    "ticket_id": "r0010-novel_method-1",
+    "ticket_role": "novel_method"
+  },
+  "standard": true,
+  "target_sha": null,
+  "total_oracle_evaluations": 1500,
+  "validation": {
+    "candidate_fingerprint": "353351994c0400d8045f79a2395bbfe1b06300eadba3285f666fe42cc6ebd645",
+    "evaluation_contract_error": null,
+    "evaluation_contract_valid": true,
+    "replica_index": 1,
+    "sample_efficiency_auc_std": 0.0,
+    "successful_replica_count": 1,
+    "trusted_execution": true,
+    "val_score_std": 0.0
+  }
+}

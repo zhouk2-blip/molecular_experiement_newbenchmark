@@ -1,0 +1,221 @@
+{
+  "artifact_sha": "8d35691",
+  "edge_type": "research_root",
+  "effects": {
+    "analyzer_verdict": "inconclusive",
+    "expected_effects": [
+      {
+        "direction": "increase",
+        "metric": "val_score",
+        "minimum_effect": 0.005
+      }
+    ],
+    "mechanism_verdict": "inconclusive",
+    "observed_effects": [
+      {
+        "current": 0.3259163374254,
+        "delta": null,
+        "direction": "increase",
+        "metric": "val_score",
+        "minimum_effect": 0.005,
+        "outcome": "inconclusive",
+        "parent": null
+      }
+    ],
+    "overall_outcome": "no_parent_baseline",
+    "schema_version": 1,
+    "val_score_delta": null
+  },
+  "evaluation_status": "ok",
+  "finalized_at": "2026-08-29T06:54:51.484761+00:00",
+  "finding": "inconclusive — This parentless research root completed all 1,500 calls at val_score 0.3259163374254 and macro AUC 0.291383938307049, with zero invalid or duplicate attempts, but without a research parent/control the preregistered +0.005 val_score increase and any >0.0001 improvement are untestable. The mechanism executed in all five CUDA sessions: 145 batchwise GP refits selected Box-Cox 80 times, Yeo-Johnson 36 times, and identity 29 times, including five sparse-feedback and 24 LOO-gate fallbacks; observed zeros also disabled Box-Cox as specified. Task Top-1s were 0.537086/0.602512/0.028858/0.214707/0.246417 for zaleplon/deco/DRD2/median/sitagliptin. Absolute val_score exceeded the weak multi-fingerprint pCN comparator 2fbc336 at 0.302304 but trailed the twisted-SMC COWBOYS nodes 9a0f4d8 and c0441f7 at 0.489088 and 0.510466, chiefly because DRD2 remained near 0.028858 versus 0.905610 and 0.984908; those different implementations are context, not causal controls.",
+  "hypothesis": "Refitting after every accepted batch an exact Morgan-count Tanimoto GP on identity, Yeo-Johnson, and—when scores are strictly positive—Box-Cox outcomes, then activating a power warp only when its Jacobian-corrected analytic leave-one-out predictive log density beats identity after a 0.5*log(n) one-parameter penalty, will preserve magnitude information and automatically recover raw-score COWBOYS under sparse or tied feedback; transforming the incumbent with that same fitted map and using tail-stable LogPI as the potential for the frozen SELFIES-VAE's prior-preserving pCN de novo sampler will avoid the threshold mismatch and drifting rank-only utility implicated in the campaign's refuted rank-Gaussian warp, increasing final val_score by at least 0.005.",
+  "lifecycle_status": "finalized",
+  "method_references": [
+    {
+      "kind": "paper",
+      "supports": "base method: preserves the decoupled SELFIES-VAE prior, structure-space Tanimoto GP, and LogPI-tilted pCN de novo sampling mechanism",
+      "title": "Return of the Latent Space COWBOYS: Re-thinking the use of VAEs for Bayesian Optimisation of Structured Spaces",
+      "url": "https://proceedings.mlr.press/v267/moss25a.html"
+    },
+    {
+      "kind": "code",
+      "supports": "base method: official implementation of COWBOYS molecular generation, GP updating, and pCN transitions",
+      "title": "henrymoss/ROTLSC",
+      "url": "https://github.com/henrymoss/ROTLSC"
+    },
+    {
+      "kind": "paper",
+      "supports": "improvement: nonlinear output warping before Gaussian-process fitting to address non-Gaussian and heteroscedastic response structure in sample-efficient Bayesian optimization",
+      "title": "HEBO: Pushing The Limits of Sample-Efficient Hyper-parameter Optimisation",
+      "url": "https://www.jair.org/index.php/jair/article/view/13643"
+    },
+    {
+      "kind": "code",
+      "supports": "improvement: official Box-Cox/Yeo-Johnson power-transform and guarded fallback patterns adapted solely to the task-local COWBOYS score model",
+      "title": "huawei-noah/HEBO",
+      "url": "https://github.com/huawei-noah/HEBO"
+    }
+  ],
+  "method_tags": {
+    "acquisition_mechanism": [
+      "warped-logpi-posterior-tilt"
+    ],
+    "base_method": "cowboys",
+    "change_tags": [
+      "yeo-johnson-box-cox-output-warp",
+      "predictive-likelihood-identity-fallback",
+      "inverse-threshold-consistency"
+    ],
+    "learning_mechanism": [
+      "decoupled-structure-gp",
+      "leave-one-out-selected-output-warp",
+      "online-tanimoto-gp"
+    ],
+    "paradigm": "latent-bo",
+    "proposal_mechanism": "power-warped-logpi-pcn",
+    "representation": "selfies-vae-tanimoto-fingerprint"
+  },
+  "metrics": {
+    "accepted_attempts": 1450,
+    "budget_full_attempts": 0,
+    "duplicate_attempts": 0,
+    "duplicate_rate": 0.0,
+    "invalid_attempts": 0,
+    "method_novelty": 0.8085106382978724,
+    "oracle_seconds": 124.18177304579876,
+    "parent_improvement": 0.0,
+    "parent_improvement_applicable": false,
+    "per_task": {
+      "deco_hop": {
+        "auc": 0.5864018538287408,
+        "final_top1": 0.6025124878848878,
+        "oracle_seconds": 119.3890035271179,
+        "validity": 1.0,
+        "wall_seconds": 212.56213587499224
+      },
+      "drd2_docking": {
+        "auc": 0.028000148919213097,
+        "final_top1": 0.028858376850278082,
+        "oracle_seconds": 1.8251052731648088,
+        "validity": 1.0,
+        "wall_seconds": 114.85012505017221
+      },
+      "median_2": {
+        "auc": 0.20344000583180324,
+        "final_top1": 0.21470745394639157,
+        "oracle_seconds": 0.4844411152880639,
+        "validity": 1.0,
+        "wall_seconds": 89.87224398506805
+      },
+      "sitagliptin_mpo": {
+        "auc": 0.19988356285191264,
+        "final_top1": 0.24641721291586918,
+        "oracle_seconds": 1.246922878548503,
+        "validity": 1.0,
+        "wall_seconds": 77.40298025286756
+      },
+      "zaleplon_mpo": {
+        "auc": 0.43919412010357606,
+        "final_top1": 0.5370861555295746,
+        "oracle_seconds": 1.236300251679495,
+        "validity": 1.0,
+        "wall_seconds": 81.37646005116403
+      }
+    },
+    "proposal_acceptance_efficiency": 1.0,
+    "proposal_attempts": 1450,
+    "sample_efficiency_auc": 0.2913839383070492,
+    "val_score": 0.3259163374254,
+    "validity": 1.0,
+    "wall_seconds": 576.2866929399315
+  },
+  "node_sha": "8d35691564f67a6f5b71e637cc13c80bf6682263",
+  "operator": "draft",
+  "pair": "COWBOYS latent Bayesian optimization + leave-one-out-gated HEBO power-warped Tanimoto-GP SELFIES-VAE pCN generation",
+  "research_parent": null,
+  "resource_audit": {
+    "allocation": {
+      "acquired_at": "2026-08-29T06:33:56.861682+00:00",
+      "cpu_cores": 6,
+      "device": "cuda",
+      "enforcement": "slurm-step",
+      "gpu_count": 1,
+      "gpu_id": null,
+      "gpu_memory_mb": 46068,
+      "gpu_pool_id": "3",
+      "memory_mb": 16000,
+      "resource_id": "cuda-3",
+      "resource_index": 3,
+      "run_tag": "new_b",
+      "schema_version": 1,
+      "slot": 0
+    },
+    "compliance_only": true,
+    "device": "cuda",
+    "usage": {
+      "cpu_cores": 6,
+      "cuda_visible_devices": "0",
+      "device": "cuda",
+      "hostname": "agc08",
+      "platform": "Linux-4.18.0-553.148.1.el8_10.x86_64-x86_64-with-glibc2.28",
+      "task_workers": 1,
+      "wall_seconds": 576.2866929399315
+    }
+  },
+  "schema_version": 2,
+  "selection": {
+    "evidence": {
+      "method_novelty": 0.8085106382978724
+    },
+    "focus_anchor_node": null,
+    "focus_id": null,
+    "human_feedback_ids": [],
+    "human_intervention_ids": [],
+    "intent": {
+      "change_tags": [
+        "yeo-johnson-box-cox-output-warp",
+        "predictive-likelihood-identity-fallback",
+        "inverse-threshold-consistency"
+      ],
+      "expected_effects": [
+        {
+          "direction": "increase",
+          "metric": "val_score",
+          "minimum_effect": 0.005
+        }
+      ],
+      "focus_id": null,
+      "hypothesis": "Refitting after every accepted batch an exact Morgan-count Tanimoto GP on identity, Yeo-Johnson, and—when scores are strictly positive—Box-Cox outcomes, then activating a power warp only when its Jacobian-corrected analytic leave-one-out predictive log density beats identity after a 0.5*log(n) one-parameter penalty, will preserve magnitude information and automatically recover raw-score COWBOYS under sparse or tied feedback; transforming the incumbent with that same fitted map and using tail-stable LogPI as the potential for the frozen SELFIES-VAE's prior-preserving pCN de novo sampler will avoid the threshold mismatch and drifting rank-only utility implicated in the campaign's refuted rank-Gaussian warp, increasing final val_score by at least 0.005.",
+      "intent_signature": "56fb80e4c1208bf0b363abd3a5dfc7f0cc2a4f5c2bb21e3bf02fddb85413e30f",
+      "method_references": [],
+      "pair": "COWBOYS latent Bayesian optimization + leave-one-out-gated HEBO power-warped Tanimoto-GP SELFIES-VAE pCN generation",
+      "parent_node": "",
+      "required_methods": {}
+    },
+    "phase": "regular",
+    "policy_revision": 2,
+    "policy_snapshot_hash": "12c47809a86b95d77a7ac8cc7b6af06e97e7150a4073a63b4bcc2f3db6039be1",
+    "policy_version": "graph-policy-v2",
+    "reason": "autonomous portfolio novelty exploration; bound highest-novelty eligible idea (0.808511)",
+    "round": 21,
+    "selected_parent": null,
+    "shortlist": [],
+    "super_cycle": 11,
+    "ticket_id": "r0021-novel_method-1",
+    "ticket_role": "novel_method"
+  },
+  "standard": true,
+  "target_sha": null,
+  "total_oracle_evaluations": 1500,
+  "validation": {
+    "candidate_fingerprint": "d4e6d54429a9aeb7df976553bf194b1a0c0a23c9a6384656ab561a02b79d7dc2",
+    "evaluation_contract_error": null,
+    "evaluation_contract_valid": true,
+    "replica_index": 1,
+    "sample_efficiency_auc_std": 0.0,
+    "successful_replica_count": 1,
+    "trusted_execution": true,
+    "val_score_std": 0.0
+  }
+}

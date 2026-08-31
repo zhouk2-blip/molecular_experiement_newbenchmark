@@ -1,0 +1,282 @@
+{
+  "artifact_sha": "9bb1532",
+  "edge_type": "research_parent",
+  "effects": {
+    "analyzer_verdict": "refuted",
+    "expected_effects": [
+      {
+        "direction": "increase",
+        "metric": "val_score",
+        "minimum_effect": 0.01
+      }
+    ],
+    "mechanism_verdict": "no_material_effect",
+    "observed_effects": [
+      {
+        "current": 0.503595976707973,
+        "delta": -0.00686995516185307,
+        "direction": "increase",
+        "metric": "val_score",
+        "minimum_effect": 0.01,
+        "outcome": "no_material_effect",
+        "parent": 0.510465931869826
+      }
+    ],
+    "overall_outcome": "not_improved",
+    "schema_version": 1,
+    "val_score_delta": -0.00686995516185307
+  },
+  "evaluation_status": "ok",
+  "finalized_at": "2026-08-28T22:53:44.609436+00:00",
+  "finding": "refuted — The fully active ensemble refuted the registered +0.01 val_score hypothesis: val_score fell from 0.510465931869826 to 0.503595976707973 (-0.006869955161853); Top-1 deltas were zaleplon -0.028511183703531, deco_hop 0, DRD2 -0.035094695595489, median_2 -0.003141533023904, and sitagliptin +0.032397636513657, with the severe DRD2 regression accompanied by macro sample_efficiency_auc falling from 0.458689546588221 to 0.389271979292580. The mechanism ran in 5/5 tasks with 28 prequential updates per run, alternate views winning 123/140 held-out likelihood comparisons and a non-Morgan view holding the largest final weight in every task; duplicate and invalid rates remained zero, wall time rose from 143.065700060921 to 325.757868665038 seconds, and the identical prepared artifact, logical cuda:0 routing, and passed fixed-profile checks make this a clean algorithmic result without an evident resource breach.",
+  "hypothesis": "The parent’s tempered resample-move population now supplies dozens to hundreds of valid unseen nominees per batch, yet its single Morgan-count Tanimoto GP leaves every run without a new incumbent after evaluations 20–91 and alternate fingerprint views win held-out predictive likelihood on 120/140 stored feedback batches; replacing that fixed structural view with a prequential likelihood-weighted ensemble of complementary Tanimoto GPs, while retaining a protected Morgan component and using the ensemble mixture LogPI consistently for bridge weights, pCN acceptance, and final nominee ranking, will make observations redirect the same SMC population through task-credible chemotypes and convert its unused late-budget pool breadth into higher-scoring candidates that increase val_score.",
+  "lifecycle_status": "finalized",
+  "method_references": [
+    {
+      "kind": "paper",
+      "supports": "base method: decoupled SELFIES-VAE generation and structure-space Tanimoto-GP conditioning sampled with pCN.",
+      "title": "Return of the Latent Space COWBOYS: Re-thinking the use of VAEs for Bayesian Optimisation of Structured Spaces",
+      "url": "https://proceedings.mlr.press/v267/moss25a.html"
+    },
+    {
+      "kind": "code",
+      "supports": "base method: official COWBOYS implementation of GP-conditioned VAE generation and pCN proposal sampling.",
+      "title": "ROTLSC",
+      "url": "https://github.com/henrymoss/ROTLSC"
+    },
+    {
+      "kind": "paper",
+      "supports": "improvement: observation-twisted generative proposals, sequential importance correction, and effective-sample-size-triggered particle resampling for sparse-feedback Bayesian optimization.",
+      "title": "Bayesian Optimization of Antibodies Informed by a Generative Model of Evolving Sequences",
+      "url": "https://arxiv.org/abs/2412.07763"
+    },
+    {
+      "kind": "code",
+      "supports": "improvement: official implementation of twisted-SMC conditioning and ESS-based resampling adapted here around COWBOYS pCN rejuvenation.",
+      "title": "CloneBO",
+      "url": "https://github.com/AlanNawzadAmin/CloneBO"
+    },
+    {
+      "kind": "paper",
+      "supports": "improvement: adaptive multi-fingerprint Gaussian-process ensemble for pre-oracle candidate screening",
+      "title": "MolLIBRA: Genetic Molecular Optimization with Multi-Fingerprint Surrogates and Text-Molecule Aligned Critic",
+      "url": "https://arxiv.org/abs/2602.07002"
+    }
+  ],
+  "method_tags": {
+    "acquisition_mechanism": [
+      "probability-of-improvement",
+      "ess-triggered-resampling"
+    ],
+    "base_method": "cowboys",
+    "change_tags": [
+      "prequential-likelihood-weighted-multifingerprint-tanimoto-ensemble",
+      "posterior-mixture-logpi-smc-twisting"
+    ],
+    "learning_mechanism": [
+      "structure-space-gp",
+      "sequential-importance-updating"
+    ],
+    "paradigm": "latent-bo",
+    "proposal_mechanism": "twisted-smc-pcn",
+    "representation": "selfies-vae-tanimoto-gp"
+  },
+  "metrics": {
+    "accepted_attempts": 1450,
+    "budget_full_attempts": 0,
+    "duplicate_attempts": 0,
+    "duplicate_rate": 0.0,
+    "invalid_attempts": 0,
+    "method_novelty": 0.47291666666666665,
+    "oracle_seconds": 18.452843931503594,
+    "parent_improvement": -0.00686995516185307,
+    "parent_improvement_applicable": true,
+    "per_task": {
+      "deco_hop": {
+        "auc": 0.6079197593342291,
+        "final_top1": 0.6106166150670794,
+        "oracle_seconds": 13.651692838408053,
+        "validity": 1.0,
+        "wall_seconds": 71.70386711484753
+      },
+      "drd2_docking": {
+        "auc": 0.4855893417706377,
+        "final_top1": 0.9498131496346927,
+        "oracle_seconds": 1.939856223994866,
+        "validity": 1.0,
+        "wall_seconds": 74.12274575582705
+      },
+      "median_2": {
+        "auc": 0.1832022912681759,
+        "final_top1": 0.1973425939296481,
+        "oracle_seconds": 0.4331163230817765,
+        "validity": 1.0,
+        "wall_seconds": 49.66452822787687
+      },
+      "sitagliptin_mpo": {
+        "auc": 0.29840529989146686,
+        "final_top1": 0.3635174327412146,
+        "oracle_seconds": 1.3212683366145939,
+        "validity": 1.0,
+        "wall_seconds": 53.99038065690547
+      },
+      "zaleplon_mpo": {
+        "auc": 0.3712432041983899,
+        "final_top1": 0.3966900921672296,
+        "oracle_seconds": 1.1069102094043046,
+        "validity": 1.0,
+        "wall_seconds": 75.98490865295753
+      }
+    },
+    "proposal_acceptance_efficiency": 1.0,
+    "proposal_attempts": 1450,
+    "sample_efficiency_auc": 0.3892719792925799,
+    "val_score": 0.503595976707973,
+    "validity": 1.0,
+    "wall_seconds": 325.7578686650377
+  },
+  "node_sha": "9bb1532976ef82399ca97a47c9718d4691e215c4",
+  "operator": "improve",
+  "pair": "COWBOYS latent Bayesian optimization + ESS-resampled twisted-SMC populations with pCN rejuvenation of GP-tilted SELFIES-VAE generation",
+  "research_parent": "c0441f74aa80cd1fa79330117d190f4e7d2e810c",
+  "resource_audit": {
+    "allocation": {
+      "acquired_at": "2026-08-28T22:39:10.662377+00:00",
+      "cpu_cores": 6,
+      "device": "cuda",
+      "enforcement": "slurm-step",
+      "gpu_count": 1,
+      "gpu_id": null,
+      "gpu_memory_mb": 46068,
+      "gpu_pool_id": "0",
+      "memory_mb": 16000,
+      "resource_id": "cuda-0",
+      "resource_index": 0,
+      "run_tag": "new_b",
+      "schema_version": 1,
+      "slot": 1
+    },
+    "compliance_only": true,
+    "device": "cuda",
+    "usage": {
+      "cpu_cores": 6,
+      "cuda_visible_devices": "0",
+      "device": "cuda",
+      "hostname": "agc08",
+      "platform": "Linux-4.18.0-553.148.1.el8_10.x86_64-x86_64-with-glibc2.28",
+      "task_workers": 1,
+      "wall_seconds": 325.7578686650377
+    }
+  },
+  "schema_version": 2,
+  "selection": {
+    "evidence": {
+      "balance_bonus": 0.9523809523809523,
+      "compensation_score": 0.8198064462276144,
+      "effective_lineage_load": 1,
+      "historical_load": 1,
+      "lineage_best_val_score": 0.510465931869826,
+      "lineage_compensation_weights": {
+        "balance": 0.7,
+        "val_score": 0.3
+      },
+      "lineage_min_val_score": 0.35,
+      "maximum_eligible_lineage_load": 20,
+      "provisional_active_round_reservations": 0,
+      "selected_candidate_sha": "c0441f74aa80cd1fa79330117d190f4e7d2e810c",
+      "selected_fingerprint": "91587fb350ef393d375506177ee459b3fb2496319b90bf6e3b6ac2853cf29c6e",
+      "selected_lineage_root": "9a0f4d81f4a96afc2a40ad582c86326f08ec9fda",
+      "selector": "lineage_compensation"
+    },
+    "focus_anchor_node": null,
+    "focus_id": null,
+    "human_feedback_ids": [],
+    "human_intervention_ids": [],
+    "intent": {
+      "change_tags": [
+        "prequential-likelihood-weighted-multifingerprint-tanimoto-ensemble",
+        "posterior-mixture-logpi-smc-twisting"
+      ],
+      "expected_effects": [
+        {
+          "direction": "increase",
+          "metric": "val_score",
+          "minimum_effect": 0.01
+        }
+      ],
+      "focus_id": null,
+      "hypothesis": "The parent’s tempered resample-move population now supplies dozens to hundreds of valid unseen nominees per batch, yet its single Morgan-count Tanimoto GP leaves every run without a new incumbent after evaluations 20–91 and alternate fingerprint views win held-out predictive likelihood on 120/140 stored feedback batches; replacing that fixed structural view with a prequential likelihood-weighted ensemble of complementary Tanimoto GPs, while retaining a protected Morgan component and using the ensemble mixture LogPI consistently for bridge weights, pCN acceptance, and final nominee ranking, will make observations redirect the same SMC population through task-credible chemotypes and convert its unused late-budget pool breadth into higher-scoring candidates that increase val_score.",
+      "intent_signature": "18032b2473675d11ea4ec79896f5aed6ccc80486c195472177fc58b9523d9476",
+      "method_references": [
+        {
+          "kind": "paper",
+          "supports": "improvement: adaptive multi-fingerprint Gaussian-process ensemble for pre-oracle candidate screening",
+          "title": "MolLIBRA: Genetic Molecular Optimization with Multi-Fingerprint Surrogates and Text-Molecule Aligned Critic",
+          "url": "https://arxiv.org/abs/2602.07002"
+        }
+      ],
+      "pair": "COWBOYS latent Bayesian optimization + ESS-resampled twisted-SMC populations with pCN rejuvenation of GP-tilted SELFIES-VAE generation",
+      "parent_node": "c0441f74aa80cd1fa79330117d190f4e7d2e810c",
+      "required_methods": {}
+    },
+    "phase": "regular",
+    "policy_revision": 2,
+    "policy_snapshot_hash": "12d72fefe7de105ad52f49f11affdd098fde78f6946b37ea9e718500a74cdbd8",
+    "policy_version": "graph-policy-v2",
+    "reason": "quality-gated lineage compensation: 0.7 * low-load balance bonus + 0.3 * lineage-best val_score",
+    "round": 17,
+    "selected_parent": "c0441f74aa80cd1fa79330117d190f4e7d2e810c",
+    "shortlist": [
+      {
+        "balance_bonus": 0.9523809523809523,
+        "compensation_score": 0.8198064462276144,
+        "effective_lineage_load": 1,
+        "fingerprint": "91587fb350ef393d375506177ee459b3fb2496319b90bf6e3b6ac2853cf29c6e",
+        "historical_load": 1,
+        "lineage_best_val_score": 0.510465931869826,
+        "lineage_root": "9a0f4d81f4a96afc2a40ad582c86326f08ec9fda",
+        "maximum_eligible_lineage_load": 20,
+        "node_sha": "c0441f74aa80cd1fa79330117d190f4e7d2e810c",
+        "pair": "COWBOYS latent Bayesian optimization + ESS-resampled twisted-SMC populations with pCN rejuvenation of GP-tilted SELFIES-VAE generation",
+        "provisional_active_round_reservations": 0,
+        "sample_efficiency_auc": 0.45868954658822075,
+        "val_score": 0.510465931869826,
+        "val_score_std": 0.0,
+        "validation_count": 1
+      },
+      {
+        "balance_bonus": 0.9523809523809523,
+        "compensation_score": 0.8198064462276144,
+        "effective_lineage_load": 1,
+        "fingerprint": "0de07c4927ecba392c46e226463b009f5b0ff9edd493a5dc1c639da6bdbd8e81",
+        "historical_load": 1,
+        "lineage_best_val_score": 0.510465931869826,
+        "lineage_root": "9a0f4d81f4a96afc2a40ad582c86326f08ec9fda",
+        "maximum_eligible_lineage_load": 20,
+        "node_sha": "9a0f4d81f4a96afc2a40ad582c86326f08ec9fda",
+        "pair": "COWBOYS latent Bayesian optimization + ESS-resampled twisted-SMC populations with pCN rejuvenation of GP-tilted SELFIES-VAE generation",
+        "provisional_active_round_reservations": 0,
+        "sample_efficiency_auc": 0.4355388752957118,
+        "val_score": 0.489088308852006,
+        "val_score_std": 0.0,
+        "validation_count": 1
+      }
+    ],
+    "super_cycle": 9,
+    "ticket_id": "r0017-lineage_compensation-1",
+    "ticket_role": "lineage_compensation"
+  },
+  "standard": true,
+  "target_sha": null,
+  "total_oracle_evaluations": 1500,
+  "validation": {
+    "candidate_fingerprint": "bc0bb401e69a68d30778671d2530bb82007678fde9a7f2f718d97bea0904d979",
+    "evaluation_contract_error": null,
+    "evaluation_contract_valid": true,
+    "replica_index": 1,
+    "sample_efficiency_auc_std": 0.0,
+    "successful_replica_count": 1,
+    "trusted_execution": true,
+    "val_score_std": 0.0
+  }
+}

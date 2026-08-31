@@ -1,0 +1,271 @@
+{
+  "artifact_sha": "791aabc",
+  "edge_type": "research_parent",
+  "effects": {
+    "analyzer_verdict": "confirmed",
+    "expected_effects": [
+      {
+        "direction": "increase",
+        "metric": "val_score",
+        "minimum_effect": 0.01
+      },
+      {
+        "direction": "increase",
+        "metric": "sample_efficiency_auc",
+        "minimum_effect": 0.005
+      }
+    ],
+    "mechanism_verdict": "supported",
+    "observed_effects": [
+      {
+        "current": 0.469277696460741,
+        "delta": 0.026852206263964007,
+        "direction": "increase",
+        "metric": "val_score",
+        "minimum_effect": 0.01,
+        "outcome": "supported",
+        "parent": 0.442425490196777
+      },
+      {
+        "current": 0.3959639617569663,
+        "delta": 0.0773578768739745,
+        "direction": "increase",
+        "metric": "sample_efficiency_auc",
+        "minimum_effect": 0.005,
+        "outcome": "supported",
+        "parent": 0.3186060848829918
+      }
+    ],
+    "overall_outcome": "improved",
+    "schema_version": 1,
+    "val_score_delta": 0.026852206263964007
+  },
+  "evaluation_status": "ok",
+  "finalized_at": "2026-08-27T09:52:04.064708+00:00",
+  "finding": "confirmed — The persistent augmented-state pCN/stochastic-decoder mechanism executed in 5/5 tasks and exceeded both registered effects: val_score rose from 0.442425490196777 to 0.469277696460741 and macro sample-efficiency AUC from 0.318606084882992 to 0.395963961756966, with Top-1 gains on 4/5 tasks, zero duplicate or invalid attempts, and 719.7 versus 708.5 seconds on the correctly routed single-A40 CUDA profile; median_2 regressed from 0.175568609368821 to 0.167838659479133 and never beat its initial Top-1, while the conditional extension path was inert.",
+  "hypothesis": "Because greedy decoding traps elite-seeded pCN chains on already-attempted molecular plateaus and consequently lets the identical fixed-seed independent-prior fallback supply almost every batch across objectives, replacing the generator with persistent augmented-state pCN chains that jointly transition latent vectors and stochastic SELFIES decodes under BARK posterior-averaged LogPI, with acquisition-conditioned pCN rejuvenation rather than unconditional fallback, will turn batch proposals into novel task-specific descendants of scored elites and increase val_score.",
+  "lifecycle_status": "finalized",
+  "method_references": [
+    {
+      "kind": "paper",
+      "supports": "base method: separately trained SELFIES-VAE generator and structure-space GP combined by a Bayesian update, with de novo proposals drawn by pCN MCMC",
+      "title": "Return of the Latent Space COWBOYS: Re-thinking the use of VAEs for Bayesian Optimisation of Structured Spaces",
+      "url": "https://proceedings.mlr.press/v267/moss25a.html"
+    },
+    {
+      "kind": "code",
+      "supports": "base method: official COWBOYS implementation of the decoupled surrogate, LogPI acquisition, and pCN proposal loop",
+      "title": "ROTLSC",
+      "url": "https://github.com/henrymoss/ROTLSC"
+    },
+    {
+      "kind": "paper",
+      "supports": "improvement: tree-agreement Gaussian-process kernels and MCMC uncertainty over both function values and tree structure for sparse mixed-feature feedback",
+      "title": "BARK: A Fully Bayesian Tree Kernel for Black-box Optimization",
+      "url": "https://proceedings.mlr.press/v267/boyne25a.html"
+    },
+    {
+      "kind": "code",
+      "supports": "improvement: official implementation of BARK tree-kernel construction and posterior MCMC; only these surrogate components are adapted, while COWBOYS pCN remains the acquisition optimizer",
+      "title": "TobyBoyne/bark",
+      "url": "https://github.com/TobyBoyne/bark"
+    }
+  ],
+  "method_tags": {
+    "acquisition_mechanism": [
+      "posterior-averaged-logpi"
+    ],
+    "base_method": "cowboys",
+    "change_tags": [
+      "persistent-augmented-state-pcn",
+      "stochastic-decoder-acquisition-steering"
+    ],
+    "learning_mechanism": [
+      "fully-bayesian-tree-kernel",
+      "tree-structure-mcmc",
+      "decoupled-generator-surrogate"
+    ],
+    "paradigm": "latent-bo",
+    "proposal_mechanism": "bark-posterior-tilted-pcn",
+    "representation": "brics-fragment-incidence-mixed-descriptors"
+  },
+  "metrics": {
+    "accepted_attempts": 1450,
+    "budget_full_attempts": 0,
+    "duplicate_attempts": 0,
+    "duplicate_rate": 0.0,
+    "invalid_attempts": 0,
+    "method_novelty": 0.36078431372549014,
+    "oracle_seconds": 15.973852605500724,
+    "parent_improvement": 0.026852206263964007,
+    "parent_improvement_applicable": true,
+    "per_task": {
+      "deco_hop": {
+        "auc": 0.5739584282893035,
+        "final_top1": 0.5758068714211348,
+        "oracle_seconds": 13.410827925777994,
+        "validity": 1.0,
+        "wall_seconds": 158.25435685896082
+      },
+      "drd2_docking": {
+        "auc": 0.6171722502241163,
+        "final_top1": 0.8667834998908867,
+        "oracle_seconds": 0.9231822859146632,
+        "validity": 1.0,
+        "wall_seconds": 139.00133350503165
+      },
+      "median_2": {
+        "auc": 0.16783865947913237,
+        "final_top1": 0.1678386594791329,
+        "oracle_seconds": 0.2177419619401917,
+        "validity": 1.0,
+        "wall_seconds": 138.6178056980134
+      },
+      "sitagliptin_mpo": {
+        "auc": 0.17571994457133458,
+        "final_top1": 0.28082708830222497,
+        "oracle_seconds": 0.7662694990867749,
+        "validity": 1.0,
+        "wall_seconds": 139.96493072301382
+      },
+      "zaleplon_mpo": {
+        "auc": 0.4451305262209448,
+        "final_top1": 0.45513236321032563,
+        "oracle_seconds": 0.6558309327811003,
+        "validity": 1.0,
+        "wall_seconds": 143.65053091896698
+      }
+    },
+    "proposal_acceptance_efficiency": 1.0,
+    "proposal_attempts": 1450,
+    "sample_efficiency_auc": 0.3959639617569663,
+    "val_score": 0.469277696460741,
+    "validity": 1.0,
+    "wall_seconds": 719.6814228250296
+  },
+  "node_sha": "791aabcf56e31ad60a722b76edfff7ff514fb070",
+  "operator": "improve",
+  "pair": "COWBOYS latent Bayesian optimization + BRICS-fragment/descriptor BARK-GP-tilted SELFIES-VAE pCN generation",
+  "research_parent": "ab6cc277cc66af48fcc9e44745613aa826500819",
+  "resource_audit": {
+    "allocation": {
+      "acquired_at": "2026-08-27T09:32:00.944716+00:00",
+      "cpu_cores": 6,
+      "device": "cuda",
+      "enforcement": "slurm-step",
+      "gpu_count": 1,
+      "gpu_id": null,
+      "gpu_memory_mb": 46068,
+      "gpu_pool_id": "1",
+      "memory_mb": 16000,
+      "resource_id": "cuda-1",
+      "resource_index": 1,
+      "run_tag": "new_b",
+      "schema_version": 1,
+      "slot": 3
+    },
+    "compliance_only": true,
+    "device": "cuda",
+    "usage": {
+      "cpu_cores": 6,
+      "cuda_visible_devices": "0",
+      "device": "cuda",
+      "hostname": "agc07",
+      "platform": "Linux-4.18.0-553.148.1.el8_10.x86_64-x86_64-with-glibc2.28",
+      "task_workers": 1,
+      "wall_seconds": 719.6814228250296
+    }
+  },
+  "schema_version": 2,
+  "selection": {
+    "evidence": {
+      "balance_bonus": 0.75,
+      "compensation_score": 0.657727647059033,
+      "effective_lineage_load": 1,
+      "historical_load": 0,
+      "lineage_best_val_score": 0.442425490196777,
+      "lineage_compensation_weights": {
+        "balance": 0.7,
+        "val_score": 0.3
+      },
+      "lineage_min_val_score": 0.35,
+      "maximum_eligible_lineage_load": 3,
+      "provisional_active_round_reservations": 1,
+      "selected_candidate_sha": "ab6cc277cc66af48fcc9e44745613aa826500819",
+      "selected_fingerprint": "66ced43a78de08ea2cd834220a4d3ef02db477085d1c0665452016bc0cb6c0b4",
+      "selected_lineage_root": "ab6cc277cc66af48fcc9e44745613aa826500819",
+      "selector": "lineage_compensation"
+    },
+    "focus_anchor_node": null,
+    "focus_id": null,
+    "human_feedback_ids": [],
+    "human_intervention_ids": [],
+    "intent": {
+      "change_tags": [
+        "persistent-augmented-state-pcn",
+        "stochastic-decoder-acquisition-steering"
+      ],
+      "expected_effects": [
+        {
+          "direction": "increase",
+          "metric": "val_score",
+          "minimum_effect": 0.01
+        },
+        {
+          "direction": "increase",
+          "metric": "sample_efficiency_auc",
+          "minimum_effect": 0.005
+        }
+      ],
+      "focus_id": null,
+      "hypothesis": "Because greedy decoding traps elite-seeded pCN chains on already-attempted molecular plateaus and consequently lets the identical fixed-seed independent-prior fallback supply almost every batch across objectives, replacing the generator with persistent augmented-state pCN chains that jointly transition latent vectors and stochastic SELFIES decodes under BARK posterior-averaged LogPI, with acquisition-conditioned pCN rejuvenation rather than unconditional fallback, will turn batch proposals into novel task-specific descendants of scored elites and increase val_score.",
+      "intent_signature": "381bd0e7d6a9d5a7f5d97b9c10e5a260d55e24042adc47b3301d23652c0c4f91",
+      "method_references": [],
+      "pair": "COWBOYS latent Bayesian optimization + BRICS-fragment/descriptor BARK-GP-tilted SELFIES-VAE pCN generation",
+      "parent_node": "ab6cc277cc66af48fcc9e44745613aa826500819",
+      "required_methods": {}
+    },
+    "phase": "regular",
+    "policy_revision": 0,
+    "policy_snapshot_hash": "14129fbadca7ca11b123b2c62bc7d12a0e89652c8ce93ebd06eb6967c2cffdf5",
+    "policy_version": "graph-policy-v2",
+    "reason": "quality-gated lineage compensation: 0.7 * low-load balance bonus + 0.3 * lineage-best val_score",
+    "round": 3,
+    "selected_parent": "ab6cc277cc66af48fcc9e44745613aa826500819",
+    "shortlist": [
+      {
+        "balance_bonus": 0.75,
+        "compensation_score": 0.657727647059033,
+        "effective_lineage_load": 1,
+        "fingerprint": "66ced43a78de08ea2cd834220a4d3ef02db477085d1c0665452016bc0cb6c0b4",
+        "historical_load": 0,
+        "lineage_best_val_score": 0.442425490196777,
+        "lineage_root": "ab6cc277cc66af48fcc9e44745613aa826500819",
+        "maximum_eligible_lineage_load": 3,
+        "node_sha": "ab6cc277cc66af48fcc9e44745613aa826500819",
+        "pair": "COWBOYS latent Bayesian optimization + BRICS-fragment/descriptor BARK-GP-tilted SELFIES-VAE pCN generation",
+        "provisional_active_round_reservations": 1,
+        "sample_efficiency_auc": 0.3186060848829918,
+        "val_score": 0.442425490196777,
+        "val_score_std": 0.0,
+        "validation_count": 1
+      }
+    ],
+    "super_cycle": 2,
+    "ticket_id": "r0003-lineage_compensation-1",
+    "ticket_role": "lineage_compensation"
+  },
+  "standard": true,
+  "target_sha": null,
+  "total_oracle_evaluations": 1500,
+  "validation": {
+    "candidate_fingerprint": "7e57ae1f771947c57d7709e1c23b09460b70607c22bd8e9bfe8814a68ebf7476",
+    "evaluation_contract_error": null,
+    "evaluation_contract_valid": true,
+    "replica_index": 1,
+    "sample_efficiency_auc_std": 0.0,
+    "successful_replica_count": 1,
+    "trusted_execution": true,
+    "val_score_std": 0.0
+  }
+}

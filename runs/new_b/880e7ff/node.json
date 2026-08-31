@@ -1,0 +1,262 @@
+{
+  "artifact_sha": "880e7ff",
+  "edge_type": "research_parent",
+  "effects": {
+    "analyzer_verdict": "confirmed",
+    "expected_effects": [
+      {
+        "direction": "increase",
+        "metric": "val_score",
+        "minimum_effect": 0.005
+      }
+    ],
+    "mechanism_verdict": "supported",
+    "observed_effects": [
+      {
+        "current": 0.566856533168332,
+        "delta": 0.015751870121721967,
+        "direction": "increase",
+        "metric": "val_score",
+        "minimum_effect": 0.005,
+        "outcome": "supported",
+        "parent": 0.55110466304661
+      }
+    ],
+    "overall_outcome": "improved",
+    "schema_version": 1,
+    "val_score_delta": 0.015751870121721967
+  },
+  "evaluation_status": "ok",
+  "finalized_at": "2026-08-28T02:40:49.183836+00:00",
+  "finding": "confirmed — The registered effect is confirmed: val_score rose from 0.551104663046610 to 0.566856533168332 (+0.015751870121722, exceeding +0.005), while diagnostic macro AUC rose from 0.477887926729538 to 0.500406656173506 (+0.022518729443968). The bound mechanism was materially active in all 145 batches: 9,231 protected original children were appended before 21,692 attachment-compatible siblings enumerated at 10,895 masked coordinates, expanding the unique pool to 24,022 candidates (mean 165.7 versus the parent's 57.4); siblings supplied 912/1,450 calls, split across evaluated-root direct/Graph-GA lineages 475/437, while protected baselines supplied 538. Each task finished with 290 lineage records; six-fingerprint absolute EI ran for all 145 pools and fused with lineage EI for the final 140. Evaluator invalid and duplicate rates remained zero. Terminal deltas were +0.070042 zaleplon, -0.020573 deco, effectively tied DRD2 within epsilon, +0.064482 median, and -0.035192 sitagliptin.",
+  "hypothesis": "df10f50 lets its confirmed six-fingerprint critic inspect only one stochastic GenMol repair per existing direct/Graph-GA specification, while context-free typed transfer and unscored second-hop descendants were harmful; retaining every original child as a protected baseline but adding a bounded one-hop sibling expansion that enumerates denoiser-high-probability attachment-compatible replacements at each masked fragment coordinate, preserves evaluated-root lineage, rank replay, both generators, and unchanged absolute/lineage EI, and reranks the expanded union will expose more context-valid high-EI edits without fragment transfer or virtual anchors and increase val_score.",
+  "lifecycle_status": "finalized",
+  "method_references": [
+    {
+      "kind": "paper",
+      "supports": "base method: de novo SAFE masked diffusion with molecular-context guidance and fragment remasking as the defining molecular proposal mechanism",
+      "title": "GenMol: A Drug Discovery Generalist with Discrete Diffusion",
+      "url": "https://proceedings.mlr.press/v267/lee25o.html"
+    },
+    {
+      "kind": "code",
+      "supports": "base method: official implementation of SAFE diffusion training, fragment-constrained generation, and goal-directed fragment remasking",
+      "title": "GenMol",
+      "url": "https://github.com/NVIDIA-BioNeMo/genmol"
+    },
+    {
+      "kind": "paper",
+      "supports": "improvement: alternating graph crossover and mutation with a learned generative policy, followed by rank-based off-policy replay that distills genetically discovered molecules",
+      "title": "Genetic-guided GFlowNets for Sample Efficient Molecular Optimization",
+      "url": "https://arxiv.org/abs/2402.05961"
+    },
+    {
+      "kind": "code",
+      "supports": "improvement: official implementation of graph-genetic offspring generation, rank-based replay, and coordination between genetic search and a molecular generative policy",
+      "title": "genetic_gfn",
+      "url": "https://github.com/hyeonahkimm/genetic_gfn"
+    },
+    {
+      "kind": "paper",
+      "supports": "improvement: online predictive-likelihood-weighted multi-fingerprint Tanimoto-GP ensemble for uncertainty-aware pre-oracle screening of generated candidates",
+      "title": "MolLIBRA: Genetic Molecular Optimization with Multi-Fingerprint Surrogates and Text-Molecule Aligned Critic",
+      "url": "https://arxiv.org/abs/2602.07002"
+    }
+  ],
+  "method_tags": {
+    "acquisition_mechanism": [
+      "quantile-parent-selection",
+      "dual-generator-batch-allocation"
+    ],
+    "base_method": "genmol",
+    "change_tags": [
+      "evaluated-root-one-hop-sibling-expansion",
+      "attachment-compatible-denoiser-logit-enumeration"
+    ],
+    "learning_mechanism": [
+      "rank-weighted-denoising-replay",
+      "ga-to-diffusion-distillation"
+    ],
+    "paradigm": "genetic-diffusion-hybrid",
+    "proposal_mechanism": "graph-ga-seeded-fragment-remasking",
+    "representation": "safe-fragment-sequences"
+  },
+  "metrics": {
+    "accepted_attempts": 1450,
+    "budget_full_attempts": 0,
+    "duplicate_attempts": 0,
+    "duplicate_rate": 0.0,
+    "invalid_attempts": 0,
+    "method_novelty": 0.28105263157894744,
+    "oracle_seconds": 40.57207207696047,
+    "parent_improvement": 0.015751870121721967,
+    "parent_improvement_applicable": true,
+    "per_task": {
+      "deco_hop": {
+        "auc": 0.6015689629379815,
+        "final_top1": 0.6117298990602158,
+        "oracle_seconds": 37.588761607941706,
+        "validity": 1.0,
+        "wall_seconds": 148.81667265598662
+      },
+      "drd2_docking": {
+        "auc": 0.8891050039042312,
+        "final_top1": 0.9999999934071353,
+        "oracle_seconds": 1.275808607111685,
+        "validity": 1.0,
+        "wall_seconds": 95.43333094601985
+      },
+      "median_2": {
+        "auc": 0.23783413578676962,
+        "final_top1": 0.2998884343583583,
+        "oracle_seconds": 0.2555637327604927,
+        "validity": 1.0,
+        "wall_seconds": 85.5445013929857
+      },
+      "sitagliptin_mpo": {
+        "auc": 0.31489250746015485,
+        "final_top1": 0.409778424462497,
+        "oracle_seconds": 0.7445470900274813,
+        "validity": 1.0,
+        "wall_seconds": 80.08690126094734
+      },
+      "zaleplon_mpo": {
+        "auc": 0.4586326707783924,
+        "final_top1": 0.5128859145534524,
+        "oracle_seconds": 0.7073910391191021,
+        "validity": 1.0,
+        "wall_seconds": 92.61034002999077
+      }
+    },
+    "proposal_acceptance_efficiency": 1.0,
+    "proposal_attempts": 1450,
+    "sample_efficiency_auc": 0.5004066561735059,
+    "val_score": 0.566856533168332,
+    "validity": 1.0,
+    "wall_seconds": 502.8251129940036
+  },
+  "node_sha": "880e7ffa7a6439b06c20559d67cf1a6e5da00c7d",
+  "operator": "improve",
+  "pair": "GenMol masked discrete-diffusion optimization + Graph-GA offspring injection, GenMol fragment repair, and rank-weighted denoising replay",
+  "research_parent": "df10f5016d38c916ba0220e12ba04f690af11493",
+  "resource_audit": {
+    "allocation": {
+      "acquired_at": "2026-08-28T01:58:18.828881+00:00",
+      "cpu_cores": 6,
+      "device": "cuda",
+      "enforcement": "slurm-step",
+      "gpu_count": 1,
+      "gpu_id": null,
+      "gpu_memory_mb": 46068,
+      "gpu_pool_id": "1",
+      "memory_mb": 16000,
+      "resource_id": "cuda-1",
+      "resource_index": 1,
+      "run_tag": "new_b",
+      "schema_version": 1,
+      "slot": 1
+    },
+    "compliance_only": true,
+    "device": "cuda",
+    "usage": {
+      "cpu_cores": 6,
+      "cuda_visible_devices": "0",
+      "device": "cuda",
+      "hostname": "agc07",
+      "platform": "Linux-4.18.0-553.148.1.el8_10.x86_64-x86_64-with-glibc2.28",
+      "task_workers": 1,
+      "wall_seconds": 502.8251129940036
+    }
+  },
+  "schema_version": 2,
+  "selection": {
+    "evidence": {
+      "cross_lineage_fallback_required": false,
+      "pareto_excluded_lineage": "a5c726851feaf505f6f1aba72fdab3d7c55f7c34",
+      "sample_efficiency_auc": 0.4778879267295376,
+      "selected_fingerprint": "a445a5a7b7d2168129be7dc4549730c5be9f68fc2321b021cf50bbc919d29317",
+      "selected_lineage_root": "9304ba1cc13e4f8e712b176925e0ca83cfab4e3a",
+      "selector": "cross_lineage_val_score",
+      "val_score": 0.55110466304661
+    },
+    "focus_anchor_node": null,
+    "focus_id": null,
+    "human_feedback_ids": [],
+    "human_intervention_ids": [],
+    "intent": {
+      "change_tags": [
+        "evaluated-root-one-hop-sibling-expansion",
+        "attachment-compatible-denoiser-logit-enumeration"
+      ],
+      "expected_effects": [
+        {
+          "direction": "increase",
+          "metric": "val_score",
+          "minimum_effect": 0.005
+        }
+      ],
+      "focus_id": null,
+      "hypothesis": "df10f50 lets its confirmed six-fingerprint critic inspect only one stochastic GenMol repair per existing direct/Graph-GA specification, while context-free typed transfer and unscored second-hop descendants were harmful; retaining every original child as a protected baseline but adding a bounded one-hop sibling expansion that enumerates denoiser-high-probability attachment-compatible replacements at each masked fragment coordinate, preserves evaluated-root lineage, rank replay, both generators, and unchanged absolute/lineage EI, and reranks the expanded union will expose more context-valid high-EI edits without fragment transfer or virtual anchors and increase val_score.",
+      "intent_signature": "c00be22bc218495e3052e9c92816055d0c36526c7f225ca9837ebaaae304af29",
+      "method_references": [],
+      "pair": "GenMol masked discrete-diffusion optimization + Graph-GA offspring injection, GenMol fragment repair, and rank-weighted denoising replay",
+      "parent_node": "df10f5016d38c916ba0220e12ba04f690af11493",
+      "required_methods": {}
+    },
+    "phase": "regular",
+    "policy_revision": 0,
+    "policy_snapshot_hash": "a4b4e983aa63b0fb6a890af432b7b397c9a7849317246a7b11f71133d8fe5b4b",
+    "policy_version": "graph-policy-v2",
+    "reason": "highest val_score outside the current round's weighted-quality Pareto lineage when available, then sample-efficiency AUC and SHA",
+    "round": 12,
+    "selected_parent": "df10f5016d38c916ba0220e12ba04f690af11493",
+    "shortlist": [
+      {
+        "fingerprint": "a445a5a7b7d2168129be7dc4549730c5be9f68fc2321b021cf50bbc919d29317",
+        "lineage_root": "9304ba1cc13e4f8e712b176925e0ca83cfab4e3a",
+        "node_sha": "df10f5016d38c916ba0220e12ba04f690af11493",
+        "pair": "GenMol masked discrete-diffusion optimization + Graph-GA offspring injection, GenMol fragment repair, and rank-weighted denoising replay",
+        "sample_efficiency_auc": 0.4778879267295376,
+        "val_score": 0.55110466304661,
+        "val_score_std": 0.0,
+        "validation_count": 1
+      },
+      {
+        "fingerprint": "0e096300a37b8ebca295c49d30c68d5eebaaee80ac7badadc2f81202e816317e",
+        "lineage_root": "9304ba1cc13e4f8e712b176925e0ca83cfab4e3a",
+        "node_sha": "fb853f0e794446a01afd1eb0a4f096ba4dfb5bde",
+        "pair": "GenMol masked discrete-diffusion optimization + Graph-GA offspring injection, GenMol fragment repair, and rank-weighted denoising replay",
+        "sample_efficiency_auc": 0.4595941025162557,
+        "val_score": 0.546390170482459,
+        "val_score_std": 0.0,
+        "validation_count": 1
+      },
+      {
+        "fingerprint": "8640a7e4c4fcffe4f39842be636ef7307be372bcbb762e12169f438db123e0cd",
+        "lineage_root": "9304ba1cc13e4f8e712b176925e0ca83cfab4e3a",
+        "node_sha": "71cb891a2a5d97def57cea9490f04e4c090212df",
+        "pair": "GenMol masked discrete-diffusion optimization + Graph-GA offspring injection, GenMol fragment repair, and rank-weighted denoising replay",
+        "sample_efficiency_auc": 0.48424156253074013,
+        "val_score": 0.542282606241338,
+        "val_score_std": 0.0,
+        "validation_count": 1
+      }
+    ],
+    "super_cycle": 6,
+    "ticket_id": "r0012-val_score-1",
+    "ticket_role": "val_score"
+  },
+  "standard": true,
+  "target_sha": null,
+  "total_oracle_evaluations": 1500,
+  "validation": {
+    "candidate_fingerprint": "ed081915304837e4b994f9767f79602e8e265cb56de9ffd1e54554e28b43212f",
+    "evaluation_contract_error": null,
+    "evaluation_contract_valid": true,
+    "replica_index": 1,
+    "sample_efficiency_auc_std": 0.0,
+    "successful_replica_count": 1,
+    "trusted_execution": true,
+    "val_score_std": 0.0
+  }
+}

@@ -1,0 +1,203 @@
+{
+  "artifact_sha": "605f854",
+  "edge_type": "retry_of",
+  "effects": {
+    "analyzer_verdict": "failure",
+    "expected_effects": [
+      {
+        "direction": "increase",
+        "metric": "val_score",
+        "minimum_effect": 0.005
+      },
+      {
+        "direction": "increase",
+        "metric": "sample_efficiency_auc",
+        "minimum_effect": 0.005
+      }
+    ],
+    "mechanism_verdict": "failure",
+    "observed_effects": [
+      {
+        "current": null,
+        "delta": null,
+        "direction": "increase",
+        "metric": "val_score",
+        "minimum_effect": 0.005,
+        "outcome": "inconclusive",
+        "parent": null
+      },
+      {
+        "current": null,
+        "delta": null,
+        "direction": "increase",
+        "metric": "sample_efficiency_auc",
+        "minimum_effect": 0.005,
+        "outcome": "inconclusive",
+        "parent": null
+      }
+    ],
+    "overall_outcome": "inconclusive",
+    "schema_version": 1,
+    "val_score_delta": null
+  },
+  "evaluation_status": "retryable",
+  "finalized_at": "2026-08-27T19:19:06.811263+00:00",
+  "finding": "failure — The unchanged one-shot retry reproduced the target's algorithmic nontermination rather than clearing a transient infrastructure fault: the source blob and Candidate identity match d2d87fa and smoke passed, but the first formal objective's normal suggest path stalled after the log reached labels=80. Once all four regional pools and traces were empty, ten consecutive pool-starvation cycles produced no suggestion or new oracle call and repeatedly restarted only region 0 at radius 0.40 with the unchanged center_score 0.130806; exact Slurm step 17121555.73 was then terminated, wrapper event a1056cb recorded exit 137, and parsing correctly returned retryable. The target had already failed in the same unbounded loop after 120 evaluations and 169 starvation restarts, so this independent recurrence is a mechanism failure: terminal val_score and AUC are unavailable, both registered increases are unmeasurable, and the claimed prevention of chain collapse is directly contradicted.",
+  "hypothesis": "Across the 29 post-initial batches, maintain four fingerprint-diverse scored-elite regions with Morgan-count Tanimoto distance radii, fit a local exact Tanimoto GP in each region, and generate only unseen de novo SELFIES-VAE decodes from persistent local-LogPI pCN chains; allocate each ten-molecule batch by cross-region posterior Thompson draws, double or halve radii within [0.10,0.80] after two successful or three failed allocated batches, recenter on regional improvements, and restart collapsed regions at distant scored elites, thereby preventing task-independent chain collapse, concentrating calls in productive chemotypes, and increasing terminal val_score.",
+  "lifecycle_status": "finalized",
+  "method_references": [
+    {
+      "kind": "paper",
+      "supports": "base method: decoupled SELFIES-VAE generation, structure-space GP prediction, and Bayesian-update pCN sampling",
+      "title": "Return of the Latent Space COWBOYS: Re-thinking the use of VAEs for Bayesian Optimisation of Structured Spaces",
+      "url": "https://proceedings.mlr.press/v267/moss25a.html"
+    },
+    {
+      "kind": "code",
+      "supports": "base method: official COWBOYS implementation of the VAE-prior/GP-potential proposal loop",
+      "title": "ROTLSC",
+      "url": "https://github.com/henrymoss/ROTLSC"
+    },
+    {
+      "kind": "paper",
+      "supports": "improvement: success/failure-adapted trust regions and Thompson-style allocation among local models",
+      "title": "Scalable Global Optimization via Local Bayesian Optimization",
+      "url": "https://proceedings.neurips.cc/paper/2019/hash/6c990b7aca7bc7058f5e98ea909e924b-Abstract.html"
+    },
+    {
+      "kind": "code",
+      "supports": "improvement: official trust-region expansion, contraction, restart, and batch-allocation components",
+      "title": "TuRBO",
+      "url": "https://github.com/uber-research/TuRBO"
+    }
+  ],
+  "method_tags": {
+    "acquisition_mechanism": [
+      "local-thompson-sampling",
+      "bandit-region-allocation"
+    ],
+    "base_method": "cowboys",
+    "change_tags": [
+      "adaptive-fingerprint-trust-regions",
+      "elite-centered-pcn-localization"
+    ],
+    "learning_mechanism": [
+      "decoupled-generator-surrogate",
+      "success-failure-region-adaptation"
+    ],
+    "paradigm": "latent-bo",
+    "proposal_mechanism": "trust-region-tilted-pcn",
+    "representation": "selfies-vae-morgan-fingerprints"
+  },
+  "metrics": {
+    "accepted_attempts": 0,
+    "budget_full_attempts": 0,
+    "duplicate_attempts": 0,
+    "duplicate_rate": null,
+    "invalid_attempts": 0,
+    "method_novelty": 0.30000000000000004,
+    "oracle_seconds": null,
+    "parent_improvement": 0.0,
+    "parent_improvement_applicable": false,
+    "per_task": {},
+    "proposal_acceptance_efficiency": null,
+    "proposal_attempts": 0,
+    "sample_efficiency_auc": null,
+    "val_score": null,
+    "validity": null,
+    "wall_seconds": null
+  },
+  "node_sha": "605f85483b43e3bfac689ee72c697a9c21cc7531",
+  "operator": "retry",
+  "pair": "COWBOYS latent Bayesian optimization + TuRBO-style adaptive fingerprint-trust-region SELFIES-VAE pCN generation",
+  "research_parent": "d2d87facccc5ccc00f7c97783f56131d98458a0c",
+  "resource_audit": {
+    "allocation": {
+      "acquired_at": "2026-08-27T19:09:15.733161+00:00",
+      "cpu_cores": 6,
+      "device": "cuda",
+      "enforcement": "slurm-step",
+      "gpu_count": 1,
+      "gpu_id": null,
+      "gpu_memory_mb": 46068,
+      "gpu_pool_id": "0",
+      "memory_mb": 16000,
+      "resource_id": "cuda-0",
+      "resource_index": 0,
+      "run_tag": "new_b",
+      "schema_version": 1,
+      "slot": 3
+    },
+    "compliance_only": true,
+    "device": "cuda",
+    "usage": {}
+  },
+  "schema_version": 2,
+  "selection": {
+    "evidence": {},
+    "focus_anchor_node": null,
+    "focus_id": null,
+    "human_feedback_ids": [],
+    "human_intervention_ids": [],
+    "intent": {
+      "change_tags": [
+        "adaptive-fingerprint-trust-regions",
+        "elite-centered-pcn-localization"
+      ],
+      "expected_effects": [
+        {
+          "direction": "increase",
+          "metric": "val_score",
+          "minimum_effect": 0.005
+        },
+        {
+          "direction": "increase",
+          "metric": "sample_efficiency_auc",
+          "minimum_effect": 0.005
+        }
+      ],
+      "focus_id": null,
+      "hypothesis": "Across the 29 post-initial batches, maintain four fingerprint-diverse scored-elite regions with Morgan-count Tanimoto distance radii, fit a local exact Tanimoto GP in each region, and generate only unseen de novo SELFIES-VAE decodes from persistent local-LogPI pCN chains; allocate each ten-molecule batch by cross-region posterior Thompson draws, double or halve radii within [0.10,0.80] after two successful or three failed allocated batches, recenter on regional improvements, and restart collapsed regions at distant scored elites, thereby preventing task-independent chain collapse, concentrating calls in productive chemotypes, and increasing terminal val_score.",
+      "intent_signature": "93b3f8cfffe98beec888722a0ecb50e0a8ad14eda6358d2c180e2f4212c3dce2",
+      "method_references": [],
+      "pair": "COWBOYS latent Bayesian optimization + TuRBO-style adaptive fingerprint-trust-region SELFIES-VAE pCN generation",
+      "parent_node": "",
+      "required_methods": {}
+    },
+    "phase": "regular",
+    "policy_revision": 0,
+    "policy_snapshot_hash": "9f13691c8f51f7143fdcc33fdccc2a6a728b4a5a8e473a8829538d42c7fefcf8",
+    "policy_version": "graph-policy-v2",
+    "reason": "one permitted retry recovery of d2d87facccc5ccc00f7c97783f56131d98458a0c",
+    "round": 8,
+    "selected_parent": "d2d87facccc5ccc00f7c97783f56131d98458a0c",
+    "shortlist": [
+      {
+        "fingerprint": "d2b5048e1f580d3b8152caf6c78731d7366f2089a7ae400376699421f423b449",
+        "lineage_root": "d2d87facccc5ccc00f7c97783f56131d98458a0c",
+        "node_sha": "d2d87facccc5ccc00f7c97783f56131d98458a0c",
+        "pair": "COWBOYS latent Bayesian optimization + TuRBO-style adaptive fingerprint-trust-region SELFIES-VAE pCN generation",
+        "sample_efficiency_auc": 0.0,
+        "val_score": 0.0,
+        "val_score_std": 0.0,
+        "validation_count": 0
+      }
+    ],
+    "super_cycle": 4,
+    "ticket_id": "r0008-novel_method-1-retry",
+    "ticket_role": "recovery"
+  },
+  "standard": false,
+  "target_sha": "d2d87facccc5ccc00f7c97783f56131d98458a0c",
+  "total_oracle_evaluations": 0,
+  "validation": {
+    "candidate_fingerprint": "d2b5048e1f580d3b8152caf6c78731d7366f2089a7ae400376699421f423b449",
+    "evaluation_contract_error": "$ is missing fields: ['schema_version', 'suite', 'status', 'standard', 'seed', 'budget_per_task', 'initial_evaluations', 'total_oracle_evaluations', 'val_score', 'tasks', 'wall_seconds']",
+    "evaluation_contract_valid": false,
+    "replica_index": 0,
+    "sample_efficiency_auc_std": 0.0,
+    "successful_replica_count": 0,
+    "trusted_execution": true,
+    "val_score_std": 0.0
+  }
+}

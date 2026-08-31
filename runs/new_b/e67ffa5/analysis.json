@@ -1,0 +1,17 @@
+{
+  "schema_version": 1,
+  "verdict": "refuted",
+  "finding": "Against parent 4ff30cfc9fa80d819d94400424e796528caf4573, fixed-step candidate-level score-stream adaptation lowered val_score by 0.054221 to 0.515859, missing the registered +0.005 effect and its nonnegative-per-objective requirement: terminal Top-1 deltas were +0.002413 Zaleplon, -0.001813 Deco, +0.009738 DRD2, -0.015385 Median, and -0.266058 Sitagliptin, although mean AUC rose 0.033635 to 0.437746. All 1500 calls were valid and unique; the gate used 75 challenger batches, 46 restarts, and 219 selected challenger calls with invariant-clean candidate-level unions, zero whole-batch probes, and no task-identity access, but no provisional or confirmed breakthrough lock activated. Sitagliptin still selected one challenger at physical batch 27, the parent-breakthrough window, while attaining only 0.347618 versus 0.613676, and matching the parent at 15800 prepare steps did not reproduce its model or anchor hashes, so every trajectory diverged at evaluation 11 and adaptation-only attribution remains confounded.",
+  "possible_failure_causes": [
+    "Keeping all ten control proposals in the union did not reserve all ten control oracle calls: the shared selector admitted 219 challenger candidates overall, including one at Sitagliptin physical batch 27 where the parent found its evaluation-272 breakthrough, so candidate-level pooling softened but did not eliminate displacement risk.",
+    "The gate was overly active: 75 of 145 physical batches used challengers and 46 challenger restarts repeatedly discarded task-local learning; its two-deterioration fallback could activate without the registered conjunctive record plateau, including Deco batches with censored record gap zero.",
+    "The breakthrough safeguard only acts after an upper cluster is rediscovered; no task triggered even a provisional lock, so it could not protect the historically solved Sitagliptin basin or test checkpoint preservation under a real saturation event.",
+    "A fixed 15800-step count was insufficient to reproduce the parent prior: config and length histogram matched, but model and anchor hashes differed, likely because the learning-rate schedule changed and unordered fragmentation changed anchor row order; all five child trajectories consequently diverged from the parent at evaluation 11 before any gate was eligible."
+  ],
+  "applicability_conditions": [
+    "A no-regression control lane must reserve the complete control-selected batch, or allocate challenger calls only from capacity beyond those ten calls; merely offering control candidates to a pooled selector does not protect a solved trajectory.",
+    "Score-stream restructuring should require the stated conjunction of a censored improvement plateau and independently deteriorating rank agreement or elite diversity, with a refractory period that prevents repeated fresh restarts from erasing accumulated task evidence.",
+    "Breakthrough locking can only be evaluated on a run that actually creates and confirms an upper cluster; protecting objectives already solved by an ancestor additionally requires a safety mechanism that operates before rediscovery.",
+    "Matched-control attribution requires byte-identical prepared artifacts, including model and anchor, rather than equal training-step metadata; otherwise an unchanged control proposal path is not a historical parent control."
+  ]
+}

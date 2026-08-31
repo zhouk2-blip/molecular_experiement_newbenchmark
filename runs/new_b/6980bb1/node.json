@@ -1,0 +1,286 @@
+{
+  "artifact_sha": "6980bb1",
+  "edge_type": "research_parent",
+  "effects": {
+    "analyzer_verdict": "refuted",
+    "expected_effects": [
+      {
+        "direction": "increase",
+        "metric": "val_score",
+        "minimum_effect": 0.01
+      },
+      {
+        "direction": "increase",
+        "metric": "sample_efficiency_auc",
+        "minimum_effect": 0.005
+      }
+    ],
+    "mechanism_verdict": "partially_supported",
+    "observed_effects": [
+      {
+        "current": 0.381551795205454,
+        "delta": -0.060873694991323,
+        "direction": "increase",
+        "metric": "val_score",
+        "minimum_effect": 0.01,
+        "outcome": "refuted",
+        "parent": 0.442425490196777
+      },
+      {
+        "current": 0.3236396208825257,
+        "delta": 0.005033535999533878,
+        "direction": "increase",
+        "metric": "sample_efficiency_auc",
+        "minimum_effect": 0.005,
+        "outcome": "supported",
+        "parent": 0.3186060848829918
+      }
+    ],
+    "overall_outcome": "not_improved",
+    "schema_version": 1,
+    "val_score_delta": -0.060873694991323
+  },
+  "evaluation_status": "ok",
+  "finalized_at": "2026-08-27T09:45:03.466746+00:00",
+  "finding": "refuted — The rank-Gaussian/log-PI mechanism executed in 5/5 tasks (29 BARK refits each) and obeyed the CUDA profile, but val_score fell 0.442425->0.381552, refuting the +0.01 target: Top-1 changed zaleplon 0.414255->0.368068, deco 0.567681->0.583154, DRD2 0.865216->0.518122 (severe), median_2 0.175569->0.167839, and sitagliptin 0.189407->0.270576; macro AUC rose 0.318606->0.323640, narrowly meeting +0.005, while duplicate and invalid rates remained zero and runtime rose 708.5->719.9 seconds.",
+  "hypothesis": "Because the parent fits BARK to raw, highly skewed oracle scores, rare outliers dominate tree proposals and push posterior LogPI into indistinguishable tails, so a deterministic empirical-rank Gaussian output warp used consistently for split relevance, tree-posterior likelihood, and a numerically stable log-domain PI mixture will preserve all maximization order while making each new batch materially redirect BARK-tilted pCN toward task-specific high-rank structures, increasing val_score.",
+  "lifecycle_status": "finalized",
+  "method_references": [
+    {
+      "kind": "paper",
+      "supports": "base method: separately trained SELFIES-VAE generator and structure-space GP combined by a Bayesian update, with de novo proposals drawn by pCN MCMC",
+      "title": "Return of the Latent Space COWBOYS: Re-thinking the use of VAEs for Bayesian Optimisation of Structured Spaces",
+      "url": "https://proceedings.mlr.press/v267/moss25a.html"
+    },
+    {
+      "kind": "code",
+      "supports": "base method: official COWBOYS implementation of the decoupled surrogate, LogPI acquisition, and pCN proposal loop",
+      "title": "ROTLSC",
+      "url": "https://github.com/henrymoss/ROTLSC"
+    },
+    {
+      "kind": "paper",
+      "supports": "improvement: tree-agreement Gaussian-process kernels and MCMC uncertainty over both function values and tree structure for sparse mixed-feature feedback",
+      "title": "BARK: A Fully Bayesian Tree Kernel for Black-box Optimization",
+      "url": "https://proceedings.mlr.press/v267/boyne25a.html"
+    },
+    {
+      "kind": "code",
+      "supports": "improvement: official implementation of BARK tree-kernel construction and posterior MCMC; only these surrogate components are adapted, while COWBOYS pCN remains the acquisition optimizer",
+      "title": "TobyBoyne/bark",
+      "url": "https://github.com/TobyBoyne/bark"
+    },
+    {
+      "kind": "paper",
+      "supports": "improvement: monotone output warping that maps non-Gaussian oracle scores to a latent Gaussian scale before Gaussian-process fitting",
+      "title": "Warped Gaussian Processes",
+      "url": "https://papers.nips.cc/paper_files/paper/2003/hash/6b5754d737784b51ec5075c0dc437bf0-Abstract.html"
+    }
+  ],
+  "method_tags": {
+    "acquisition_mechanism": [
+      "posterior-averaged-logpi"
+    ],
+    "base_method": "cowboys",
+    "change_tags": [
+      "rank-gaussian-tail-resolved-bark-posterior"
+    ],
+    "learning_mechanism": [
+      "fully-bayesian-tree-kernel",
+      "tree-structure-mcmc",
+      "decoupled-generator-surrogate"
+    ],
+    "paradigm": "latent-bo",
+    "proposal_mechanism": "bark-posterior-tilted-pcn",
+    "representation": "brics-fragment-incidence-mixed-descriptors"
+  },
+  "metrics": {
+    "accepted_attempts": 1450,
+    "budget_full_attempts": 0,
+    "duplicate_attempts": 0,
+    "duplicate_rate": 0.0,
+    "invalid_attempts": 0,
+    "method_novelty": 0.5057142857142858,
+    "oracle_seconds": 223.62025576399174,
+    "parent_improvement": -0.060873694991323,
+    "parent_improvement_applicable": true,
+    "per_task": {
+      "deco_hop": {
+        "auc": 0.5812557186899632,
+        "final_top1": 0.5831536803202957,
+        "oracle_seconds": 220.99964347510831,
+        "validity": 1.0,
+        "wall_seconds": 319.0737243760377
+      },
+      "drd2_docking": {
+        "auc": 0.3094469452558394,
+        "final_top1": 0.5181224041991065,
+        "oracle_seconds": 0.9387243608362041,
+        "validity": 1.0,
+        "wall_seconds": 97.39584930700948
+      },
+      "median_2": {
+        "auc": 0.16783865947913237,
+        "final_top1": 0.1678386594791329,
+        "oracle_seconds": 0.2315529760089703,
+        "validity": 1.0,
+        "wall_seconds": 100.11742529598996
+      },
+      "sitagliptin_mpo": {
+        "auc": 0.19893469525025256,
+        "final_top1": 0.27057646814837344,
+        "oracle_seconds": 0.8205327140749432,
+        "validity": 1.0,
+        "wall_seconds": 102.04072421899764
+      },
+      "zaleplon_mpo": {
+        "auc": 0.36072208573744097,
+        "final_top1": 0.3680677638803601,
+        "oracle_seconds": 0.6298022379633039,
+        "validity": 1.0,
+        "wall_seconds": 100.98940193199087
+      }
+    },
+    "proposal_acceptance_efficiency": 1.0,
+    "proposal_attempts": 1450,
+    "sample_efficiency_auc": 0.3236396208825257,
+    "val_score": 0.381551795205454,
+    "validity": 1.0,
+    "wall_seconds": 719.902321853966
+  },
+  "node_sha": "6980bb1e13f42f565b88b130bff3d06f92c19b96",
+  "operator": "improve",
+  "pair": "COWBOYS latent Bayesian optimization + BRICS-fragment/descriptor BARK-GP-tilted SELFIES-VAE pCN generation",
+  "research_parent": "ab6cc277cc66af48fcc9e44745613aa826500819",
+  "resource_audit": {
+    "allocation": {
+      "acquired_at": "2026-08-27T09:24:56.604993+00:00",
+      "cpu_cores": 6,
+      "device": "cuda",
+      "enforcement": "slurm-step",
+      "gpu_count": 1,
+      "gpu_id": null,
+      "gpu_memory_mb": 46068,
+      "gpu_pool_id": "0",
+      "memory_mb": 16000,
+      "resource_id": "cuda-0",
+      "resource_index": 0,
+      "run_tag": "new_b",
+      "schema_version": 1,
+      "slot": 1
+    },
+    "compliance_only": true,
+    "device": "cuda",
+    "usage": {
+      "cpu_cores": 6,
+      "cuda_visible_devices": "0",
+      "device": "cuda",
+      "hostname": "agc07",
+      "platform": "Linux-4.18.0-553.148.1.el8_10.x86_64-x86_64-with-glibc2.28",
+      "task_workers": 1,
+      "wall_seconds": 719.902321853966
+    }
+  },
+  "schema_version": 2,
+  "selection": {
+    "evidence": {
+      "cross_lineage_fallback_required": false,
+      "pareto_excluded_lineage": "a5c726851feaf505f6f1aba72fdab3d7c55f7c34",
+      "sample_efficiency_auc": 0.3186060848829918,
+      "selected_fingerprint": "66ced43a78de08ea2cd834220a4d3ef02db477085d1c0665452016bc0cb6c0b4",
+      "selected_lineage_root": "ab6cc277cc66af48fcc9e44745613aa826500819",
+      "selector": "cross_lineage_val_score",
+      "val_score": 0.442425490196777
+    },
+    "focus_anchor_node": null,
+    "focus_id": null,
+    "human_feedback_ids": [],
+    "human_intervention_ids": [],
+    "intent": {
+      "change_tags": [
+        "rank-gaussian-tail-resolved-bark-posterior"
+      ],
+      "expected_effects": [
+        {
+          "direction": "increase",
+          "metric": "val_score",
+          "minimum_effect": 0.01
+        },
+        {
+          "direction": "increase",
+          "metric": "sample_efficiency_auc",
+          "minimum_effect": 0.005
+        }
+      ],
+      "focus_id": null,
+      "hypothesis": "Because the parent fits BARK to raw, highly skewed oracle scores, rare outliers dominate tree proposals and push posterior LogPI into indistinguishable tails, so a deterministic empirical-rank Gaussian output warp used consistently for split relevance, tree-posterior likelihood, and a numerically stable log-domain PI mixture will preserve all maximization order while making each new batch materially redirect BARK-tilted pCN toward task-specific high-rank structures, increasing val_score.",
+      "intent_signature": "c711edfac9ae1fa37121b2418adc97a486cbea9fa3b476b5cddb4c2d14ee4c2b",
+      "method_references": [
+        {
+          "kind": "paper",
+          "supports": "improvement: monotone output warping that maps non-Gaussian oracle scores to a latent Gaussian scale before Gaussian-process fitting",
+          "title": "Warped Gaussian Processes",
+          "url": "https://papers.nips.cc/paper_files/paper/2003/hash/6b5754d737784b51ec5075c0dc437bf0-Abstract.html"
+        }
+      ],
+      "pair": "COWBOYS latent Bayesian optimization + BRICS-fragment/descriptor BARK-GP-tilted SELFIES-VAE pCN generation",
+      "parent_node": "ab6cc277cc66af48fcc9e44745613aa826500819",
+      "required_methods": {}
+    },
+    "phase": "regular",
+    "policy_revision": 0,
+    "policy_snapshot_hash": "14129fbadca7ca11b123b2c62bc7d12a0e89652c8ce93ebd06eb6967c2cffdf5",
+    "policy_version": "graph-policy-v2",
+    "reason": "highest val_score outside the current round's weighted-quality Pareto lineage when available, then sample-efficiency AUC and SHA",
+    "round": 3,
+    "selected_parent": "ab6cc277cc66af48fcc9e44745613aa826500819",
+    "shortlist": [
+      {
+        "fingerprint": "66ced43a78de08ea2cd834220a4d3ef02db477085d1c0665452016bc0cb6c0b4",
+        "lineage_root": "ab6cc277cc66af48fcc9e44745613aa826500819",
+        "node_sha": "ab6cc277cc66af48fcc9e44745613aa826500819",
+        "pair": "COWBOYS latent Bayesian optimization + BRICS-fragment/descriptor BARK-GP-tilted SELFIES-VAE pCN generation",
+        "sample_efficiency_auc": 0.3186060848829918,
+        "val_score": 0.442425490196777,
+        "val_score_std": 0.0,
+        "validation_count": 1
+      },
+      {
+        "fingerprint": "cec4f9d9e34327eaaea9e95dfc72c1f6ce32cc4d60c71af238a6b5a9c71ddca7",
+        "lineage_root": "1257b792693309abfa40073e5ee5d2d322b6a7e4",
+        "node_sha": "3c8a3caa14152cc680cabf9d3161e30d5f1bad21",
+        "pair": "latent BO + COWBOYS pCN generation with an online-selected multi-fingerprint structure-space GP ensemble",
+        "sample_efficiency_auc": 0.2640842698435736,
+        "val_score": 0.326716139318653,
+        "val_score_std": 0.0,
+        "validation_count": 1
+      },
+      {
+        "fingerprint": "9874cc322425bae8164fa31be7584a401b2a1a558daf769307ce8ff8879cca2a",
+        "lineage_root": "1257b792693309abfa40073e5ee5d2d322b6a7e4",
+        "node_sha": "2fbc3363f705105fb7a67aaa0881b6cd1fe4eb11",
+        "pair": "latent BO + COWBOYS pCN generation with an online-selected multi-fingerprint structure-space GP ensemble",
+        "sample_efficiency_auc": 0.27261673883976634,
+        "val_score": 0.302303768701206,
+        "val_score_std": 0.0,
+        "validation_count": 1
+      }
+    ],
+    "super_cycle": 2,
+    "ticket_id": "r0003-val_score-1",
+    "ticket_role": "val_score"
+  },
+  "standard": true,
+  "target_sha": null,
+  "total_oracle_evaluations": 1500,
+  "validation": {
+    "candidate_fingerprint": "92822dbbffad1c389c18e67e25b7bc599297f9a748188cc7993e314eee9a810e",
+    "evaluation_contract_error": null,
+    "evaluation_contract_valid": true,
+    "replica_index": 1,
+    "sample_efficiency_auc_std": 0.0,
+    "successful_replica_count": 1,
+    "trusted_execution": true,
+    "val_score_std": 0.0
+  }
+}

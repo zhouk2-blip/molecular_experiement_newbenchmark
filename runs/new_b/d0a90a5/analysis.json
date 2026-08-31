@@ -1,0 +1,15 @@
+{
+  "schema_version": 1,
+  "verdict": "refuted",
+  "finding": "Against parent 4ff30cfc9fa80d819d94400424e796528caf4573, the active mass-preserving chemotype-medoid replay lowered val_score by 0.048493 to 0.521586, failing the registered +0.005 effect, even though mean AUC rose 0.023629 to 0.427740 and met the registered +0.01 effect: Zaleplon and DRD2 Top-1 rose 0.065073 and 0.019321, but Deco and Median fell 0.020003 and 0.011916 and Sitagliptin collapsed 0.294941; all 1500 calls were valid and unique, and every final replay diagnostic reported exact mass preservation, protected global best, and invariant success, so this is a substantive objective-specific refutation rather than an activation or runtime failure.",
+  "possible_failure_causes": [
+    "Summed cluster weights preserve scalar advantage mass but discard its within-cluster distribution, so replacing as many as 150 positive examples with 48 weighted medoids can amplify a dense analogue basin while erasing productive tail members.",
+    "Sitagliptin's final positive pool was compressed to 48 representatives spanning only 7 scaffolds with no cross-scaffold clusters; mass preservation therefore could not restore chemotype breadth and likely reinforced the narrow basin responsible for the 0.294941 terminal regression.",
+    "Protecting the current run's global-best replay member prevents that molecule from leaving the training set, but it does not preserve the parent's productive generator trajectory or stop subsequent pseudo-replication of a misleading cluster through a large representative weight."
+  ],
+  "applicability_conditions": [
+    "Mass-preserving medoid replay is plausible only when fingerprint clusters are reward-homogeneous enough that a medoid represents both the geometry and the score-relevant tail of every compressed member.",
+    "A safe reuse needs an observed-score guard or independent unchanged population that can reject the weighted replay path when elite diversity collapses or terminal-improvement hazard deteriorates.",
+    "The measured AUC gain without a terminal val_score gain may be useful only when earlier discovery is itself the objective; it does not satisfy this campaign's terminal Top-1 criterion."
+  ]
+}

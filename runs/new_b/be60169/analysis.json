@@ -1,0 +1,17 @@
+{
+  "schema_version": 1,
+  "verdict": "refuted",
+  "finding": "The inverse/cycle coupling executed in 5/5 runs—29 logged inverse passes, 232 online cycle-update steps, and 8,352 source-code specifications per run—but its intended de-novo code-edit output survived into the candidate pool in 0/5 runs. Val_score fell from 0.57007935480589 to 0.503364674243296 (-0.066714680562594), missing the registered +0.01; final Top-1 changed by zaleplon_mpo +0.017788562973581112, deco_hop -0.054565787998401616, drd2_docking +0.0171342521242851, median_2 -0.03260978748963658, and sitagliptin_mpo -0.2813206424227968, a severe regression. Macro sample_efficiency_auc fell from 0.40411126327371727 to 0.4000389440527664, duplicate_rate and oracle-facing invalid_rate remained zero, and wall time rose from 912.5136103208642 to 1501.924016866018 seconds; CUDA routed correctly to logical cuda:0, all fixed-profile checks passed, and no resource limit was breached.",
+  "possible_failure_causes": [
+    "The main forward-flow loss replaced genuinely uniform sources with data-dependent hard inverse codes balanced only marginally; the resulting decoder lost unconditional grammar coverage. Candidate task logs under .worktrees/slot-0/runs/staging/logs/ report 13,819–13,871 internally invalid candidates out of roughly 14,300 raw candidates per run, versus 1,587–2,059 invalid out of 7,224–7,814 for the parent under runs/new_b/4ff30cf/logs/.",
+    "Every task exhausted all four fallback passes in every batch, protected pools stayed exactly ten, and mean expanded pools collapsed to 11.8–15.9 candidates versus 175.3–185.3 for the parent, starving the unchanged LogEI/k-DPP selector; 779 of 1,450 oracle selections were fallback recombinations.",
+    "Across all 145 generation records, neither code_edit nor sibling_code_edit appears in pool_sources or selected sources, so the proposed de-novo coordinate-search channel contributed zero valid pooled candidates and zero oracle calls despite extensive internal source-code editing.",
+    "The cycle diagnostics measured reconstruction and marginal token balance rather than chemical validity: source-code coverage remained 1.0 and terminal normalized entropy was 0.988574–0.995138 while decoded validity collapsed; preparation diagnostics are in .worktrees/slot-0/runs/staging-smoke/candidate_prepare.log and run diagnostics in .worktrees/slot-0/runs/staging/logs/*.log."
+  ],
+  "applicability_conditions": [
+    "Transfer requires held-out unconditional-source and edited-source decoding validity to remain near the parent before online optimization; marginally uniform inverse codes alone are insufficient.",
+    "Structured code edits must produce enough valid, unique molecules for code_edit candidates to enter protected pools and receive oracle calls, otherwise the proposed cumulative source geometry is operationally untested.",
+    "The inherited selector requires substantially broader valid pools than the 10–16 candidates observed here; fallback recombination must not dominate oracle allocation.",
+    "Any future variant must preserve performance on gated sitagliptin_mpo rather than accepting its severe regression in exchange for gains on zaleplon_mpo and drd2_docking."
+  ]
+}

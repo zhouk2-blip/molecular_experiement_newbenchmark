@@ -1,0 +1,272 @@
+{
+  "artifact_sha": "38a8ad2",
+  "edge_type": "research_parent",
+  "effects": {
+    "analyzer_verdict": "confirmed",
+    "expected_effects": [
+      {
+        "direction": "increase",
+        "metric": "val_score",
+        "minimum_effect": 0.005
+      },
+      {
+        "direction": "increase",
+        "metric": "sample_efficiency_auc",
+        "minimum_effect": 0.005
+      }
+    ],
+    "mechanism_verdict": "partially_supported",
+    "observed_effects": [
+      {
+        "current": 0.463664098840635,
+        "delta": 0.013402192986473993,
+        "direction": "increase",
+        "metric": "val_score",
+        "minimum_effect": 0.005,
+        "outcome": "supported",
+        "parent": 0.450261905854161
+      },
+      {
+        "current": 0.3918469472588907,
+        "delta": -0.011452073022642617,
+        "direction": "increase",
+        "metric": "sample_efficiency_auc",
+        "minimum_effect": 0.005,
+        "outcome": "refuted",
+        "parent": 0.4032990202815333
+      }
+    ],
+    "overall_outcome": "improved",
+    "schema_version": 1,
+    "val_score_delta": 0.013402192986473993
+  },
+  "evaluation_status": "ok",
+  "finalized_at": "2026-08-29T06:39:08.322994+00:00",
+  "finding": "confirmed — The incumbent/candidate/support fantasy maximum executed on the normal qKG-pCN path in all 145 batches across 5/5 runs with the parent’s identical prepared artifact and no fallback; val_score rose from 0.450261905854161 to 0.463664098840635 (+0.013402192986474), exceeding the preregistered +0.005 and improvement_epsilon, with Top-1 deltas of +0.035763 on zaleplon, -0.003418 on deco, +0.143085 on DRD2, +0.005294 on median_2, and a severe -0.113713 on sitagliptin. Macro sample_efficiency_auc fell from 0.4032990202815333 to 0.3918469472588907 (-0.011452073022643), refuting the secondary +0.005 prediction; coordinate acceptance increased from 93.8% to 96.4% and zero-valued selected acquisitions increased from 6 to 56, so selectivity did not improve despite confirmation of the primary objective effect. All 1,500 calls completed with zero evaluator duplicates or invalids and passing CUDA isolation checks.",
+  "hypothesis": "The parent’s pure qKG scores how a batch changes an ephemeral 96-decode recommendation support while omitting both the incumbent and the ten candidates’ realized fantasy values, leaving selection nearly unguided at 93.8% coordinate acceptance with six zero-KG batches; replacing that utility with incumbent-grounded, candidate-self-inclusive realized-value qKG—each fantasy maximizes over the observed incumbent, candidate outcomes, and updated generated support—will make joint pCN trade direct new-best probability against retained one-step information instead of rewarding information about discarded molecules, increasing val_score.",
+  "lifecycle_status": "finalized",
+  "method_references": [
+    {
+      "kind": "paper",
+      "supports": "base method: preserves the decoupled SELFIES-VAE prior, structure-space Tanimoto GP updating, and GP-tilted pCN de novo generation",
+      "title": "Return of the Latent Space COWBOYS: Re-thinking the use of VAEs for Bayesian Optimisation of Structured Spaces",
+      "url": "https://proceedings.mlr.press/v267/moss25a.html"
+    },
+    {
+      "kind": "code",
+      "supports": "base method: official implementation of the separate molecular generative prior, structure-space GP, and pCN proposal loop",
+      "title": "henrymoss/ROTLSC",
+      "url": "https://github.com/henrymoss/ROTLSC"
+    },
+    {
+      "kind": "paper",
+      "supports": "improvement: joint q-point one-step Bayes-optimal acquisition with Monte Carlo posterior updates and a dynamically recomputed inner maximization support",
+      "title": "The Parallel Knowledge Gradient Method for Batch Bayesian Optimization",
+      "url": "https://papers.nips.cc/paper/6307-the-parallel-knowledge-gradient-method-for-batch-bayesian-optimization.pdf"
+    },
+    {
+      "kind": "code",
+      "supports": "improvement: official parallel knowledge-gradient reference implementation for collective batch valuation",
+      "title": "wujian16/qKG",
+      "url": "https://github.com/wujian16/qKG"
+    }
+  ],
+  "method_tags": {
+    "acquisition_mechanism": [
+      "parallel-knowledge-gradient",
+      "one-step-lookahead"
+    ],
+    "base_method": "cowboys",
+    "change_tags": [
+      "incumbent-grounded-realized-value-qkg",
+      "candidate-self-inclusive-fantasy-utility"
+    ],
+    "learning_mechanism": [
+      "decoupled-structure-gp",
+      "online-tanimoto-gp",
+      "fantasy-posterior-update"
+    ],
+    "paradigm": "latent-bo",
+    "proposal_mechanism": "joint-qkg-tilted-pcn",
+    "representation": "selfies-vae-tanimoto-fingerprint"
+  },
+  "metrics": {
+    "accepted_attempts": 1450,
+    "budget_full_attempts": 0,
+    "duplicate_attempts": 0,
+    "duplicate_rate": 0.0,
+    "invalid_attempts": 0,
+    "method_novelty": 0.5108108108108108,
+    "oracle_seconds": 17.22737154737115,
+    "parent_improvement": 0.013402192986473993,
+    "parent_improvement_applicable": true,
+    "per_task": {
+      "deco_hop": {
+        "auc": 0.5721808404150472,
+        "final_top1": 0.5873202614379085,
+        "oracle_seconds": 12.406464088475332,
+        "validity": 1.0,
+        "wall_seconds": 91.55480973608792
+      },
+      "drd2_docking": {
+        "auc": 0.7244996192593893,
+        "final_top1": 0.9435169014220213,
+        "oracle_seconds": 1.6572930719703436,
+        "validity": 1.0,
+        "wall_seconds": 80.01098107290454
+      },
+      "median_2": {
+        "auc": 0.18643150752538767,
+        "final_top1": 0.19445213896748598,
+        "oracle_seconds": 0.40829283907078207,
+        "validity": 1.0,
+        "wall_seconds": 77.99158469797112
+      },
+      "sitagliptin_mpo": {
+        "auc": 0.12937271475355125,
+        "final_top1": 0.1704540650115006,
+        "oracle_seconds": 1.4953036000952125,
+        "validity": 1.0,
+        "wall_seconds": 76.91609840095043
+      },
+      "zaleplon_mpo": {
+        "auc": 0.34675005434107803,
+        "final_top1": 0.4225771273642583,
+        "oracle_seconds": 1.2600179477594793,
+        "validity": 1.0,
+        "wall_seconds": 76.32840349012986
+      }
+    },
+    "proposal_acceptance_efficiency": 1.0,
+    "proposal_attempts": 1450,
+    "sample_efficiency_auc": 0.3918469472588907,
+    "val_score": 0.463664098840635,
+    "validity": 1.0,
+    "wall_seconds": 403.0865395681467
+  },
+  "node_sha": "38a8ad246b3de6b4b0cb063013e354afd624ec2d",
+  "operator": "improve",
+  "pair": "COWBOYS latent Bayesian optimization + parallel knowledge-gradient-tilted joint SELFIES-VAE pCN generation",
+  "research_parent": "13807f5321731a9520ed837a7f426077332b2e8d",
+  "resource_audit": {
+    "allocation": {
+      "acquired_at": "2026-08-29T06:23:37.636668+00:00",
+      "cpu_cores": 6,
+      "device": "cuda",
+      "enforcement": "slurm-step",
+      "gpu_count": 1,
+      "gpu_id": null,
+      "gpu_memory_mb": 46068,
+      "gpu_pool_id": "0",
+      "memory_mb": 16000,
+      "resource_id": "cuda-0",
+      "resource_index": 0,
+      "run_tag": "new_b",
+      "schema_version": 1,
+      "slot": 1
+    },
+    "compliance_only": true,
+    "device": "cuda",
+    "usage": {
+      "cpu_cores": 6,
+      "cuda_visible_devices": "0",
+      "device": "cuda",
+      "hostname": "agc08",
+      "platform": "Linux-4.18.0-553.148.1.el8_10.x86_64-x86_64-with-glibc2.28",
+      "task_workers": 1,
+      "wall_seconds": 403.0865395681467
+    }
+  },
+  "schema_version": 2,
+  "selection": {
+    "evidence": {
+      "balance_bonus": 1.0,
+      "compensation_score": 0.8350785717562482,
+      "effective_lineage_load": 0,
+      "historical_load": 0,
+      "lineage_best_val_score": 0.450261905854161,
+      "lineage_compensation_weights": {
+        "balance": 0.7,
+        "val_score": 0.3
+      },
+      "lineage_min_val_score": 0.35,
+      "maximum_eligible_lineage_load": 28,
+      "provisional_active_round_reservations": 0,
+      "selected_candidate_sha": "13807f5321731a9520ed837a7f426077332b2e8d",
+      "selected_fingerprint": "c8a22d48c984a1e7a7a2704582954c79fe0e6d979853acbde32b2ef3df49280a",
+      "selected_lineage_root": "13807f5321731a9520ed837a7f426077332b2e8d",
+      "selector": "lineage_compensation"
+    },
+    "focus_anchor_node": null,
+    "focus_id": null,
+    "human_feedback_ids": [],
+    "human_intervention_ids": [],
+    "intent": {
+      "change_tags": [
+        "incumbent-grounded-realized-value-qkg",
+        "candidate-self-inclusive-fantasy-utility"
+      ],
+      "expected_effects": [
+        {
+          "direction": "increase",
+          "metric": "val_score",
+          "minimum_effect": 0.005
+        },
+        {
+          "direction": "increase",
+          "metric": "sample_efficiency_auc",
+          "minimum_effect": 0.005
+        }
+      ],
+      "focus_id": null,
+      "hypothesis": "The parent’s pure qKG scores how a batch changes an ephemeral 96-decode recommendation support while omitting both the incumbent and the ten candidates’ realized fantasy values, leaving selection nearly unguided at 93.8% coordinate acceptance with six zero-KG batches; replacing that utility with incumbent-grounded, candidate-self-inclusive realized-value qKG—each fantasy maximizes over the observed incumbent, candidate outcomes, and updated generated support—will make joint pCN trade direct new-best probability against retained one-step information instead of rewarding information about discarded molecules, increasing val_score.",
+      "intent_signature": "90cc4ba71d0e52bd88a7093ed66e06fcbbfbffc0df45dab5cff76acda51dbece",
+      "method_references": [],
+      "pair": "COWBOYS latent Bayesian optimization + parallel knowledge-gradient-tilted joint SELFIES-VAE pCN generation",
+      "parent_node": "13807f5321731a9520ed837a7f426077332b2e8d",
+      "required_methods": {}
+    },
+    "phase": "regular",
+    "policy_revision": 2,
+    "policy_snapshot_hash": "12c47809a86b95d77a7ac8cc7b6af06e97e7150a4073a63b4bcc2f3db6039be1",
+    "policy_version": "graph-policy-v2",
+    "reason": "quality-gated lineage compensation: 0.7 * low-load balance bonus + 0.3 * lineage-best val_score",
+    "round": 21,
+    "selected_parent": "13807f5321731a9520ed837a7f426077332b2e8d",
+    "shortlist": [
+      {
+        "balance_bonus": 1.0,
+        "compensation_score": 0.8350785717562482,
+        "effective_lineage_load": 0,
+        "fingerprint": "c8a22d48c984a1e7a7a2704582954c79fe0e6d979853acbde32b2ef3df49280a",
+        "historical_load": 0,
+        "lineage_best_val_score": 0.450261905854161,
+        "lineage_root": "13807f5321731a9520ed837a7f426077332b2e8d",
+        "maximum_eligible_lineage_load": 28,
+        "node_sha": "13807f5321731a9520ed837a7f426077332b2e8d",
+        "pair": "COWBOYS latent Bayesian optimization + parallel knowledge-gradient-tilted joint SELFIES-VAE pCN generation",
+        "provisional_active_round_reservations": 0,
+        "sample_efficiency_auc": 0.4032990202815333,
+        "val_score": 0.450261905854161,
+        "val_score_std": 0.0,
+        "validation_count": 1
+      }
+    ],
+    "super_cycle": 11,
+    "ticket_id": "r0021-lineage_compensation-1",
+    "ticket_role": "lineage_compensation"
+  },
+  "standard": true,
+  "target_sha": null,
+  "total_oracle_evaluations": 1500,
+  "validation": {
+    "candidate_fingerprint": "14fa4213aa834c36d7e1bbedb5b14819462e3904aceba4bd10d7c41c86ce9998",
+    "evaluation_contract_error": null,
+    "evaluation_contract_valid": true,
+    "replica_index": 1,
+    "sample_efficiency_auc_std": 0.0,
+    "successful_replica_count": 1,
+    "trusted_execution": true,
+    "val_score_std": 0.0
+  }
+}

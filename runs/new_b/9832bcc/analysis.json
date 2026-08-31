@@ -1,0 +1,15 @@
+{
+  "schema_version": 1,
+  "verdict": "refuted",
+  "finding": "Against parent 4ff30cfc9fa80d819d94400424e796528caf4573, the fully active four-head functional-posterior generator lowered val_score by 0.028538 to 0.541541 and missed the registered +0.01 effect: Zaleplon, Deco, DRD2, and Median Top-1 improved by 0.031162, 0.017988, 0.008710, and 0.010747, but Sitagliptin regressed 0.211296 and dominated the mean, while mean AUC rose only 0.005555; all 1500 calls were valid and unique, every head was used, each task performed all 232 shared-adapter update steps, and logs reported zero head-coherence violations, zero frozen-mode drift, and intact endpoint, source-mixture, sibling, pool, and selector invariants, so the result substantively refutes uniform functional-posterior mixing rather than exposing an activation or runtime failure.",
+  "possible_failure_causes": [
+    "Uniform coherent head sampling commits a fixed share of trajectories to every corpus mode and has no score-driven mechanism to preserve the rare parent mode that produced the late Sitagliptin branch, so complementary coverage on four smoother tasks can still dilute one bimodal objective.",
+    "One shared rank adapter is applied across four distinct frozen head functions; pooled updates can point in incompatible local directions for different modes, while the frozen heads cannot specialize or reject a task-misaligned adapter response.",
+    "Near-orthogonal low-rank parameters establish implementation diversity but not reward-relevant functional diversity; the modest mode-delta norms may perturb sensitive trajectories enough to miss a rare basin without creating independently successful search populations."
+  ],
+  "applicability_conditions": [
+    "Multiple frozen generator modes should be reused only with task-agnostic observed-score allocation, an unchanged control population, or best-of-populations pooling that can protect a productive mode instead of mixing all modes uniformly.",
+    "The method is most plausible on landscapes where several generator modes yield comparable improvement hazards; a bimodal or rare-breakthrough score stream requires a saturation lock or early restructuring guard.",
+    "Parameter-space orthogonality should be supplemented by oracle-free functional-diversity checks and per-mode trajectory diagnostics before treating the heads as complementary search strategies."
+  ]
+}

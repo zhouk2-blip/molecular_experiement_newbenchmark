@@ -1,0 +1,240 @@
+{
+  "artifact_sha": "ca07710",
+  "edge_type": "research_root",
+  "effects": {
+    "analyzer_verdict": "inconclusive",
+    "expected_effects": [
+      {
+        "direction": "increase",
+        "metric": "val_score",
+        "minimum_effect": 0.005
+      },
+      {
+        "direction": "increase",
+        "metric": "sample_efficiency_auc",
+        "minimum_effect": 0.005
+      }
+    ],
+    "mechanism_verdict": "inconclusive",
+    "observed_effects": [
+      {
+        "current": 0.470516081240881,
+        "delta": null,
+        "direction": "increase",
+        "metric": "val_score",
+        "minimum_effect": 0.005,
+        "outcome": "inconclusive",
+        "parent": null
+      },
+      {
+        "current": 0.4168896783890926,
+        "delta": null,
+        "direction": "increase",
+        "metric": "sample_efficiency_auc",
+        "minimum_effect": 0.005,
+        "outcome": "inconclusive",
+        "parent": null
+      }
+    ],
+    "overall_outcome": "no_parent_baseline",
+    "schema_version": 1,
+    "val_score_delta": null
+  },
+  "evaluation_status": "ok",
+  "finalized_at": "2026-08-29T00:54:36.395946+00:00",
+  "finding": "inconclusive — Parentless root: prefix pseudoflows influenced the first 20/29 batches in all 5/5 runs and the 5+5 lane split held throughout, yielding val_score 0.470516, macro AUC 0.416890, zero evaluator duplicates/invalids, and 206.39 s; without a control neither registered +0.005 effect is identifiable, while the closest eligible Graph-GA/generative root scored 0.482787 and led 4/5 Top-1s despite lower AUC, and every final incumbent here came directly from Graph-GA; CUDA routing and resource checks passed.",
+  "hypothesis": "Training an auxiliary prefix-flow head on inverse-square-root visit-count pseudoflows for every state and edge of each de novo SMILES trajectory, linearly annealing its coefficient from 0.5 to zero over the first 200 accepted proposals, and reserving five suggestions per batch for the oracle-rank-only Genetic-GFN/Graph-GA policy will explore distinct constructive paths early without perturbing the protected terminal reward flow, increasing val_score.",
+  "lifecycle_status": "finalized",
+  "method_references": [
+    {
+      "kind": "paper",
+      "supports": "base method: preserves the pretrained factorized SMILES GFlowNet, rank-reweighted trajectory-balance replay, and Graph-GA crossover/mutation loop for de novo generation",
+      "title": "Genetic-guided GFlowNets for Sample Efficient Molecular Optimization",
+      "url": "https://arxiv.org/abs/2402.05961"
+    },
+    {
+      "kind": "code",
+      "supports": "base method: official implementation of the preserved Genetic GFN training and Graph-GA proposal loop",
+      "title": "hyeonahkimm/genetic_gfn",
+      "url": "https://github.com/hyeonahkimm/genetic_gfn"
+    },
+    {
+      "kind": "paper",
+      "supports": "improvement: edge- and state-based intrinsic augmented flows provide intermediate exploration signal while retaining the terminal target distribution",
+      "title": "Generative Augmented Flow Networks",
+      "url": "https://arxiv.org/abs/2210.03308"
+    },
+    {
+      "kind": "code",
+      "supports": "improvement: official molecular GAFlowNet components for intrinsic intermediate-flow learning",
+      "title": "ling-pan/GAFN",
+      "url": "https://github.com/ling-pan/GAFN"
+    }
+  ],
+  "method_tags": {
+    "acquisition_mechanism": [
+      "annealed-prefix-novelty-exploration",
+      "rank-weighted-policy-ga-allocation"
+    ],
+    "base_method": "genetic-gfn",
+    "change_tags": [
+      "decaying-gaflownet-prefix-pseudoflows",
+      "oracle-free-intermediate-exploration",
+      "protected-terminal-reward-flow"
+    ],
+    "learning_mechanism": [
+      "rank-weighted-off-policy-replay",
+      "edge-state-intrinsic-flow-learning"
+    ],
+    "paradigm": "genetic-gflownet-hybrid",
+    "proposal_mechanism": "graph-ga-distilled-intrinsic-flow-generation",
+    "representation": "pretrained-smiles-rnn-molecular-graph"
+  },
+  "metrics": {
+    "accepted_attempts": 1450,
+    "budget_full_attempts": 0,
+    "duplicate_attempts": 0,
+    "duplicate_rate": 0.0,
+    "invalid_attempts": 0,
+    "method_novelty": 0.9035714285714285,
+    "oracle_seconds": 68.15046551846899,
+    "parent_improvement": 0.0,
+    "parent_improvement_applicable": false,
+    "per_task": {
+      "deco_hop": {
+        "auc": 0.5839050805685718,
+        "final_top1": 0.597720906544436,
+        "oracle_seconds": 63.12313231197186,
+        "validity": 1.0,
+        "wall_seconds": 90.68610160518438
+      },
+      "drd2_docking": {
+        "auc": 0.8113462410668714,
+        "final_top1": 0.9645067876702316,
+        "oracle_seconds": 1.7576395028736442,
+        "validity": 1.0,
+        "wall_seconds": 32.13684900896624
+      },
+      "median_2": {
+        "auc": 0.17421850211666615,
+        "final_top1": 0.17554184850698587,
+        "oracle_seconds": 0.43845072900876403,
+        "validity": 1.0,
+        "wall_seconds": 23.38582149008289
+      },
+      "sitagliptin_mpo": {
+        "auc": 0.18619075782340844,
+        "final_top1": 0.26626115372831033,
+        "oracle_seconds": 1.5067912407685071,
+        "validity": 1.0,
+        "wall_seconds": 26.267690408974886
+      },
+      "zaleplon_mpo": {
+        "auc": 0.32878781036994514,
+        "final_top1": 0.3485497097544423,
+        "oracle_seconds": 1.3244517338462174,
+        "validity": 1.0,
+        "wall_seconds": 33.67687707883306
+      }
+    },
+    "proposal_acceptance_efficiency": 1.0,
+    "proposal_attempts": 1450,
+    "sample_efficiency_auc": 0.4168896783890926,
+    "val_score": 0.470516081240881,
+    "validity": 1.0,
+    "wall_seconds": 206.3915442370344
+  },
+  "node_sha": "ca077102956b78334461409998cadc8b4b1d8257",
+  "operator": "draft",
+  "pair": "Genetic GFN graph-GA/GFlowNet optimization + decaying GAFlowNet intrinsic prefix-flow exploration for de novo SMILES generation",
+  "research_parent": null,
+  "resource_audit": {
+    "allocation": {
+      "acquired_at": "2026-08-29T00:40:44.563008+00:00",
+      "cpu_cores": 6,
+      "device": "cuda",
+      "enforcement": "slurm-step",
+      "gpu_count": 1,
+      "gpu_id": null,
+      "gpu_memory_mb": 46068,
+      "gpu_pool_id": "1",
+      "memory_mb": 16000,
+      "resource_id": "cuda-1",
+      "resource_index": 1,
+      "run_tag": "new_b",
+      "schema_version": 1,
+      "slot": 0
+    },
+    "compliance_only": true,
+    "device": "cuda",
+    "usage": {
+      "cpu_cores": 6,
+      "cuda_visible_devices": "0",
+      "device": "cuda",
+      "hostname": "agc08",
+      "platform": "Linux-4.18.0-553.148.1.el8_10.x86_64-x86_64-with-glibc2.28",
+      "task_workers": 1,
+      "wall_seconds": 206.3915442370344
+    }
+  },
+  "schema_version": 2,
+  "selection": {
+    "evidence": {
+      "method_novelty": 0.9035714285714285
+    },
+    "focus_anchor_node": null,
+    "focus_id": null,
+    "human_feedback_ids": [],
+    "human_intervention_ids": [],
+    "intent": {
+      "change_tags": [
+        "decaying-gaflownet-prefix-pseudoflows",
+        "oracle-free-intermediate-exploration",
+        "protected-terminal-reward-flow"
+      ],
+      "expected_effects": [
+        {
+          "direction": "increase",
+          "metric": "val_score",
+          "minimum_effect": 0.005
+        },
+        {
+          "direction": "increase",
+          "metric": "sample_efficiency_auc",
+          "minimum_effect": 0.005
+        }
+      ],
+      "focus_id": null,
+      "hypothesis": "Training an auxiliary prefix-flow head on inverse-square-root visit-count pseudoflows for every state and edge of each de novo SMILES trajectory, linearly annealing its coefficient from 0.5 to zero over the first 200 accepted proposals, and reserving five suggestions per batch for the oracle-rank-only Genetic-GFN/Graph-GA policy will explore distinct constructive paths early without perturbing the protected terminal reward flow, increasing val_score.",
+      "intent_signature": "aaf792fd7200bab7899d7c1e7282a8d85607e8be20d41d040b3c4e2c3f90d1ba",
+      "method_references": [],
+      "pair": "Genetic GFN graph-GA/GFlowNet optimization + decaying GAFlowNet intrinsic prefix-flow exploration for de novo SMILES generation",
+      "parent_node": "",
+      "required_methods": {}
+    },
+    "phase": "regular",
+    "policy_revision": 2,
+    "policy_snapshot_hash": "d712781dc4e46e09babc8dd539cecf45091b4fcde45fb0912f7241183c8d0cbe",
+    "policy_version": "graph-policy-v2",
+    "reason": "autonomous portfolio novelty exploration; bound highest-novelty eligible idea (0.903571)",
+    "round": 18,
+    "selected_parent": null,
+    "shortlist": [],
+    "super_cycle": 9,
+    "ticket_id": "r0018-novel_method-1",
+    "ticket_role": "novel_method"
+  },
+  "standard": true,
+  "target_sha": null,
+  "total_oracle_evaluations": 1500,
+  "validation": {
+    "candidate_fingerprint": "490dfa77f6914af13eda505a8188aef0480232b69dbf901049ab01346fba97af",
+    "evaluation_contract_error": null,
+    "evaluation_contract_valid": true,
+    "replica_index": 1,
+    "sample_efficiency_auc_std": 0.0,
+    "successful_replica_count": 1,
+    "trusted_execution": true,
+    "val_score_std": 0.0
+  }
+}

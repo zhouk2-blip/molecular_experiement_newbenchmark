@@ -1,0 +1,240 @@
+{
+  "artifact_sha": "532a51b",
+  "edge_type": "research_root",
+  "effects": {
+    "analyzer_verdict": "inconclusive",
+    "expected_effects": [
+      {
+        "direction": "increase",
+        "metric": "val_score",
+        "minimum_effect": 0.005
+      },
+      {
+        "direction": "increase",
+        "metric": "sample_efficiency_auc",
+        "minimum_effect": 0.005
+      }
+    ],
+    "mechanism_verdict": "inconclusive",
+    "observed_effects": [
+      {
+        "current": 0.396522248551248,
+        "delta": null,
+        "direction": "increase",
+        "metric": "val_score",
+        "minimum_effect": 0.005,
+        "outcome": "inconclusive",
+        "parent": null
+      },
+      {
+        "current": 0.3155526400502534,
+        "delta": null,
+        "direction": "increase",
+        "metric": "sample_efficiency_auc",
+        "minimum_effect": 0.005,
+        "outcome": "inconclusive",
+        "parent": null
+      }
+    ],
+    "overall_outcome": "no_parent_baseline",
+    "schema_version": 1,
+    "val_score_delta": null
+  },
+  "evaluation_status": "ok",
+  "finalized_at": "2026-08-28T19:20:53.984160+00:00",
+  "finding": "inconclusive — Parentless result leaves both registered +0.005 effects untestable: direct joint-qLogEI pCN executed in all 5/5 tasks and all 29 batches per task without fallback, yielding val_score 0.396522248551248 and sample_efficiency_auc 0.3155526400502534 with zero duplicate or invalid attempts, but uneven Top-1 progress dominated by a late DRD2 discovery.",
+  "hypothesis": "After every accepted batch, refitting an exact Morgan-count Tanimoto GP and running coordinate pCN over a ten-latent SELFIES-VAE state with common-random-number Monte Carlo qLogEI computed stably from the full joint GP posterior—using stochastic decoder marginalization and LogPI/prior pCN only when improvement tails are tied—will make all 29 batches direct, correlated, task-conditioned improvement searches and increase terminal val_score within 300 calls.",
+  "lifecycle_status": "finalized",
+  "method_references": [
+    {
+      "kind": "paper",
+      "supports": "base method: decoupled SELFIES-VAE generation, structure-space GP updating, and pCN sampling under constrained oracle budgets",
+      "title": "Return of the Latent Space COWBOYS: Re-thinking the use of VAEs for Bayesian Optimisation of Structured Spaces",
+      "url": "https://proceedings.mlr.press/v267/moss25a.html"
+    },
+    {
+      "kind": "code",
+      "supports": "base method: official COWBOYS implementation of the decoupled VAE/GP and pCN proposal loop",
+      "title": "henrymoss/ROTLSC",
+      "url": "https://github.com/henrymoss/ROTLSC"
+    },
+    {
+      "kind": "paper",
+      "supports": "improvement: numerically stable log-domain expected-improvement formulations, including the parallel qLogEI family",
+      "title": "Unexpected Improvements to Expected Improvement for Bayesian Optimization",
+      "url": "https://proceedings.neurips.cc/paper_files/paper/2023/hash/419f72cbd568ad62183f8132a3605a2a-Abstract-Conference.html"
+    },
+    {
+      "kind": "code",
+      "supports": "improvement: official qLogExpectedImprovement implementation primitives for joint Monte Carlo batch acquisition",
+      "title": "BoTorch",
+      "url": "https://github.com/meta-pytorch/botorch"
+    }
+  ],
+  "method_tags": {
+    "acquisition_mechanism": [
+      "qlogei",
+      "joint-batch-expected-improvement"
+    ],
+    "base_method": "cowboys",
+    "change_tags": [
+      "log-domain-qei-tilt",
+      "direct-joint-pcn-batching",
+      "tail-stable-improvement"
+    ],
+    "learning_mechanism": [
+      "decoupled-vae-gp",
+      "online-tanimoto-gp"
+    ],
+    "paradigm": "latent-bo",
+    "proposal_mechanism": "qlogei-joint-batch-pcn",
+    "representation": "selfies-vae-tanimoto-fingerprint"
+  },
+  "metrics": {
+    "accepted_attempts": 1450,
+    "budget_full_attempts": 0,
+    "duplicate_attempts": 0,
+    "duplicate_rate": 0.0,
+    "invalid_attempts": 0,
+    "method_novelty": 0.7771428571428571,
+    "oracle_seconds": 13.612557951593772,
+    "parent_improvement": 0.0,
+    "parent_improvement_applicable": false,
+    "per_task": {
+      "deco_hop": {
+        "auc": 0.5608625005236704,
+        "final_top1": 0.5621981075894925,
+        "oracle_seconds": 8.965449074748904,
+        "validity": 1.0,
+        "wall_seconds": 185.3100565469358
+      },
+      "drd2_docking": {
+        "auc": 0.33685650507087517,
+        "final_top1": 0.698477510105276,
+        "oracle_seconds": 1.7806749707087874,
+        "validity": 1.0,
+        "wall_seconds": 150.3702681909781
+      },
+      "median_2": {
+        "auc": 0.17506208093764913,
+        "final_top1": 0.17771450927966073,
+        "oracle_seconds": 0.38815501192584634,
+        "validity": 1.0,
+        "wall_seconds": 147.64487821189687
+      },
+      "sitagliptin_mpo": {
+        "auc": 0.1748267054621783,
+        "final_top1": 0.1970117037657115,
+        "oracle_seconds": 1.2989043674897403,
+        "validity": 1.0,
+        "wall_seconds": 172.93082169885747
+      },
+      "zaleplon_mpo": {
+        "auc": 0.330155408256894,
+        "final_top1": 0.3472094120160993,
+        "oracle_seconds": 1.179374526720494,
+        "validity": 1.0,
+        "wall_seconds": 153.21356603107415
+      }
+    },
+    "proposal_acceptance_efficiency": 1.0,
+    "proposal_attempts": 1450,
+    "sample_efficiency_auc": 0.3155526400502534,
+    "val_score": 0.396522248551248,
+    "validity": 1.0,
+    "wall_seconds": 809.7341684279963
+  },
+  "node_sha": "532a51be1eaeab0c515614e362c68f894226f991",
+  "operator": "draft",
+  "pair": "COWBOYS latent Bayesian optimization + direct joint-qLogEI SELFIES-VAE pCN batch generation",
+  "research_parent": null,
+  "resource_audit": {
+    "allocation": {
+      "acquired_at": "2026-08-28T18:57:56.884268+00:00",
+      "cpu_cores": 6,
+      "device": "cuda",
+      "enforcement": "slurm-step",
+      "gpu_count": 1,
+      "gpu_id": null,
+      "gpu_memory_mb": 46068,
+      "gpu_pool_id": "2",
+      "memory_mb": 16000,
+      "resource_id": "cuda-2",
+      "resource_index": 2,
+      "run_tag": "new_b",
+      "schema_version": 1,
+      "slot": 0
+    },
+    "compliance_only": true,
+    "device": "cuda",
+    "usage": {
+      "cpu_cores": 6,
+      "cuda_visible_devices": "0",
+      "device": "cuda",
+      "hostname": "agc08",
+      "platform": "Linux-4.18.0-553.148.1.el8_10.x86_64-x86_64-with-glibc2.28",
+      "task_workers": 1,
+      "wall_seconds": 809.7341684279963
+    }
+  },
+  "schema_version": 2,
+  "selection": {
+    "evidence": {
+      "method_novelty": 0.7771428571428571
+    },
+    "focus_anchor_node": null,
+    "focus_id": null,
+    "human_feedback_ids": [],
+    "human_intervention_ids": [],
+    "intent": {
+      "change_tags": [
+        "log-domain-qei-tilt",
+        "direct-joint-pcn-batching",
+        "tail-stable-improvement"
+      ],
+      "expected_effects": [
+        {
+          "direction": "increase",
+          "metric": "val_score",
+          "minimum_effect": 0.005
+        },
+        {
+          "direction": "increase",
+          "metric": "sample_efficiency_auc",
+          "minimum_effect": 0.005
+        }
+      ],
+      "focus_id": null,
+      "hypothesis": "After every accepted batch, refitting an exact Morgan-count Tanimoto GP and running coordinate pCN over a ten-latent SELFIES-VAE state with common-random-number Monte Carlo qLogEI computed stably from the full joint GP posterior—using stochastic decoder marginalization and LogPI/prior pCN only when improvement tails are tied—will make all 29 batches direct, correlated, task-conditioned improvement searches and increase terminal val_score within 300 calls.",
+      "intent_signature": "e6b4449ca6c507b78e0a9484d388c56527f40ff58c4b7a11380a5a9a023b5c85",
+      "method_references": [],
+      "pair": "COWBOYS latent Bayesian optimization + direct joint-qLogEI SELFIES-VAE pCN batch generation",
+      "parent_node": "",
+      "required_methods": {}
+    },
+    "phase": "regular",
+    "policy_revision": 2,
+    "policy_snapshot_hash": "e40a26ad29edbf0b8f1e6414724dac252e4efe48a4f6d8b3e1b1b139c4685664",
+    "policy_version": "graph-policy-v2",
+    "reason": "autonomous portfolio novelty exploration; bound highest-novelty eligible idea (0.777143)",
+    "round": 15,
+    "selected_parent": null,
+    "shortlist": [],
+    "super_cycle": 8,
+    "ticket_id": "r0015-novel_method-1",
+    "ticket_role": "novel_method"
+  },
+  "standard": true,
+  "target_sha": null,
+  "total_oracle_evaluations": 1500,
+  "validation": {
+    "candidate_fingerprint": "8a54bd55d5c89f1b5d952666ffd666959f3db48105d6d7c1a9bafc61ea6be83f",
+    "evaluation_contract_error": null,
+    "evaluation_contract_valid": true,
+    "replica_index": 1,
+    "sample_efficiency_auc_std": 0.0,
+    "successful_replica_count": 1,
+    "trusted_execution": true,
+    "val_score_std": 0.0
+  }
+}

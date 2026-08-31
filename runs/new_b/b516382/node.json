@@ -1,0 +1,287 @@
+{
+  "artifact_sha": "b516382",
+  "edge_type": "research_parent",
+  "effects": {
+    "analyzer_verdict": "refuted",
+    "expected_effects": [
+      {
+        "direction": "increase",
+        "metric": "val_score",
+        "minimum_effect": 0.01
+      },
+      {
+        "direction": "increase",
+        "metric": "sample_efficiency_auc",
+        "minimum_effect": 0.005
+      }
+    ],
+    "mechanism_verdict": "partially_supported",
+    "observed_effects": [
+      {
+        "current": 0.507590606900443,
+        "delta": -0.006203387955392992,
+        "direction": "increase",
+        "metric": "val_score",
+        "minimum_effect": 0.01,
+        "outcome": "no_material_effect",
+        "parent": 0.513793994855836
+      },
+      {
+        "current": 0.4355418641440433,
+        "delta": 0.0016321394681351187,
+        "direction": "increase",
+        "metric": "sample_efficiency_auc",
+        "minimum_effect": 0.005,
+        "outcome": "partially_supported",
+        "parent": 0.43390972467590816
+      }
+    ],
+    "overall_outcome": "not_improved",
+    "schema_version": 1,
+    "val_score_delta": -0.006203387955392992
+  },
+  "evaluation_status": "ok",
+  "finalized_at": "2026-08-29T14:50:40.007662+00:00",
+  "finding": "refuted — The six-view ensemble executed in 5/5 runs and all 145 proposal batches, but val_score fell from 0.513793994855836 to 0.507590606900443 (-0.006203387955393): Top-1 regressed on zaleplon (-0.019209452784413) and severely on median_2 (-0.022521724400844), was effectively flat on DRD2 (-0.000000544032496), and improved only on deco_hop (+0.003804149020820) and sitagliptin (+0.006910632419969); sample-efficiency AUC rose just 0.001632139468135, below the registered +0.005, duplicate and invalid rates remained zero, wall time increased 2.37x, and CUDA routing matched the fixed profile without an evident resource breach.",
+  "hypothesis": "The parent’s single radius-2 Morgan-count Tanimoto GP supplies every checkpoint and final Thompson decision with one fixed similarity geometry, while four objectives make their final incumbent improvement only at evaluations 203–291 despite roughly 225–269 valid candidates per batch; replacing it with a task-local prequential-likelihood-weighted ensemble of complementary fingerprint Tanimoto GPs whose correlated posterior draws are fused for both rollout soft values and merged-pool selection will let each batch’s feedback select the chemical geometry that predicts its objective and redirect normal-path rollouts and oracle calls toward higher-scoring chemotypes, increasing val_score by at least 0.01.",
+  "lifecycle_status": "finalized",
+  "method_references": [
+    {
+      "kind": "paper",
+      "supports": "base method: preserves SAFE-sequence masked discrete diffusion, fragment remasking, and molecular-context-guided de novo denoising.",
+      "title": "GenMol: A Drug Discovery Generalist with Discrete Diffusion",
+      "url": "https://proceedings.mlr.press/v267/lee25o.html"
+    },
+    {
+      "kind": "code",
+      "supports": "base method: provides the official GenMol model and sampling implementation used as the frozen generator backbone.",
+      "title": "NVIDIA-BioNeMo/genmol",
+      "url": "https://github.com/NVIDIA-BioNeMo/genmol"
+    },
+    {
+      "kind": "paper",
+      "supports": "improvement: adapts derivative-free soft-value rollout lookahead to reweight reverse-diffusion transitions without differentiating through the reward.",
+      "title": "Derivative-Free Guidance in Continuous and Discrete Diffusion Models with Soft Value-Based Decoding",
+      "url": "https://arxiv.org/abs/2408.08252"
+    },
+    {
+      "kind": "code",
+      "supports": "improvement: provides the official soft value-based decoding implementation pattern for rollout scoring and transition resampling.",
+      "title": "masa-ue/svdd",
+      "url": "https://github.com/masa-ue/svdd"
+    }
+  ],
+  "method_tags": {
+    "acquisition_mechanism": [
+      "posterior-soft-value",
+      "rollout-lookahead"
+    ],
+    "base_method": "genmol",
+    "change_tags": [
+      "prequential-likelihood-weighted-tanimoto-gp-ensemble",
+      "multi-view-correlated-thompson-guidance"
+    ],
+    "learning_mechanism": [
+      "task-local-tanimoto-gp"
+    ],
+    "paradigm": "guided-discrete-diffusion",
+    "proposal_mechanism": "soft-value-decoding",
+    "representation": "safe"
+  },
+  "metrics": {
+    "accepted_attempts": 1450,
+    "budget_full_attempts": 0,
+    "duplicate_attempts": 0,
+    "duplicate_rate": 0.0,
+    "invalid_attempts": 0,
+    "method_novelty": 0.5466666666666666,
+    "oracle_seconds": 19.623688500840217,
+    "parent_improvement": -0.006203387955392992,
+    "parent_improvement_applicable": true,
+    "per_task": {
+      "deco_hop": {
+        "auc": 0.5782395048297967,
+        "final_top1": 0.594481762822525,
+        "oracle_seconds": 14.85511799575761,
+        "validity": 1.0,
+        "wall_seconds": 125.6720678419806
+      },
+      "drd2_docking": {
+        "auc": 0.836685415001866,
+        "final_top1": 0.9999992022018004,
+        "oracle_seconds": 1.7244491970632225,
+        "validity": 1.0,
+        "wall_seconds": 100.37380434200168
+      },
+      "median_2": {
+        "auc": 0.18451848324867454,
+        "final_top1": 0.19694024726527534,
+        "oracle_seconds": 0.49011192424222827,
+        "validity": 1.0,
+        "wall_seconds": 106.12785769114271
+      },
+      "sitagliptin_mpo": {
+        "auc": 0.2098691580891162,
+        "final_top1": 0.27476113282951414,
+        "oracle_seconds": 1.4240349486935884,
+        "validity": 1.0,
+        "wall_seconds": 89.76970644714311
+      },
+      "zaleplon_mpo": {
+        "auc": 0.3683967595507629,
+        "final_top1": 0.47177068938309935,
+        "oracle_seconds": 1.129974435083568,
+        "validity": 1.0,
+        "wall_seconds": 96.99470803909935
+      }
+    },
+    "proposal_acceptance_efficiency": 1.0,
+    "proposal_attempts": 1450,
+    "sample_efficiency_auc": 0.4355418641440433,
+    "val_score": 0.507590606900443,
+    "validity": 1.0,
+    "wall_seconds": 519.319979717955
+  },
+  "node_sha": "b51638254e971cee990579160ccb7fa8be8af4b8",
+  "operator": "improve",
+  "pair": "GenMol masked discrete diffusion + posterior soft value-based rollout decoding of SAFE fragments",
+  "research_parent": "c4db8ff2a38f00ae831a3fc7667dd5b5b598392e",
+  "resource_audit": {
+    "allocation": {
+      "acquired_at": "2026-08-29T14:12:15.743289+00:00",
+      "cpu_cores": 6,
+      "device": "cuda",
+      "enforcement": "slurm-step",
+      "gpu_count": 1,
+      "gpu_id": null,
+      "gpu_memory_mb": 46068,
+      "gpu_pool_id": "0",
+      "memory_mb": 16000,
+      "resource_id": "cuda-0",
+      "resource_index": 0,
+      "run_tag": "new_b",
+      "schema_version": 1,
+      "slot": 1
+    },
+    "compliance_only": true,
+    "device": "cuda",
+    "usage": {
+      "cpu_cores": 6,
+      "cuda_visible_devices": "0",
+      "device": "cuda",
+      "hostname": "agc08",
+      "platform": "Linux-4.18.0-553.148.1.el8_10.x86_64-x86_64-with-glibc2.28",
+      "task_workers": 1,
+      "wall_seconds": 519.319979717955
+    }
+  },
+  "schema_version": 2,
+  "selection": {
+    "evidence": {
+      "balance_bonus": 0.972972972972973,
+      "compensation_score": 0.8352192795378319,
+      "effective_lineage_load": 1,
+      "historical_load": 1,
+      "lineage_best_val_score": 0.513793994855836,
+      "lineage_compensation_weights": {
+        "balance": 0.7,
+        "val_score": 0.3
+      },
+      "lineage_min_val_score": 0.35,
+      "maximum_eligible_lineage_load": 36,
+      "provisional_active_round_reservations": 0,
+      "selected_candidate_sha": "c4db8ff2a38f00ae831a3fc7667dd5b5b598392e",
+      "selected_fingerprint": "20dec8e8920dabb06f06f9aa2daebf0910175bb0f668ab27354c24462657e23d",
+      "selected_lineage_root": "004af2276213d30e3035450e498c9cc4c559c805",
+      "selector": "lineage_compensation"
+    },
+    "focus_anchor_node": null,
+    "focus_id": null,
+    "human_feedback_ids": [],
+    "human_intervention_ids": [],
+    "intent": {
+      "change_tags": [
+        "prequential-likelihood-weighted-tanimoto-gp-ensemble",
+        "multi-view-correlated-thompson-guidance"
+      ],
+      "expected_effects": [
+        {
+          "direction": "increase",
+          "metric": "val_score",
+          "minimum_effect": 0.01
+        },
+        {
+          "direction": "increase",
+          "metric": "sample_efficiency_auc",
+          "minimum_effect": 0.005
+        }
+      ],
+      "focus_id": null,
+      "hypothesis": "The parent’s single radius-2 Morgan-count Tanimoto GP supplies every checkpoint and final Thompson decision with one fixed similarity geometry, while four objectives make their final incumbent improvement only at evaluations 203–291 despite roughly 225–269 valid candidates per batch; replacing it with a task-local prequential-likelihood-weighted ensemble of complementary fingerprint Tanimoto GPs whose correlated posterior draws are fused for both rollout soft values and merged-pool selection will let each batch’s feedback select the chemical geometry that predicts its objective and redirect normal-path rollouts and oracle calls toward higher-scoring chemotypes, increasing val_score by at least 0.01.",
+      "intent_signature": "40f868afada6f24ed7292d90267f3d21cc2eb26f98e7630cd04a8038afb2403e",
+      "method_references": [],
+      "pair": "GenMol masked discrete diffusion + posterior soft value-based rollout decoding of SAFE fragments",
+      "parent_node": "c4db8ff2a38f00ae831a3fc7667dd5b5b598392e",
+      "required_methods": {}
+    },
+    "phase": "regular",
+    "policy_revision": 2,
+    "policy_snapshot_hash": "11b46b402774e2f13d5acc29142844f0889108c76009e137bde2cacd54536103",
+    "policy_version": "graph-policy-v2",
+    "reason": "quality-gated lineage compensation: 0.7 * low-load balance bonus + 0.3 * lineage-best val_score",
+    "round": 25,
+    "selected_parent": "c4db8ff2a38f00ae831a3fc7667dd5b5b598392e",
+    "shortlist": [
+      {
+        "balance_bonus": 0.972972972972973,
+        "compensation_score": 0.8352192795378319,
+        "effective_lineage_load": 1,
+        "fingerprint": "20dec8e8920dabb06f06f9aa2daebf0910175bb0f668ab27354c24462657e23d",
+        "historical_load": 1,
+        "lineage_best_val_score": 0.513793994855836,
+        "lineage_root": "004af2276213d30e3035450e498c9cc4c559c805",
+        "maximum_eligible_lineage_load": 36,
+        "node_sha": "c4db8ff2a38f00ae831a3fc7667dd5b5b598392e",
+        "pair": "GenMol masked discrete diffusion + posterior soft value-based rollout decoding of SAFE fragments",
+        "provisional_active_round_reservations": 0,
+        "sample_efficiency_auc": 0.43390972467590816,
+        "val_score": 0.513793994855836,
+        "val_score_std": 0.0,
+        "validation_count": 1
+      },
+      {
+        "balance_bonus": 0.972972972972973,
+        "compensation_score": 0.8352192795378319,
+        "effective_lineage_load": 1,
+        "fingerprint": "c5863e52838f02436fe6fe1c216138faf651ec4420813fe20e5a09b29a0b75ee",
+        "historical_load": 1,
+        "lineage_best_val_score": 0.513793994855836,
+        "lineage_root": "004af2276213d30e3035450e498c9cc4c559c805",
+        "maximum_eligible_lineage_load": 36,
+        "node_sha": "004af2276213d30e3035450e498c9cc4c559c805",
+        "pair": "GenMol masked discrete diffusion + posterior soft value-based rollout decoding of SAFE fragments",
+        "provisional_active_round_reservations": 0,
+        "sample_efficiency_auc": 0.4098323995758605,
+        "val_score": 0.490635753028209,
+        "val_score_std": 0.0,
+        "validation_count": 1
+      }
+    ],
+    "super_cycle": 13,
+    "ticket_id": "r0025-lineage_compensation-1",
+    "ticket_role": "lineage_compensation"
+  },
+  "standard": true,
+  "target_sha": null,
+  "total_oracle_evaluations": 1500,
+  "validation": {
+    "candidate_fingerprint": "04cdd9aa7ee8e089c2118007855dd4e9c4a69653e2936bf19e79e789922f83bc",
+    "evaluation_contract_error": null,
+    "evaluation_contract_valid": true,
+    "replica_index": 1,
+    "sample_efficiency_auc_std": 0.0,
+    "successful_replica_count": 1,
+    "trusted_execution": true,
+    "val_score_std": 0.0
+  }
+}

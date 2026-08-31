@@ -1,0 +1,186 @@
+{
+  "artifact_sha": "99857dc",
+  "edge_type": "research_root",
+  "effects": {
+    "analyzer_verdict": "failure",
+    "expected_effects": [
+      {
+        "direction": "increase",
+        "metric": "val_score",
+        "minimum_effect": 0.005
+      },
+      {
+        "direction": "increase",
+        "metric": "sample_efficiency_auc",
+        "minimum_effect": 0.005
+      }
+    ],
+    "mechanism_verdict": "failure",
+    "observed_effects": [
+      {
+        "current": null,
+        "delta": null,
+        "direction": "increase",
+        "metric": "val_score",
+        "minimum_effect": 0.005,
+        "outcome": "inconclusive",
+        "parent": null
+      },
+      {
+        "current": null,
+        "delta": null,
+        "direction": "increase",
+        "metric": "sample_efficiency_auc",
+        "minimum_effect": 0.005,
+        "outcome": "inconclusive",
+        "parent": null
+      }
+    ],
+    "overall_outcome": "inconclusive",
+    "schema_version": 1,
+    "val_score_delta": null
+  },
+  "evaluation_status": "retryable",
+  "finalized_at": "2026-08-28T00:16:25.913998+00:00",
+  "finding": "failure — The bound mechanisms were materially active for 19 batches (14,592 moves, 8,229 unique trace molecules, 278 replay-update steps, likelihood weights concentrating to 0.91662 on the torsion GP, and source-dependent UCB allocations), but nested replace-kernel Hastings enumeration made the run infeasible: it was terminated at 200/300 calls on the first objective after about 57 minutes, its best score never exceeded the 0.305105 initial incumbent, and no five-task val_score or pre-registered effect estimate is available.",
+  "hypothesis": "Across all 29 feedback batches, maintain 16 persistent MARS replicas seeded by the ten scored starts and six independently assembled fragment-prior graphs, refit a prequential likelihood-weighted six-fingerprint Tanimoto-GP posterior after every oracle batch, assign each replica an independent posterior function draw and temperature, and spend a bounded 768-move budget with 24 reversible add/delete/replace moves per replica plus the remainder allocated by source-attributed UCB improvement credit; freezing the behavior-cloned edit GNN within each trace permits explicit forward/reverse-probability-corrected tempered Metropolis tests, while between batches accepted-versus-rejected move replay adapts its proposals, collapsed hot replicas restart only from fresh fragment assemblies, and exactly ten sanitized unseen trace molecules are selected by posterior expected improvement with fingerprint diversity, thereby converting every label batch into increasingly productive de novo Markov exploration and increasing terminal val_score.",
+  "lifecycle_status": "finalized",
+  "method_references": [
+    {
+      "kind": "paper",
+      "supports": "base method: annealed molecular MCMC with fragment edits and an online adaptive GNN proposal",
+      "title": "MARS: Markov Molecular Sampling for Multi-objective Drug Discovery",
+      "url": "https://openreview.net/forum?id=kHSu4ebxFXY"
+    },
+    {
+      "kind": "code",
+      "supports": "implementation reference: fragment-vocabulary extraction, adaptive proposal training, and molecular Markov sampling",
+      "title": "Official MARS implementation",
+      "url": "https://github.com/bytedance/markov-molecular-sampling"
+    }
+  ],
+  "method_tags": {
+    "acquisition_mechanism": [
+      "posterior-tempered-metropolis-target",
+      "replica-allocation",
+      "generated-trace-expected-improvement"
+    ],
+    "base_method": "mars",
+    "change_tags": [
+      "adaptive-fragment-edit-mcmc",
+      "posterior-tempered-replica-chains",
+      "surrogate-prescreened-markov-traces"
+    ],
+    "learning_mechanism": [
+      "online-adaptive-edit-proposal-gnn",
+      "task-local-multifingerprint-posterior",
+      "accepted-move-replay"
+    ],
+    "paradigm": "adaptive-molecular-mcmc",
+    "proposal_mechanism": "reversible-add-delete-replace-fragment-mcmc",
+    "representation": "brics-fragment-editable-molecular-graphs"
+  },
+  "metrics": {
+    "accepted_attempts": 0,
+    "budget_full_attempts": 0,
+    "duplicate_attempts": 0,
+    "duplicate_rate": null,
+    "invalid_attempts": 0,
+    "method_novelty": 0.9491525423728813,
+    "oracle_seconds": null,
+    "parent_improvement": 0.0,
+    "parent_improvement_applicable": false,
+    "per_task": {},
+    "proposal_acceptance_efficiency": null,
+    "proposal_attempts": 0,
+    "sample_efficiency_auc": null,
+    "val_score": null,
+    "validity": null,
+    "wall_seconds": null
+  },
+  "node_sha": "99857dca475ca9efae46775253794d4a6d980ef9",
+  "operator": "draft",
+  "pair": "MARS adaptive fragment-edit molecular MCMC + posterior-tempered surrogate-screened replica chains",
+  "research_parent": null,
+  "resource_audit": {
+    "allocation": {
+      "acquired_at": "2026-08-27T22:55:15.677606+00:00",
+      "cpu_cores": 6,
+      "device": "cuda",
+      "enforcement": "slurm-step",
+      "gpu_count": 1,
+      "gpu_id": null,
+      "gpu_memory_mb": 46068,
+      "gpu_pool_id": "2",
+      "memory_mb": 16000,
+      "resource_id": "cuda-2",
+      "resource_index": 2,
+      "run_tag": "new_b",
+      "schema_version": 1,
+      "slot": 0
+    },
+    "compliance_only": true,
+    "device": "cuda",
+    "usage": {}
+  },
+  "schema_version": 2,
+  "selection": {
+    "evidence": {
+      "method_novelty": 0.9491525423728813
+    },
+    "focus_anchor_node": null,
+    "focus_id": null,
+    "human_feedback_ids": [],
+    "human_intervention_ids": [],
+    "intent": {
+      "change_tags": [
+        "adaptive-fragment-edit-mcmc",
+        "posterior-tempered-replica-chains",
+        "surrogate-prescreened-markov-traces"
+      ],
+      "expected_effects": [
+        {
+          "direction": "increase",
+          "metric": "val_score",
+          "minimum_effect": 0.005
+        },
+        {
+          "direction": "increase",
+          "metric": "sample_efficiency_auc",
+          "minimum_effect": 0.005
+        }
+      ],
+      "focus_id": null,
+      "hypothesis": "Across all 29 feedback batches, maintain 16 persistent MARS replicas seeded by the ten scored starts and six independently assembled fragment-prior graphs, refit a prequential likelihood-weighted six-fingerprint Tanimoto-GP posterior after every oracle batch, assign each replica an independent posterior function draw and temperature, and spend a bounded 768-move budget with 24 reversible add/delete/replace moves per replica plus the remainder allocated by source-attributed UCB improvement credit; freezing the behavior-cloned edit GNN within each trace permits explicit forward/reverse-probability-corrected tempered Metropolis tests, while between batches accepted-versus-rejected move replay adapts its proposals, collapsed hot replicas restart only from fresh fragment assemblies, and exactly ten sanitized unseen trace molecules are selected by posterior expected improvement with fingerprint diversity, thereby converting every label batch into increasingly productive de novo Markov exploration and increasing terminal val_score.",
+      "intent_signature": "ddbb70c26a16c57e18628434fbe3bf14c13bb1218f2796139d2bcff03b9ff71e",
+      "method_references": [],
+      "pair": "MARS adaptive fragment-edit molecular MCMC + posterior-tempered surrogate-screened replica chains",
+      "parent_node": "",
+      "required_methods": {}
+    },
+    "phase": "regular",
+    "policy_revision": 0,
+    "policy_snapshot_hash": "6f85a2a53aeff0fab5f58e6845a48e5c7e954c8a6859c228d7d5ea30596ec588",
+    "policy_version": "graph-policy-v2",
+    "reason": "autonomous portfolio novelty exploration; bound highest-novelty eligible idea (0.949153)",
+    "round": 11,
+    "selected_parent": null,
+    "shortlist": [],
+    "super_cycle": 6,
+    "ticket_id": "r0011-novel_method-1",
+    "ticket_role": "novel_method"
+  },
+  "standard": false,
+  "target_sha": null,
+  "total_oracle_evaluations": 0,
+  "validation": {
+    "candidate_fingerprint": "99a35e0ec4491e0575d0cf77dff53d8d3f8835c0265f733bc68682c36e282bd2",
+    "evaluation_contract_error": "$ is missing fields: ['schema_version', 'suite', 'status', 'standard', 'seed', 'budget_per_task', 'initial_evaluations', 'total_oracle_evaluations', 'val_score', 'tasks', 'wall_seconds']",
+    "evaluation_contract_valid": false,
+    "replica_index": 0,
+    "sample_efficiency_auc_std": 0.0,
+    "successful_replica_count": 0,
+    "trusted_execution": true,
+    "val_score_std": 0.0
+  }
+}

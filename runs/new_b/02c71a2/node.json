@@ -1,0 +1,194 @@
+{
+  "artifact_sha": "02c71a2",
+  "edge_type": "research_root",
+  "effects": {
+    "analyzer_verdict": "failure",
+    "expected_effects": [
+      {
+        "direction": "increase",
+        "metric": "val_score",
+        "minimum_effect": 0.01
+      },
+      {
+        "direction": "increase",
+        "metric": "sample_efficiency_auc",
+        "minimum_effect": 0.005
+      }
+    ],
+    "mechanism_verdict": "failure",
+    "observed_effects": [
+      {
+        "current": null,
+        "delta": null,
+        "direction": "increase",
+        "metric": "val_score",
+        "minimum_effect": 0.01,
+        "outcome": "inconclusive",
+        "parent": null
+      },
+      {
+        "current": null,
+        "delta": null,
+        "direction": "increase",
+        "metric": "sample_efficiency_auc",
+        "minimum_effect": 0.005,
+        "outcome": "inconclusive",
+        "parent": null
+      }
+    ],
+    "overall_outcome": "inconclusive",
+    "schema_version": 1,
+    "val_score_delta": null
+  },
+  "evaluation_status": "buggy",
+  "finalized_at": "2026-08-27T16:45:07.696880+00:00",
+  "finding": "failure — Required smoke failed before Candidate execution with 0 oracle calls, so the changed mechanism executed in 0/5 runs and this research root provides no evidence for either the registered +0.01 val_score or +0.005 sample-efficiency-AUC effect; srun rejected the fixed six-CPU step against a four-CPU job allocation, and no resource_usage record exists to audit CUDA routing.",
+  "hypothesis": "Because Campaign evidence favors fingerprint-conditioned persistent pCN but shows small-label adaptive structure mixtures can collapse, freezing a compact MolCLR GIN pretrained by NT-Xent on node-masked/subgraph corpus views and refitting after every accepted batch an exact GP with a fixed, diagonally normalized 0.5 Morgan-count Tanimoto + 0.5 corpus-scaled MolCLR-RBF kernel will give COWBOYS LogPI-tilted SELFIES-VAE pCN complementary non-collapsing structure guidance, while greedy fantasized LogEI chooses ten de novo decodes, increasing terminal val_score within 300 calls.",
+  "lifecycle_status": "finalized",
+  "method_references": [
+    {
+      "kind": "paper",
+      "supports": "base method: decoupled SELFIES-VAE generative prior and structure-space Gaussian process combined by Bayesian updating, with pCN MCMC producing de novo proposals",
+      "title": "Return of the Latent Space COWBOYS: Re-thinking the use of VAEs for Bayesian Optimisation of Structured Spaces",
+      "url": "https://proceedings.mlr.press/v267/moss25a.html"
+    },
+    {
+      "kind": "code",
+      "supports": "base method: official COWBOYS implementation of the Tanimoto-GP, LogPI-tilted pCN, and generated-sample selection loop",
+      "title": "henrymoss/ROTLSC",
+      "url": "https://github.com/henrymoss/ROTLSC"
+    },
+    {
+      "kind": "paper",
+      "supports": "improvement: molecular graph augmentations and contrastive GNN pretraining adapted to learn a frozen structure representation from unlabeled GuacaMol SMILES",
+      "title": "Molecular Contrastive Learning of Representations via Graph Neural Networks",
+      "url": "https://www.nature.com/articles/s42256-022-00447-x"
+    },
+    {
+      "kind": "code",
+      "supports": "improvement: official MolCLR GIN/GCN encoder, graph-augmentation, and contrastive-training components adapted for offline preparation",
+      "title": "yuyangw/MolCLR",
+      "url": "https://github.com/yuyangw/MolCLR"
+    }
+  ],
+  "method_tags": {
+    "acquisition_mechanism": [
+      "logpi-posterior-tilt",
+      "logei-generated-pool-selection"
+    ],
+    "base_method": "cowboys",
+    "change_tags": [
+      "molclr-graph-encoder",
+      "tanimoto-deep-kernel-fusion"
+    ],
+    "learning_mechanism": [
+      "self-supervised-graph-pretraining",
+      "additive-deep-kernel-gp"
+    ],
+    "paradigm": "latent-bo",
+    "proposal_mechanism": "gp-conditioned-pcn-mcmc",
+    "representation": "selfies-vae-molclr-additive-kernel"
+  },
+  "metrics": {
+    "accepted_attempts": 0,
+    "budget_full_attempts": 0,
+    "duplicate_attempts": 0,
+    "duplicate_rate": null,
+    "invalid_attempts": 0,
+    "method_novelty": 0.865,
+    "oracle_seconds": null,
+    "parent_improvement": 0.0,
+    "parent_improvement_applicable": false,
+    "per_task": {},
+    "proposal_acceptance_efficiency": null,
+    "proposal_attempts": 0,
+    "sample_efficiency_auc": null,
+    "val_score": null,
+    "validity": null,
+    "wall_seconds": null
+  },
+  "node_sha": "02c71a280713f8add52598f0a00f158c1b1de962",
+  "operator": "draft",
+  "pair": "COWBOYS latent Bayesian optimization + MolCLR-pretrained graph/Tanimoto additive-kernel GP-tilted SELFIES-VAE pCN generation",
+  "research_parent": null,
+  "resource_audit": {
+    "allocation": {
+      "acquired_at": "2026-08-27T16:36:20.961196+00:00",
+      "cpu_cores": 6,
+      "device": "cuda",
+      "enforcement": "slurm-step",
+      "gpu_count": 1,
+      "gpu_id": null,
+      "gpu_memory_mb": 46068,
+      "gpu_pool_id": "2",
+      "memory_mb": 16000,
+      "resource_id": "cuda-2",
+      "resource_index": 2,
+      "run_tag": "new_b",
+      "schema_version": 1,
+      "slot": 2
+    },
+    "compliance_only": true,
+    "device": "cuda",
+    "usage": {}
+  },
+  "schema_version": 2,
+  "selection": {
+    "evidence": {
+      "method_novelty": 0.865
+    },
+    "focus_anchor_node": null,
+    "focus_id": null,
+    "human_feedback_ids": [],
+    "human_intervention_ids": [],
+    "intent": {
+      "change_tags": [
+        "molclr-graph-encoder",
+        "tanimoto-deep-kernel-fusion"
+      ],
+      "expected_effects": [
+        {
+          "direction": "increase",
+          "metric": "val_score",
+          "minimum_effect": 0.01
+        },
+        {
+          "direction": "increase",
+          "metric": "sample_efficiency_auc",
+          "minimum_effect": 0.005
+        }
+      ],
+      "focus_id": null,
+      "hypothesis": "Because Campaign evidence favors fingerprint-conditioned persistent pCN but shows small-label adaptive structure mixtures can collapse, freezing a compact MolCLR GIN pretrained by NT-Xent on node-masked/subgraph corpus views and refitting after every accepted batch an exact GP with a fixed, diagonally normalized 0.5 Morgan-count Tanimoto + 0.5 corpus-scaled MolCLR-RBF kernel will give COWBOYS LogPI-tilted SELFIES-VAE pCN complementary non-collapsing structure guidance, while greedy fantasized LogEI chooses ten de novo decodes, increasing terminal val_score within 300 calls.",
+      "intent_signature": "54079b71e4b3323f61758f0ad6e1d36f5a49a2be84322bf10c9c850eacc19f4d",
+      "method_references": [],
+      "pair": "COWBOYS latent Bayesian optimization + MolCLR-pretrained graph/Tanimoto additive-kernel GP-tilted SELFIES-VAE pCN generation",
+      "parent_node": "",
+      "required_methods": {}
+    },
+    "phase": "regular",
+    "policy_revision": 0,
+    "policy_snapshot_hash": "dfb7c60aed53f0aba23e2fd1fa88141338ccc761596e00a0c42510d8f66a665b",
+    "policy_version": "graph-policy-v2",
+    "reason": "autonomous portfolio novelty exploration; bound highest-novelty eligible idea (0.865000)",
+    "round": 7,
+    "selected_parent": null,
+    "shortlist": [],
+    "super_cycle": 4,
+    "ticket_id": "r0007-novel_method-1",
+    "ticket_role": "novel_method"
+  },
+  "standard": false,
+  "target_sha": null,
+  "total_oracle_evaluations": 0,
+  "validation": {
+    "candidate_fingerprint": null,
+    "evaluation_contract_error": "$ is missing fields: ['schema_version', 'suite', 'status', 'standard', 'seed', 'budget_per_task', 'initial_evaluations', 'total_oracle_evaluations', 'val_score', 'tasks', 'wall_seconds']",
+    "evaluation_contract_valid": false,
+    "replica_index": 1,
+    "sample_efficiency_auc_std": 0.0,
+    "successful_replica_count": 0,
+    "trusted_execution": false,
+    "val_score_std": 0.0
+  }
+}

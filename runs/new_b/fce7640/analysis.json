@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "verdict": "inconclusive",
+  "finding": "The protected full evaluation produced no evaluable output: val_score, all five Top-1 scores, sample_efficiency_auc, duplicate_rate, invalid_rate, and time are unavailable; the inversion/Thompson multi-anchor pCN mechanism executed in 0 of 5 formal runs, so both registered increases are untestable despite the passing smoke.",
+  "possible_failure_causes": [
+    "The detached full worker disappeared without a completion event or any run-log output; reconciliation released the lease and classified the node retryable, indicating an orchestration/infrastructure interruption rather than an actionable candidate or protocol failure."
+  ],
+  "applicability_conditions": [
+    "Retry the unchanged candidate through all five fresh Objective Sessions under the fixed slurm-step CUDA profile; the implementation targets logical cuda:0, but resource_usage.json is required to verify actual routing and limits before judging the mechanism.",
+    "Judge transfer only when decoder inversion, potential-aware anchor selection, and multi-start pCN execute in the formal tasks and complete summary, task, trajectory, timing, and resource artifacts are preserved."
+  ]
+}

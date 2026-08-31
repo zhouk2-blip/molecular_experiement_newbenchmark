@@ -1,0 +1,14 @@
+{
+  "schema_version": 1,
+  "verdict": "refuted",
+  "finding": "The score-driven controller executed in 5/5 runs, with rollback/reopen in all five but saturation lock only on drd2; val_score fell from 0.57007935480589 to 0.527090319291055, refuting the registered +0.005 effect: zaleplon, deco, and drd2 improved, but median regressed by 0.012114927776859102 and the previously solved bimodal sitagliptin objective collapsed by 0.2578764227755629. Macro sample_efficiency_auc rose from 0.40411126327371727 to 0.4446246801187762, duplicate_rate and invalid_rate remained zero, wall time fell from 912.5136103208642 to 728.3021488368977 seconds, and CUDA routing and isolation checks passed.",
+  "possible_failure_causes": [
+    "The unsmoothed recent-improvement hazard assigns zero future improvement probability after an early dry spell despite substantial remaining budget; sitagliptin rolled back by batch 3 with 26 batches remaining.",
+    "Reopen remains active until a new incumbent and removes constrained generation: sitagliptin spent 14/29 batches in reopen, including the final 12 consecutively, while its last improvement occurred at evaluation 133 and the parent’s decisive gains occurred at evaluations 218–272.",
+    "Near-saturation protection requires an absolute score of at least 0.90, so it activated only for drd2 and could not recognize or protect lower-scaled landscapes such as sitagliptin."
+  ],
+  "applicability_conditions": [
+    "Landscapes where broad prior/re-noise reopening produces a new incumbent within a few batches, as occurred after reopen episodes on zaleplon, deco, and drd2.",
+    "Objectives whose attainable scores approach the near-unit saturation rule; drd2 improved to 0.9928895906703092 and was the only run that exercised saturation locking."
+  ]
+}

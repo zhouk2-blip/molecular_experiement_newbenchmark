@@ -1,0 +1,14 @@
+{
+  "schema_version": 1,
+  "verdict": "inconclusive",
+  "finding": "The valid 1500-call retry yielded val_score 0.245073177638016 and Top-1s zaleplon_mpo=0.3818586193406609, deco_hop=0.549428591460422, drd2_docking=0.028923333118173942, median_2=0.16862549775745334, and sitagliptin_mpo=0.09652984651337083, but the RETRYABLE parent has no summary or task scores, so every parent comparison, any severe single-task regression, and both registered effect deltas are undefined; the full inversion/GP/Thompson-anchor/pCN mechanism executed in 5 of 5 runs, current macro AUC was 0.2270362662094084, duplicate and invalid rates were zero, wall time was 251.24392248300137 seconds, and CUDA routed correctly to logical cuda:0 with no affecting resource breach.",
+  "possible_failure_causes": [
+    "Parent fce76409921f2546d4c9b5d47f53b87bba2813fc ended RETRYABLE before any formal task and published no summary, leaving no protected baseline for either registered increase.",
+    "Decoder inversion was exact for only 5 of 10 initial molecules in every task despite 0.9582 mean token accuracy, weakening the reconstruction-aligned premise.",
+    "For deco_hop, drd2_docking, and sitagliptin_mpo, adaptive pCN beta stayed at or near 0.95 through most batches, so proposals retained little selected-anchor weight and may have limited local chemotype exploitation."
+  ],
+  "applicability_conditions": [
+    "Confirmation requires a protected, otherwise comparable standard parent or ablation so val_score, each Top-1, AUC, duplicate rate, invalid rate, and time have defined baselines.",
+    "Transfer is most plausible when decoder inversion exactly reconstructs the starting chemotypes and pCN adaptation retains enough anchor influence to explore score-relevant local neighborhoods."
+  ]
+}

@@ -1,0 +1,222 @@
+{
+  "artifact_sha": "13807f5",
+  "edge_type": "research_root",
+  "effects": {
+    "analyzer_verdict": "inconclusive",
+    "expected_effects": [
+      {
+        "direction": "increase",
+        "metric": "val_score",
+        "minimum_effect": 0.001
+      }
+    ],
+    "mechanism_verdict": "inconclusive",
+    "observed_effects": [
+      {
+        "current": 0.450261905854161,
+        "delta": null,
+        "direction": "increase",
+        "metric": "val_score",
+        "minimum_effect": 0.001,
+        "outcome": "inconclusive",
+        "parent": null
+      }
+    ],
+    "overall_outcome": "no_parent_baseline",
+    "schema_version": 1,
+    "val_score_delta": null
+  },
+  "evaluation_status": "ok",
+  "finalized_at": "2026-08-29T04:51:51.802624+00:00",
+  "finding": "inconclusive — Valid parentless root achieved val_score 0.450261905854161, macro AUC 0.4032990202815333, zero duplicate/invalid rate, and 432.39 s wall time; exact-GP refits and the 96-support/16-fantasy ten-state qKG-pCN path executed without fallback in all 29 batches of all 5/5 runs, but no matched parent exists to test the registered >=0.001 gain or task regressions.",
+  "hypothesis": "Freezing a 64-dimensional corpus-only SELFIES-VAE prior, refitting an exact task-local radius-2 Morgan/Tanimoto GP after every accepted batch, and exponentially tilting coordinate pCN updates of ten-latent joint states by parallel KG estimated with 16 antithetic common-random-number fantasies and an inner maximum over 96 unseen valid SELFIES-VAE/pCN decodes regenerated after every batch will provide bounded one-step-look-ahead de novo search and increase terminal val_score within 300 calls.",
+  "lifecycle_status": "finalized",
+  "method_references": [
+    {
+      "kind": "paper",
+      "supports": "base method: preserves the decoupled SELFIES-VAE prior, structure-space Tanimoto GP updating, and GP-tilted pCN de novo generation",
+      "title": "Return of the Latent Space COWBOYS: Re-thinking the use of VAEs for Bayesian Optimisation of Structured Spaces",
+      "url": "https://proceedings.mlr.press/v267/moss25a.html"
+    },
+    {
+      "kind": "code",
+      "supports": "base method: official implementation of the separate molecular generative prior, structure-space GP, and pCN proposal loop",
+      "title": "henrymoss/ROTLSC",
+      "url": "https://github.com/henrymoss/ROTLSC"
+    },
+    {
+      "kind": "paper",
+      "supports": "improvement: joint q-point one-step Bayes-optimal acquisition with Monte Carlo posterior updates and a dynamically recomputed inner maximization support",
+      "title": "The Parallel Knowledge Gradient Method for Batch Bayesian Optimization",
+      "url": "https://papers.nips.cc/paper/6307-the-parallel-knowledge-gradient-method-for-batch-bayesian-optimization.pdf"
+    },
+    {
+      "kind": "code",
+      "supports": "improvement: official parallel knowledge-gradient reference implementation for collective batch valuation",
+      "title": "wujian16/qKG",
+      "url": "https://github.com/wujian16/qKG"
+    }
+  ],
+  "method_tags": {
+    "acquisition_mechanism": [
+      "parallel-knowledge-gradient",
+      "one-step-lookahead"
+    ],
+    "base_method": "cowboys",
+    "change_tags": [
+      "joint-ten-state-pcn",
+      "generated-support-qkg",
+      "bounded-fantasy-lookahead"
+    ],
+    "learning_mechanism": [
+      "decoupled-structure-gp",
+      "online-tanimoto-gp",
+      "fantasy-posterior-update"
+    ],
+    "paradigm": "latent-bo",
+    "proposal_mechanism": "joint-qkg-tilted-pcn",
+    "representation": "selfies-vae-tanimoto-fingerprint"
+  },
+  "metrics": {
+    "accepted_attempts": 1450,
+    "budget_full_attempts": 0,
+    "duplicate_attempts": 0,
+    "duplicate_rate": 0.0,
+    "invalid_attempts": 0,
+    "method_novelty": 0.7947368421052632,
+    "oracle_seconds": 22.53509057383053,
+    "parent_improvement": 0.0,
+    "parent_improvement_applicable": false,
+    "per_task": {
+      "deco_hop": {
+        "auc": 0.5726242424661487,
+        "final_top1": 0.590738423028786,
+        "oracle_seconds": 17.854346544947475,
+        "validity": 1.0,
+        "wall_seconds": 109.23891161917709
+      },
+      "drd2_docking": {
+        "auc": 0.6896982863419313,
+        "final_top1": 0.8004316071989466,
+        "oracle_seconds": 1.6776207396760583,
+        "validity": 1.0,
+        "wall_seconds": 84.88669322291389
+      },
+      "median_2": {
+        "auc": 0.16995879516711934,
+        "final_top1": 0.1891584866266389,
+        "oracle_seconds": 0.40847702184692025,
+        "validity": 1.0,
+        "wall_seconds": 74.65466684801504
+      },
+      "sitagliptin_mpo": {
+        "auc": 0.2530093895489638,
+        "final_top1": 0.2841670903869732,
+        "oracle_seconds": 1.3197187753394246,
+        "validity": 1.0,
+        "wall_seconds": 78.19387754891068
+      },
+      "zaleplon_mpo": {
+        "auc": 0.3312043878835035,
+        "final_top1": 0.38681392202945897,
+        "oracle_seconds": 1.2749274920206517,
+        "validity": 1.0,
+        "wall_seconds": 85.14784591784701
+      }
+    },
+    "proposal_acceptance_efficiency": 1.0,
+    "proposal_attempts": 1450,
+    "sample_efficiency_auc": 0.4032990202815333,
+    "val_score": 0.450261905854161,
+    "validity": 1.0,
+    "wall_seconds": 432.3918010138441
+  },
+  "node_sha": "13807f5321731a9520ed837a7f426077332b2e8d",
+  "operator": "draft",
+  "pair": "COWBOYS latent Bayesian optimization + parallel knowledge-gradient-tilted joint SELFIES-VAE pCN generation",
+  "research_parent": null,
+  "resource_audit": {
+    "allocation": {
+      "acquired_at": "2026-08-29T04:35:42.370282+00:00",
+      "cpu_cores": 6,
+      "device": "cuda",
+      "enforcement": "slurm-step",
+      "gpu_count": 1,
+      "gpu_id": null,
+      "gpu_memory_mb": 46068,
+      "gpu_pool_id": "1",
+      "memory_mb": 16000,
+      "resource_id": "cuda-1",
+      "resource_index": 1,
+      "run_tag": "new_b",
+      "schema_version": 1,
+      "slot": 0
+    },
+    "compliance_only": true,
+    "device": "cuda",
+    "usage": {
+      "cpu_cores": 6,
+      "cuda_visible_devices": "0",
+      "device": "cuda",
+      "hostname": "agc08",
+      "platform": "Linux-4.18.0-553.148.1.el8_10.x86_64-x86_64-with-glibc2.28",
+      "task_workers": 1,
+      "wall_seconds": 432.3918010138441
+    }
+  },
+  "schema_version": 2,
+  "selection": {
+    "evidence": {
+      "method_novelty": 0.7947368421052632
+    },
+    "focus_anchor_node": null,
+    "focus_id": null,
+    "human_feedback_ids": [],
+    "human_intervention_ids": [],
+    "intent": {
+      "change_tags": [
+        "joint-ten-state-pcn",
+        "generated-support-qkg",
+        "bounded-fantasy-lookahead"
+      ],
+      "expected_effects": [
+        {
+          "direction": "increase",
+          "metric": "val_score",
+          "minimum_effect": 0.001
+        }
+      ],
+      "focus_id": null,
+      "hypothesis": "Freezing a 64-dimensional corpus-only SELFIES-VAE prior, refitting an exact task-local radius-2 Morgan/Tanimoto GP after every accepted batch, and exponentially tilting coordinate pCN updates of ten-latent joint states by parallel KG estimated with 16 antithetic common-random-number fantasies and an inner maximum over 96 unseen valid SELFIES-VAE/pCN decodes regenerated after every batch will provide bounded one-step-look-ahead de novo search and increase terminal val_score within 300 calls.",
+      "intent_signature": "16c98a4b0859cd8a4ab7b5eca906982386b63d2c6e251b21803a254691aa3219",
+      "method_references": [],
+      "pair": "COWBOYS latent Bayesian optimization + parallel knowledge-gradient-tilted joint SELFIES-VAE pCN generation",
+      "parent_node": "",
+      "required_methods": {}
+    },
+    "phase": "regular",
+    "policy_revision": 2,
+    "policy_snapshot_hash": "75e0941d47036de478a72b5c974d4f5a265936744a24769f468ee509b8125e65",
+    "policy_version": "graph-policy-v2",
+    "reason": "autonomous portfolio novelty exploration; bound highest-novelty eligible idea (0.794737)",
+    "round": 20,
+    "selected_parent": null,
+    "shortlist": [],
+    "super_cycle": 10,
+    "ticket_id": "r0020-novel_method-1",
+    "ticket_role": "novel_method"
+  },
+  "standard": true,
+  "target_sha": null,
+  "total_oracle_evaluations": 1500,
+  "validation": {
+    "candidate_fingerprint": "c8a22d48c984a1e7a7a2704582954c79fe0e6d979853acbde32b2ef3df49280a",
+    "evaluation_contract_error": null,
+    "evaluation_contract_valid": true,
+    "replica_index": 1,
+    "sample_efficiency_auc_std": 0.0,
+    "successful_replica_count": 1,
+    "trusted_execution": true,
+    "val_score_std": 0.0
+  }
+}

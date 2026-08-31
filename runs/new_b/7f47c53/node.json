@@ -1,0 +1,256 @@
+{
+  "artifact_sha": "7f47c53",
+  "edge_type": "research_parent",
+  "effects": {
+    "analyzer_verdict": "refuted",
+    "expected_effects": [
+      {
+        "direction": "increase",
+        "metric": "val_score",
+        "minimum_effect": 0.005
+      }
+    ],
+    "mechanism_verdict": "refuted",
+    "observed_effects": [
+      {
+        "current": 0.311000847550631,
+        "delta": -0.15827684891011,
+        "direction": "increase",
+        "metric": "val_score",
+        "minimum_effect": 0.005,
+        "outcome": "refuted",
+        "parent": 0.469277696460741
+      }
+    ],
+    "overall_outcome": "not_improved",
+    "schema_version": 1,
+    "val_score_delta": -0.15827684891011
+  },
+  "evaluation_status": "ok",
+  "finalized_at": "2026-08-27T11:29:57.112179+00:00",
+  "finding": "refuted — The chemical-residual BARK mechanism executed in 5/5 tasks (29 fitted batches each), but val_score fell from 0.469277696460741 to 0.311000847550631: deco_hop and median_2 improved, sitagliptin_mpo tied, zaleplon_mpo slipped, and drd2_docking severely regressed from 0.8667834998908867 to 0.03962184493157282; macro AUC also fell from 0.395963961756966 to 0.287306062092020, duplicate and invalid rates remained zero, runtime rose from 719.7 to 761.4 seconds, and the single-GPU CUDA profile was correctly routed.",
+  "hypothesis": "Because equality-only BARK leaf covariance maps many chemically distinct decodes to identical posterior cross-covariances—consistent with 651 of 1,450 proposals recurring across tasks and median_2 never improving—augmenting every sampled BARK forest with a posterior-weighted BRICS-Tanimoto and standardized-descriptor Matérn residual will preserve nonlinear tree interactions while giving posterior-averaged LogPI a smooth task-conditioned ranking within hard leaf classes, causing persistent stochastic-decoder pCN trajectories to respond differently to each task’s observations and increase val_score.",
+  "lifecycle_status": "finalized",
+  "method_references": [
+    {
+      "kind": "paper",
+      "supports": "base method: separately trained SELFIES-VAE generator and structure-space GP combined by a Bayesian update, with de novo proposals drawn by pCN MCMC",
+      "title": "Return of the Latent Space COWBOYS: Re-thinking the use of VAEs for Bayesian Optimisation of Structured Spaces",
+      "url": "https://proceedings.mlr.press/v267/moss25a.html"
+    },
+    {
+      "kind": "code",
+      "supports": "base method: official COWBOYS implementation of the decoupled surrogate, LogPI acquisition, and pCN proposal loop",
+      "title": "ROTLSC",
+      "url": "https://github.com/henrymoss/ROTLSC"
+    },
+    {
+      "kind": "paper",
+      "supports": "improvement: tree-agreement Gaussian-process kernels and MCMC uncertainty over both function values and tree structure for sparse mixed-feature feedback",
+      "title": "BARK: A Fully Bayesian Tree Kernel for Black-box Optimization",
+      "url": "https://proceedings.mlr.press/v267/boyne25a.html"
+    },
+    {
+      "kind": "code",
+      "supports": "improvement: official implementation of BARK tree-kernel construction and posterior MCMC; only these surrogate components are adapted, while COWBOYS pCN remains the acquisition optimizer",
+      "title": "TobyBoyne/bark",
+      "url": "https://github.com/TobyBoyne/bark"
+    }
+  ],
+  "method_tags": {
+    "acquisition_mechanism": [
+      "posterior-averaged-logpi"
+    ],
+    "base_method": "cowboys",
+    "change_tags": [
+      "bayesian-multiresolution-bark-kernel",
+      "chemical-similarity-residual-covariance"
+    ],
+    "learning_mechanism": [
+      "fully-bayesian-tree-kernel",
+      "tree-structure-mcmc",
+      "decoupled-generator-surrogate"
+    ],
+    "paradigm": "latent-bo",
+    "proposal_mechanism": "bark-posterior-tilted-pcn",
+    "representation": "brics-fragment-incidence-mixed-descriptors"
+  },
+  "metrics": {
+    "accepted_attempts": 1450,
+    "budget_full_attempts": 0,
+    "duplicate_attempts": 0,
+    "duplicate_rate": 0.0,
+    "invalid_attempts": 0,
+    "method_novelty": 0.41875,
+    "oracle_seconds": 30.422995219938457,
+    "parent_improvement": -0.15827684891011,
+    "parent_improvement_applicable": true,
+    "per_task": {
+      "deco_hop": {
+        "auc": 0.5810058461380561,
+        "final_top1": 0.5830806549423893,
+        "oracle_seconds": 27.592366542026866,
+        "validity": 1.0,
+        "wall_seconds": 183.73321088898228
+      },
+      "drd2_docking": {
+        "auc": 0.029463613725027826,
+        "final_top1": 0.03962184493157282,
+        "oracle_seconds": 1.0967372749582864,
+        "validity": 1.0,
+        "wall_seconds": 149.44452640798409
+      },
+      "median_2": {
+        "auc": 0.18592049364017454,
+        "final_top1": 0.20032077005375096,
+        "oracle_seconds": 0.2525874948478304,
+        "validity": 1.0,
+        "wall_seconds": 142.76601589703932
+      },
+      "sitagliptin_mpo": {
+        "auc": 0.21400785087514257,
+        "final_top1": 0.28082708830222497,
+        "oracle_seconds": 0.84270888811443,
+        "validity": 1.0,
+        "wall_seconds": 140.9932815170032
+      },
+      "zaleplon_mpo": {
+        "auc": 0.4261325060816962,
+        "final_top1": 0.45115387952321717,
+        "oracle_seconds": 0.638595019991044,
+        "validity": 1.0,
+        "wall_seconds": 143.9978684610105
+      }
+    },
+    "proposal_acceptance_efficiency": 1.0,
+    "proposal_attempts": 1450,
+    "sample_efficiency_auc": 0.2873060620920195,
+    "val_score": 0.311000847550631,
+    "validity": 1.0,
+    "wall_seconds": 761.3747011449886
+  },
+  "node_sha": "7f47c537193364d1611070ffaa751448d10f67b3",
+  "operator": "improve",
+  "pair": "COWBOYS latent Bayesian optimization + BRICS-fragment/descriptor BARK-GP-tilted SELFIES-VAE pCN generation",
+  "research_parent": "791aabcf56e31ad60a722b76edfff7ff514fb070",
+  "resource_audit": {
+    "allocation": {
+      "acquired_at": "2026-08-27T11:10:32.988865+00:00",
+      "cpu_cores": 6,
+      "device": "cuda",
+      "enforcement": "slurm-step",
+      "gpu_count": 1,
+      "gpu_id": null,
+      "gpu_memory_mb": 46068,
+      "gpu_pool_id": "0",
+      "memory_mb": 16000,
+      "resource_id": "cuda-0",
+      "resource_index": 0,
+      "run_tag": "new_b",
+      "schema_version": 1,
+      "slot": 1
+    },
+    "compliance_only": true,
+    "device": "cuda",
+    "usage": {
+      "cpu_cores": 6,
+      "cuda_visible_devices": "0",
+      "device": "cuda",
+      "hostname": "agc07",
+      "platform": "Linux-4.18.0-553.148.1.el8_10.x86_64-x86_64-with-glibc2.28",
+      "task_workers": 1,
+      "wall_seconds": 761.3747011449886
+    }
+  },
+  "schema_version": 2,
+  "selection": {
+    "evidence": {
+      "cross_lineage_fallback_required": false,
+      "pareto_excluded_lineage": "a5c726851feaf505f6f1aba72fdab3d7c55f7c34",
+      "sample_efficiency_auc": 0.3959639617569663,
+      "selected_fingerprint": "7e57ae1f771947c57d7709e1c23b09460b70607c22bd8e9bfe8814a68ebf7476",
+      "selected_lineage_root": "ab6cc277cc66af48fcc9e44745613aa826500819",
+      "selector": "cross_lineage_val_score",
+      "val_score": 0.469277696460741
+    },
+    "focus_anchor_node": null,
+    "focus_id": null,
+    "human_feedback_ids": [],
+    "human_intervention_ids": [],
+    "intent": {
+      "change_tags": [
+        "bayesian-multiresolution-bark-kernel",
+        "chemical-similarity-residual-covariance"
+      ],
+      "expected_effects": [
+        {
+          "direction": "increase",
+          "metric": "val_score",
+          "minimum_effect": 0.005
+        }
+      ],
+      "focus_id": null,
+      "hypothesis": "Because equality-only BARK leaf covariance maps many chemically distinct decodes to identical posterior cross-covariances—consistent with 651 of 1,450 proposals recurring across tasks and median_2 never improving—augmenting every sampled BARK forest with a posterior-weighted BRICS-Tanimoto and standardized-descriptor Matérn residual will preserve nonlinear tree interactions while giving posterior-averaged LogPI a smooth task-conditioned ranking within hard leaf classes, causing persistent stochastic-decoder pCN trajectories to respond differently to each task’s observations and increase val_score.",
+      "intent_signature": "aef699701d93db331c83f77317665dce194c417acb6f1d07df9aea2a0e3e88f0",
+      "method_references": [],
+      "pair": "COWBOYS latent Bayesian optimization + BRICS-fragment/descriptor BARK-GP-tilted SELFIES-VAE pCN generation",
+      "parent_node": "791aabcf56e31ad60a722b76edfff7ff514fb070",
+      "required_methods": {}
+    },
+    "phase": "regular",
+    "policy_revision": 0,
+    "policy_snapshot_hash": "0eab19bb03cade379fb7f4813f57ade232a5dac7ecc202a0cc1bb925120a64ba",
+    "policy_version": "graph-policy-v2",
+    "reason": "highest val_score outside the current round's weighted-quality Pareto lineage when available, then sample-efficiency AUC and SHA",
+    "round": 4,
+    "selected_parent": "791aabcf56e31ad60a722b76edfff7ff514fb070",
+    "shortlist": [
+      {
+        "fingerprint": "7e57ae1f771947c57d7709e1c23b09460b70607c22bd8e9bfe8814a68ebf7476",
+        "lineage_root": "ab6cc277cc66af48fcc9e44745613aa826500819",
+        "node_sha": "791aabcf56e31ad60a722b76edfff7ff514fb070",
+        "pair": "COWBOYS latent Bayesian optimization + BRICS-fragment/descriptor BARK-GP-tilted SELFIES-VAE pCN generation",
+        "sample_efficiency_auc": 0.3959639617569663,
+        "val_score": 0.469277696460741,
+        "val_score_std": 0.0,
+        "validation_count": 1
+      },
+      {
+        "fingerprint": "66ced43a78de08ea2cd834220a4d3ef02db477085d1c0665452016bc0cb6c0b4",
+        "lineage_root": "ab6cc277cc66af48fcc9e44745613aa826500819",
+        "node_sha": "ab6cc277cc66af48fcc9e44745613aa826500819",
+        "pair": "COWBOYS latent Bayesian optimization + BRICS-fragment/descriptor BARK-GP-tilted SELFIES-VAE pCN generation",
+        "sample_efficiency_auc": 0.3186060848829918,
+        "val_score": 0.442425490196777,
+        "val_score_std": 0.0,
+        "validation_count": 1
+      },
+      {
+        "fingerprint": "3ca73aacfa1ad3caafcc18ae5c697abe27553004494d5794c31f871376cb9a80",
+        "lineage_root": "166f553587bf36fc7bafd6546259c3fb25aef1cb",
+        "node_sha": "166f553587bf36fc7bafd6546259c3fb25aef1cb",
+        "pair": "COWBOYS latent Bayesian optimization + GIBBON joint batch-information-tilted SELFIES-VAE pCN generation",
+        "sample_efficiency_auc": 0.35730246490836903,
+        "val_score": 0.435468606566999,
+        "val_score_std": 0.0,
+        "validation_count": 1
+      }
+    ],
+    "super_cycle": 2,
+    "ticket_id": "r0004-val_score-1",
+    "ticket_role": "val_score"
+  },
+  "standard": true,
+  "target_sha": null,
+  "total_oracle_evaluations": 1500,
+  "validation": {
+    "candidate_fingerprint": "7f31b40741a7b067f43d4b968cd9719a9682202114d7134007690747000a43b8",
+    "evaluation_contract_error": null,
+    "evaluation_contract_valid": true,
+    "replica_index": 1,
+    "sample_efficiency_auc_std": 0.0,
+    "successful_replica_count": 1,
+    "trusted_execution": true,
+    "val_score_std": 0.0
+  }
+}

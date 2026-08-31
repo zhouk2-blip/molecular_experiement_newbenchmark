@@ -1,0 +1,237 @@
+{
+  "artifact_sha": "68ed623",
+  "edge_type": "research_root",
+  "effects": {
+    "analyzer_verdict": "inconclusive",
+    "expected_effects": [
+      {
+        "direction": "increase",
+        "metric": "val_score",
+        "minimum_effect": 0.005
+      },
+      {
+        "direction": "increase",
+        "metric": "sample_efficiency_auc",
+        "minimum_effect": 0.005
+      }
+    ],
+    "mechanism_verdict": "inconclusive",
+    "observed_effects": [
+      {
+        "current": 0.306738584945294,
+        "delta": null,
+        "direction": "increase",
+        "metric": "val_score",
+        "minimum_effect": 0.005,
+        "outcome": "inconclusive",
+        "parent": null
+      },
+      {
+        "current": 0.2719707743706299,
+        "delta": null,
+        "direction": "increase",
+        "metric": "sample_efficiency_auc",
+        "minimum_effect": 0.005,
+        "outcome": "inconclusive",
+        "parent": null
+      }
+    ],
+    "overall_outcome": "no_parent_baseline",
+    "schema_version": 1,
+    "val_score_delta": null
+  },
+  "evaluation_status": "ok",
+  "finalized_at": "2026-08-28T21:01:22.351922+00:00",
+  "finding": "inconclusive — This parentless research root leaves both registered +0.005 effects untestable: GP-Hedge three-arm pCN executed without fallback in all 29 batches of 5/5 runs with 28 credit updates per task, yielding val_score 0.306738584945294, macro sample_efficiency_auc 0.27197077437063, Top-1s zaleplon=0.425967, deco=0.589098, DRD2=0.029958, median=0.191857, and sitagliptin=0.296814, zero duplicate and invalid rates, and 774.6 seconds with correct CUDA routing; allocation adapted by task but ended nearly single-arm in four tasks.",
+  "hypothesis": "Training a corpus-only SELFIES VAE in prepare, then refitting a task-local Tanimoto GP after every oracle batch and using independent latent pCN chains to nominate molecules under stable LogPI, EI, and GP-UCB—while a softmax GP-Hedge controller reserves two of ten slots for LogPI and updates every arm's credit from the refitted GP posterior at all saved nominees—will adapt exploration versus exploitation across the 29 feedback rounds and increase val_score.",
+  "lifecycle_status": "finalized",
+  "method_references": [
+    {
+      "kind": "paper",
+      "supports": "base method: decoupled SELFIES-VAE generation, structure-space Tanimoto GP updating, and pCN sampling under constrained oracle budgets",
+      "title": "Return of the Latent Space COWBOYS: Re-thinking the use of VAEs for Bayesian Optimisation of Structured Spaces",
+      "url": "https://proceedings.mlr.press/v267/moss25a.html"
+    },
+    {
+      "kind": "code",
+      "supports": "base method: official COWBOYS implementation of the separate VAE, structure-space GP, and pCN proposal loop",
+      "title": "henrymoss/ROTLSC",
+      "url": "https://github.com/henrymoss/ROTLSC"
+    },
+    {
+      "kind": "paper",
+      "supports": "improvement: GP-Hedge online allocation among PI, EI, and GP-UCB proposals using full-information posterior gains",
+      "title": "Portfolio Allocation for Bayesian Optimization",
+      "url": "https://arxiv.org/abs/1009.5419"
+    }
+  ],
+  "method_tags": {
+    "acquisition_mechanism": [
+      "gp-hedge",
+      "logpi",
+      "expected-improvement",
+      "gp-ucb"
+    ],
+    "base_method": "cowboys",
+    "change_tags": [
+      "online-acquisition-portfolio",
+      "batch-quota-hedging",
+      "task-local-explore-exploit-adaptation"
+    ],
+    "learning_mechanism": [
+      "decoupled-vae-gp",
+      "online-tanimoto-gp",
+      "full-information-acquisition-credit"
+    ],
+    "paradigm": "latent-bo",
+    "proposal_mechanism": "gp-hedge-pcn-portfolio",
+    "representation": "selfies-vae-tanimoto-fingerprint"
+  },
+  "metrics": {
+    "accepted_attempts": 1450,
+    "budget_full_attempts": 0,
+    "duplicate_attempts": 0,
+    "duplicate_rate": 0.0,
+    "invalid_attempts": 0,
+    "method_novelty": 0.763157894736842,
+    "oracle_seconds": 16.43668257142417,
+    "parent_improvement": 0.0,
+    "parent_improvement_applicable": false,
+    "per_task": {
+      "deco_hop": {
+        "auc": 0.5780980374201535,
+        "final_top1": 0.5890975282621191,
+        "oracle_seconds": 12.269062834326178,
+        "validity": 1.0,
+        "wall_seconds": 169.22795515414327
+      },
+      "drd2_docking": {
+        "auc": 0.028646313922008608,
+        "final_top1": 0.029957708239739925,
+        "oracle_seconds": 1.621722418582067,
+        "validity": 1.0,
+        "wall_seconds": 150.63902770611458
+      },
+      "median_2": {
+        "auc": 0.18785948062703925,
+        "final_top1": 0.19185703299969667,
+        "oracle_seconds": 0.4163392595946789,
+        "validity": 1.0,
+        "wall_seconds": 154.91482014907524
+      },
+      "sitagliptin_mpo": {
+        "auc": 0.21770814591191395,
+        "final_top1": 0.29681356579302326,
+        "oracle_seconds": 1.0636704384814948,
+        "validity": 1.0,
+        "wall_seconds": 141.5889221939724
+      },
+      "zaleplon_mpo": {
+        "auc": 0.347541893972034,
+        "final_top1": 0.4259670894318899,
+        "oracle_seconds": 1.065887620439753,
+        "validity": 1.0,
+        "wall_seconds": 158.02163224597462
+      }
+    },
+    "proposal_acceptance_efficiency": 1.0,
+    "proposal_attempts": 1450,
+    "sample_efficiency_auc": 0.2719707743706299,
+    "val_score": 0.306738584945294,
+    "validity": 1.0,
+    "wall_seconds": 774.6137656730134
+  },
+  "node_sha": "68ed623d731d42fbd427f8462afe978b9edc75e6",
+  "operator": "draft",
+  "pair": "COWBOYS latent Bayesian optimization + GP-Hedge allocation across LogPI, EI, and GP-UCB SELFIES-VAE pCN generators",
+  "research_parent": null,
+  "resource_audit": {
+    "allocation": {
+      "acquired_at": "2026-08-28T20:38:56.525644+00:00",
+      "cpu_cores": 6,
+      "device": "cuda",
+      "enforcement": "slurm-step",
+      "gpu_count": 1,
+      "gpu_id": null,
+      "gpu_memory_mb": 46068,
+      "gpu_pool_id": "1",
+      "memory_mb": 16000,
+      "resource_id": "cuda-1",
+      "resource_index": 1,
+      "run_tag": "new_b",
+      "schema_version": 1,
+      "slot": 0
+    },
+    "compliance_only": true,
+    "device": "cuda",
+    "usage": {
+      "cpu_cores": 6,
+      "cuda_visible_devices": "0",
+      "device": "cuda",
+      "hostname": "agc08",
+      "platform": "Linux-4.18.0-553.148.1.el8_10.x86_64-x86_64-with-glibc2.28",
+      "task_workers": 1,
+      "wall_seconds": 774.6137656730134
+    }
+  },
+  "schema_version": 2,
+  "selection": {
+    "evidence": {
+      "method_novelty": 0.763157894736842
+    },
+    "focus_anchor_node": null,
+    "focus_id": null,
+    "human_feedback_ids": [],
+    "human_intervention_ids": [],
+    "intent": {
+      "change_tags": [
+        "online-acquisition-portfolio",
+        "batch-quota-hedging",
+        "task-local-explore-exploit-adaptation"
+      ],
+      "expected_effects": [
+        {
+          "direction": "increase",
+          "metric": "val_score",
+          "minimum_effect": 0.005
+        },
+        {
+          "direction": "increase",
+          "metric": "sample_efficiency_auc",
+          "minimum_effect": 0.005
+        }
+      ],
+      "focus_id": null,
+      "hypothesis": "Training a corpus-only SELFIES VAE in prepare, then refitting a task-local Tanimoto GP after every oracle batch and using independent latent pCN chains to nominate molecules under stable LogPI, EI, and GP-UCB—while a softmax GP-Hedge controller reserves two of ten slots for LogPI and updates every arm's credit from the refitted GP posterior at all saved nominees—will adapt exploration versus exploitation across the 29 feedback rounds and increase val_score.",
+      "intent_signature": "a572558bc9740207dcff5dc04d2130e47d66b25b29462bbf3b1c6b7fe154c03e",
+      "method_references": [],
+      "pair": "COWBOYS latent Bayesian optimization + GP-Hedge allocation across LogPI, EI, and GP-UCB SELFIES-VAE pCN generators",
+      "parent_node": "",
+      "required_methods": {}
+    },
+    "phase": "regular",
+    "policy_revision": 2,
+    "policy_snapshot_hash": "532cecba6a1b65bcd5e36e78b5dfcd4529cb5c1ab4f61436176a7687c45773cf",
+    "policy_version": "graph-policy-v2",
+    "reason": "autonomous portfolio novelty exploration; bound highest-novelty eligible idea (0.763158)",
+    "round": 16,
+    "selected_parent": null,
+    "shortlist": [],
+    "super_cycle": 8,
+    "ticket_id": "r0016-novel_method-1",
+    "ticket_role": "novel_method"
+  },
+  "standard": true,
+  "target_sha": null,
+  "total_oracle_evaluations": 1500,
+  "validation": {
+    "candidate_fingerprint": "4e70839312698a6cc326736a9b578e88a2df23b9cd5766ad02722c7b314f03fb",
+    "evaluation_contract_error": null,
+    "evaluation_contract_valid": true,
+    "replica_index": 1,
+    "sample_efficiency_auc_std": 0.0,
+    "successful_replica_count": 1,
+    "trusted_execution": true,
+    "val_score_std": 0.0
+  }
+}

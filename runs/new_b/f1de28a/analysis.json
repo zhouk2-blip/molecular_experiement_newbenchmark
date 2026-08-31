@@ -1,0 +1,15 @@
+{
+  "schema_version": 1,
+  "verdict": "refuted",
+  "finding": "The refinement forest executed in 5/5 runs and all 145 batches, completing all four depths without failures or deadline skips; it generated 207,968 endpoints, made 125,786 free pseudo-queries, contributed 46,793 validated checkpoints to pools enlarged from the parent’s 165–192 to 254–566 candidates, and supplied 864/1,450 oracle selections, with zero pseudo-label generator updates. Nevertheless val_score fell from 0.57007935480589 to 0.51983530867627 (-0.05024404612961997), refuting the registered >=0.005 increase: final Top-1 changed by zaleplon_mpo +0.018906757554416675, deco_hop -0.0051154132539090735, drd2_docking +0.023323515949135287, median_2 +0.007163786969901331, and sitagliptin_mpo -0.2954988778676442, a severe recurrence of the missed rare branch. Macro sample_efficiency_auc rose from 0.40411126327371727 to 0.4608276420107524, duplicate_rate and invalid_rate remained zero, and wall time rose from 912.5136103208642 to 3937.494048033026 seconds; each task still finished in 702–838 seconds, CUDA routed correctly to logical cuda:0, and fixed-profile checks passed.",
+  "possible_failure_causes": [
+    "Root equality ended before oracle allocation: checkpoints from all roots and depths were pooled into the unchanged global selector without protected per-root or parent-channel quotas, and forest candidates consumed 59.6% of oracle selections, so fragile modes could still be starved between batches.",
+    "For sitagliptin_mpo the credible set contained only one candidate across all 29 batches and fallback supplied the other 289/290 selections, while 179 selected calls came from the forest; repeated within-root GP tournaments therefore could not recover a reward branch the surrogate did not recognize.",
+    "The near-identical sitagliptin failure of this node (0.31817675728469047) and the failed pseudo-trained islands (0.31902675916951606), despite eliminating pseudo-label generator updates, implicates large surrogate-shaped pool crowding and downstream selection rather than pseudo-training drift alone."
+  ],
+  "applicability_conditions": [
+    "Transfer is most plausible on smoother objectives where surrogate ranking is locally informative; drd2_docking showed both a +0.023323515949135287 terminal gain and a +0.35104446897142594 AUC gain.",
+    "Root-stratified inner search requires oracle-selection coverage that preserves rare real-label modes and ordinary parent channels; equal free-search capacity alone does not provide that protection.",
+    "The added compute is feasible when roughly 700–838 seconds per objective and a single 46-GB CUDA device fit the run budget, as they did here."
+  ]
+}

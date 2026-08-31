@@ -1,0 +1,247 @@
+{
+  "artifact_sha": "8d41910",
+  "edge_type": "repair_of",
+  "effects": {
+    "analyzer_verdict": "inconclusive",
+    "expected_effects": [
+      {
+        "direction": "increase",
+        "metric": "val_score",
+        "minimum_effect": 0.01
+      },
+      {
+        "direction": "increase",
+        "metric": "sample_efficiency_auc",
+        "minimum_effect": 0.005
+      }
+    ],
+    "mechanism_verdict": "inconclusive",
+    "observed_effects": [
+      {
+        "current": 0.222188364077875,
+        "delta": null,
+        "direction": "increase",
+        "metric": "val_score",
+        "minimum_effect": 0.01,
+        "outcome": "inconclusive",
+        "parent": null
+      },
+      {
+        "current": 0.216390879557042,
+        "delta": null,
+        "direction": "increase",
+        "metric": "sample_efficiency_auc",
+        "minimum_effect": 0.005,
+        "outcome": "inconclusive",
+        "parent": null
+      }
+    ],
+    "overall_outcome": "no_parent_baseline",
+    "schema_version": 1,
+    "val_score_delta": null
+  },
+  "evaluation_status": "ok",
+  "finalized_at": "2026-08-27T17:16:16.486232+00:00",
+  "finding": "inconclusive — The repaired mechanism executed all 29 batches in 5/5 objective sessions and current CUDA routing/profile passed, but the repair target failed before Candidate execution and provides no valid score comparator, so neither the registered +0.01 val_score nor +0.005 sample_efficiency_auc effect is testable: absolute val_score was 0.222188, Top-1s were zaleplon 0.305105, deco 0.576951, drd2 0.034570, median 0.184389, and sitagliptin 0.009928, macro AUC was 0.216391, duplicate and invalid rates were both 0, and wall time was 439.4 seconds; zaleplon never improved and its pCN adaptation collapsed.",
+  "hypothesis": "CUDA autocast leaves post-layer-one GINE hidden states float16 while embedding lookups remain float32; casting the summed edge embedding to `hidden.dtype` aligns `index_add_` operands, and syntax/import plus CPU-autocast float16 tests pass.",
+  "lifecycle_status": "finalized",
+  "method_references": [
+    {
+      "kind": "paper",
+      "supports": "base method: decoupled SELFIES-VAE generative prior and structure-space Gaussian process combined by Bayesian updating, with pCN MCMC producing de novo proposals",
+      "title": "Return of the Latent Space COWBOYS: Re-thinking the use of VAEs for Bayesian Optimisation of Structured Spaces",
+      "url": "https://proceedings.mlr.press/v267/moss25a.html"
+    },
+    {
+      "kind": "code",
+      "supports": "base method: official COWBOYS implementation of the Tanimoto-GP, LogPI-tilted pCN, and generated-sample selection loop",
+      "title": "henrymoss/ROTLSC",
+      "url": "https://github.com/henrymoss/ROTLSC"
+    },
+    {
+      "kind": "paper",
+      "supports": "improvement: molecular graph augmentations and contrastive GNN pretraining adapted to learn a frozen structure representation from unlabeled GuacaMol SMILES",
+      "title": "Molecular Contrastive Learning of Representations via Graph Neural Networks",
+      "url": "https://www.nature.com/articles/s42256-022-00447-x"
+    },
+    {
+      "kind": "code",
+      "supports": "improvement: official MolCLR GIN/GCN encoder, graph-augmentation, and contrastive-training components adapted for offline preparation",
+      "title": "yuyangw/MolCLR",
+      "url": "https://github.com/yuyangw/MolCLR"
+    }
+  ],
+  "method_tags": {
+    "acquisition_mechanism": [
+      "logpi-posterior-tilt",
+      "logei-generated-pool-selection"
+    ],
+    "base_method": "cowboys",
+    "change_tags": [
+      "molclr-graph-encoder",
+      "tanimoto-deep-kernel-fusion"
+    ],
+    "learning_mechanism": [
+      "self-supervised-graph-pretraining",
+      "additive-deep-kernel-gp"
+    ],
+    "paradigm": "latent-bo",
+    "proposal_mechanism": "gp-conditioned-pcn-mcmc",
+    "representation": "selfies-vae-molclr-additive-kernel"
+  },
+  "metrics": {
+    "accepted_attempts": 1450,
+    "budget_full_attempts": 0,
+    "duplicate_attempts": 0,
+    "duplicate_rate": 0.0,
+    "invalid_attempts": 0,
+    "method_novelty": 0.30000000000000004,
+    "oracle_seconds": 4.297853313095402,
+    "parent_improvement": 0.0,
+    "parent_improvement_applicable": false,
+    "per_task": {
+      "deco_hop": {
+        "auc": 0.5704604765302701,
+        "final_top1": 0.5769506887423161,
+        "oracle_seconds": 2.501661033020355,
+        "validity": 1.0,
+        "wall_seconds": 72.47302375402069
+      },
+      "drd2_docking": {
+        "auc": 0.027998502605546444,
+        "final_top1": 0.03457017234989949,
+        "oracle_seconds": 0.8946244039107114,
+        "validity": 1.0,
+        "wall_seconds": 72.16791536303936
+      },
+      "median_2": {
+        "auc": 0.17444218821733332,
+        "final_top1": 0.1843885843029591,
+        "oracle_seconds": 0.20924050023313612,
+        "validity": 1.0,
+        "wall_seconds": 72.23244473600062
+      },
+      "sitagliptin_mpo": {
+        "auc": 0.003948422062444597,
+        "final_top1": 0.00992756662458729,
+        "oracle_seconds": 0.3836589800193906,
+        "validity": 1.0,
+        "wall_seconds": 71.63092356704874
+      },
+      "zaleplon_mpo": {
+        "auc": 0.3051048083696155,
+        "final_top1": 0.3051048083696145,
+        "oracle_seconds": 0.30866839591180906,
+        "validity": 1.0,
+        "wall_seconds": 150.67187418602407
+      }
+    },
+    "proposal_acceptance_efficiency": 1.0,
+    "proposal_attempts": 1450,
+    "sample_efficiency_auc": 0.216390879557042,
+    "val_score": 0.222188364077875,
+    "validity": 1.0,
+    "wall_seconds": 439.3820527489879
+  },
+  "node_sha": "8d41910935e1886f78f66dba7bb77ccc003cfe09",
+  "operator": "debug",
+  "pair": "COWBOYS latent Bayesian optimization + MolCLR-pretrained graph/Tanimoto additive-kernel GP-tilted SELFIES-VAE pCN generation",
+  "research_parent": "02c71a280713f8add52598f0a00f158c1b1de962",
+  "resource_audit": {
+    "allocation": {
+      "acquired_at": "2026-08-27T16:58:07.725981+00:00",
+      "cpu_cores": 6,
+      "device": "cuda",
+      "enforcement": "slurm-step",
+      "gpu_count": 1,
+      "gpu_id": null,
+      "gpu_memory_mb": 46068,
+      "gpu_pool_id": "2",
+      "memory_mb": 16000,
+      "resource_id": "cuda-2",
+      "resource_index": 2,
+      "run_tag": "new_b",
+      "schema_version": 1,
+      "slot": 2
+    },
+    "compliance_only": true,
+    "device": "cuda",
+    "usage": {
+      "cpu_cores": 6,
+      "cuda_visible_devices": "0",
+      "device": "cuda",
+      "hostname": "agc07",
+      "platform": "Linux-4.18.0-553.148.1.el8_10.x86_64-x86_64-with-glibc2.28",
+      "task_workers": 1,
+      "wall_seconds": 439.3820527489879
+    }
+  },
+  "schema_version": 2,
+  "selection": {
+    "evidence": {},
+    "focus_anchor_node": null,
+    "focus_id": null,
+    "human_feedback_ids": [],
+    "human_intervention_ids": [],
+    "intent": {
+      "change_tags": [
+        "molclr-graph-encoder",
+        "tanimoto-deep-kernel-fusion"
+      ],
+      "expected_effects": [
+        {
+          "direction": "increase",
+          "metric": "val_score",
+          "minimum_effect": 0.01
+        },
+        {
+          "direction": "increase",
+          "metric": "sample_efficiency_auc",
+          "minimum_effect": 0.005
+        }
+      ],
+      "focus_id": null,
+      "hypothesis": "Because Campaign evidence favors fingerprint-conditioned persistent pCN but shows small-label adaptive structure mixtures can collapse, freezing a compact MolCLR GIN pretrained by NT-Xent on node-masked/subgraph corpus views and refitting after every accepted batch an exact GP with a fixed, diagonally normalized 0.5 Morgan-count Tanimoto + 0.5 corpus-scaled MolCLR-RBF kernel will give COWBOYS LogPI-tilted SELFIES-VAE pCN complementary non-collapsing structure guidance, while greedy fantasized LogEI chooses ten de novo decodes, increasing terminal val_score within 300 calls.",
+      "intent_signature": "54079b71e4b3323f61758f0ad6e1d36f5a49a2be84322bf10c9c850eacc19f4d",
+      "method_references": [],
+      "pair": "COWBOYS latent Bayesian optimization + MolCLR-pretrained graph/Tanimoto additive-kernel GP-tilted SELFIES-VAE pCN generation",
+      "parent_node": "",
+      "required_methods": {}
+    },
+    "phase": "regular",
+    "policy_revision": 0,
+    "policy_snapshot_hash": "dfb7c60aed53f0aba23e2fd1fa88141338ccc761596e00a0c42510d8f66a665b",
+    "policy_version": "graph-policy-v2",
+    "reason": "one permitted debug recovery of 02c71a280713f8add52598f0a00f158c1b1de962",
+    "round": 7,
+    "selected_parent": "02c71a280713f8add52598f0a00f158c1b1de962",
+    "shortlist": [
+      {
+        "fingerprint": null,
+        "lineage_root": "02c71a280713f8add52598f0a00f158c1b1de962",
+        "node_sha": "02c71a280713f8add52598f0a00f158c1b1de962",
+        "pair": "COWBOYS latent Bayesian optimization + MolCLR-pretrained graph/Tanimoto additive-kernel GP-tilted SELFIES-VAE pCN generation",
+        "sample_efficiency_auc": 0.0,
+        "val_score": 0.0,
+        "val_score_std": 0.0,
+        "validation_count": 0
+      }
+    ],
+    "super_cycle": 4,
+    "ticket_id": "r0007-novel_method-1-debug",
+    "ticket_role": "recovery"
+  },
+  "standard": true,
+  "target_sha": "02c71a280713f8add52598f0a00f158c1b1de962",
+  "total_oracle_evaluations": 1500,
+  "validation": {
+    "candidate_fingerprint": "a6e6fe0321a9f11a0cef48afdeacc8b35cff12b262c9380bbfe0ef9e6df477e0",
+    "evaluation_contract_error": null,
+    "evaluation_contract_valid": true,
+    "replica_index": 1,
+    "sample_efficiency_auc_std": 0.0,
+    "successful_replica_count": 1,
+    "trusted_execution": true,
+    "val_score_std": 0.0
+  }
+}

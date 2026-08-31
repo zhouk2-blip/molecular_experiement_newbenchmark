@@ -1,0 +1,17 @@
+{
+  "schema_version": 1,
+  "verdict": "refuted",
+  "finding": "Against parent 4ff30cfc9fa80d819d94400424e796528caf4573, the frozen-prior/live dual lane lowered val_score by 0.040298 to 0.529781, missing the registered +0.005 effect: terminal Top-1 deltas were +0.013099 Zaleplon, +0.017709 Deco, +0.019515 DRD2, -0.008801 Median, and -0.243011 Sitagliptin, while mean AUC rose 0.058447 to 0.462558 largely through a +0.315829 DRD2 AUC gain. All 1500 calls were valid and unique, the live selector remained the sole union selector, and the frozen generator stayed byte-stable; nevertheless the frozen lane consumed 117 oracle calls, including 20 early Median calls and 78 Sitagliptin calls, without preserving the solved Sitagliptin basin. The child also rebuilt a 15900-step artifact with different content from the parent's 15800-step artifact, and every trajectory diverged at evaluation 11, so gains cannot be attributed solely to frozen insurance.",
+  "possible_failure_causes": [
+    "The insurance lane was an unconditional pristine prior rather than a frozen task-adapted checkpoint: it could restore broad corpus support but not the local search configuration that historically produced the late Sitagliptin basin.",
+    "Pooled selection did not reserve live-policy calls; the frozen lane took 78 of 290 Sitagliptin calls and 20 of 290 Median calls, yet both objectives regressed, showing that uncertainty-selected prior samples can spend substantial budget without useful basin coverage.",
+    "The apparent first-three-objective gains are not clean evidence for insurance because source-keyed preparation trained 15900 rather than 15800 steps, produced a different artifact hash, and changed every task trajectory from evaluation 11 before online drift could occur.",
+    "Mean AUC obscured the consistency objective: a single +0.315829 DRD2 AUC delta outweighed negative AUC and terminal deltas on Median and Sitagliptin, exactly the cross-landscape variance failure the campaign is trying to avoid."
+  ],
+  "applicability_conditions": [
+    "A generator-drift insurance policy should checkpoint a productive live configuration or task-local elite-conditioned generator, not only the unconditional corpus prior, when the lost basin requires adaptive local refinement.",
+    "Insurance candidates should enter only on score-stream evidence that they outperform or diversify the live lane, and a protected live quota is needed when reliability matters more than average exploration gain.",
+    "Attribution against a historical parent requires a byte-identical prepared artifact or a matched no-insurance control on the same rebuilt artifact; equal source ancestry is insufficient under wall-clock preparation.",
+    "Acceptance should require nonnegative terminal deltas on historically solved objectives rather than relying on mean AUC, especially when one docking landscape can dominate the aggregate efficiency gain."
+  ]
+}

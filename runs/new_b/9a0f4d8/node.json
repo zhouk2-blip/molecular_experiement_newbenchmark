@@ -1,0 +1,238 @@
+{
+  "artifact_sha": "9a0f4d8",
+  "edge_type": "research_root",
+  "effects": {
+    "analyzer_verdict": "inconclusive",
+    "expected_effects": [
+      {
+        "direction": "increase",
+        "metric": "val_score",
+        "minimum_effect": 0.005
+      },
+      {
+        "direction": "increase",
+        "metric": "sample_efficiency_auc",
+        "minimum_effect": 0.005
+      }
+    ],
+    "mechanism_verdict": "inconclusive",
+    "observed_effects": [
+      {
+        "current": 0.489088308852006,
+        "delta": null,
+        "direction": "increase",
+        "metric": "val_score",
+        "minimum_effect": 0.005,
+        "outcome": "inconclusive",
+        "parent": null
+      },
+      {
+        "current": 0.4355388752957118,
+        "delta": null,
+        "direction": "increase",
+        "metric": "sample_efficiency_auc",
+        "minimum_effect": 0.005,
+        "outcome": "inconclusive",
+        "parent": null
+      }
+    ],
+    "overall_outcome": "no_parent_baseline",
+    "schema_version": 1,
+    "val_score_delta": null
+  },
+  "evaluation_status": "ok",
+  "finalized_at": "2026-08-28T17:14:35.965028+00:00",
+  "finding": "inconclusive — This parentless research root has no control, so the registered +0.005 val_score and +0.005 sample_efficiency_auc effects, any >0.0001 improvement, and per-task Top-1 deltas are untestable; absolute results were val_score 0.489088, AUC 0.435539, Top-1 0.397611/0.610617/0.905610/0.200484/0.331120, zero duplicate and invalid rates, and 146.8 seconds with correct cuda:0 routing. ESS resampling and pCN executed in 5/5 runs, but the anti-collapse premise failed in 3/5: zaleplon, DRD2, and sitagliptin populations reached one lineage, with prior completion needed in 8/29, 24/29, and 23/29 batches respectively.",
+  "hypothesis": "After each accepted batch, refitting a task-local exact Morgan-Tanimoto GP and transporting 128 persistent frozen SELFIES-VAE latent particles with incremental stable LogPI ratios, systematic resampling below 50% ESS, and three prior-preserving pCN Metropolis rejuvenation steps after every twist update will amplify rare promising modes into ten unseen stochastic de novo decodes instead of collapsing onto one chain, increasing terminal val_score within 300 calls.",
+  "lifecycle_status": "finalized",
+  "method_references": [
+    {
+      "kind": "paper",
+      "supports": "base method: decoupled SELFIES-VAE generation and structure-space Tanimoto-GP conditioning sampled with pCN.",
+      "title": "Return of the Latent Space COWBOYS: Re-thinking the use of VAEs for Bayesian Optimisation of Structured Spaces",
+      "url": "https://proceedings.mlr.press/v267/moss25a.html"
+    },
+    {
+      "kind": "code",
+      "supports": "base method: official COWBOYS implementation of GP-conditioned VAE generation and pCN proposal sampling.",
+      "title": "ROTLSC",
+      "url": "https://github.com/henrymoss/ROTLSC"
+    },
+    {
+      "kind": "paper",
+      "supports": "improvement: observation-twisted generative proposals, sequential importance correction, and effective-sample-size-triggered particle resampling for sparse-feedback Bayesian optimization.",
+      "title": "Bayesian Optimization of Antibodies Informed by a Generative Model of Evolving Sequences",
+      "url": "https://arxiv.org/abs/2412.07763"
+    },
+    {
+      "kind": "code",
+      "supports": "improvement: official implementation of twisted-SMC conditioning and ESS-based resampling adapted here around COWBOYS pCN rejuvenation.",
+      "title": "CloneBO",
+      "url": "https://github.com/AlanNawzadAmin/CloneBO"
+    }
+  ],
+  "method_tags": {
+    "acquisition_mechanism": [
+      "probability-of-improvement",
+      "ess-triggered-resampling"
+    ],
+    "base_method": "cowboys",
+    "change_tags": [
+      "twisted-smc-population",
+      "pcn-rejuvenation"
+    ],
+    "learning_mechanism": [
+      "structure-space-gp",
+      "sequential-importance-updating"
+    ],
+    "paradigm": "latent-bo",
+    "proposal_mechanism": "twisted-smc-pcn",
+    "representation": "selfies-vae-tanimoto-gp"
+  },
+  "metrics": {
+    "accepted_attempts": 1450,
+    "budget_full_attempts": 0,
+    "duplicate_attempts": 0,
+    "duplicate_rate": 0.0,
+    "invalid_attempts": 0,
+    "method_novelty": 0.8421052631578947,
+    "oracle_seconds": 18.26154143176973,
+    "parent_improvement": 0.0,
+    "parent_improvement_applicable": false,
+    "per_task": {
+      "deco_hop": {
+        "auc": 0.6072435506153281,
+        "final_top1": 0.6106166150670794,
+        "oracle_seconds": 13.91253226925619,
+        "validity": 1.0,
+        "wall_seconds": 43.81478171097115
+      },
+      "drd2_docking": {
+        "auc": 0.7590867562123235,
+        "final_top1": 0.9056102032409622,
+        "oracle_seconds": 1.605317335575819,
+        "validity": 1.0,
+        "wall_seconds": 27.014379625907168
+      },
+      "median_2": {
+        "auc": 0.19300625808485827,
+        "final_top1": 0.20048412695355244,
+        "oracle_seconds": 0.43286657496355474,
+        "validity": 1.0,
+        "wall_seconds": 21.036694087088108
+      },
+      "sitagliptin_mpo": {
+        "auc": 0.27749083042347794,
+        "final_top1": 0.3311197962275573,
+        "oracle_seconds": 1.19355532922782,
+        "validity": 1.0,
+        "wall_seconds": 26.428366139996797
+      },
+      "zaleplon_mpo": {
+        "auc": 0.34086698114257097,
+        "final_top1": 0.39761080277088,
+        "oracle_seconds": 1.1172699227463454,
+        "validity": 1.0,
+        "wall_seconds": 28.26468999683857
+      }
+    },
+    "proposal_acceptance_efficiency": 1.0,
+    "proposal_attempts": 1450,
+    "sample_efficiency_auc": 0.4355388752957118,
+    "val_score": 0.489088308852006,
+    "validity": 1.0,
+    "wall_seconds": 146.79958780109882
+  },
+  "node_sha": "9a0f4d81f4a96afc2a40ad582c86326f08ec9fda",
+  "operator": "draft",
+  "pair": "COWBOYS latent Bayesian optimization + ESS-resampled twisted-SMC populations with pCN rejuvenation of GP-tilted SELFIES-VAE generation",
+  "research_parent": null,
+  "resource_audit": {
+    "allocation": {
+      "acquired_at": "2026-08-28T16:59:02.047691+00:00",
+      "cpu_cores": 6,
+      "device": "cuda",
+      "enforcement": "slurm-step",
+      "gpu_count": 1,
+      "gpu_id": null,
+      "gpu_memory_mb": 46068,
+      "gpu_pool_id": "2",
+      "memory_mb": 16000,
+      "resource_id": "cuda-2",
+      "resource_index": 2,
+      "run_tag": "new_b",
+      "schema_version": 1,
+      "slot": 0
+    },
+    "compliance_only": true,
+    "device": "cuda",
+    "usage": {
+      "cpu_cores": 6,
+      "cuda_visible_devices": "0",
+      "device": "cuda",
+      "hostname": "agc08",
+      "platform": "Linux-4.18.0-553.148.1.el8_10.x86_64-x86_64-with-glibc2.28",
+      "task_workers": 1,
+      "wall_seconds": 146.79958780109882
+    }
+  },
+  "schema_version": 2,
+  "selection": {
+    "evidence": {
+      "method_novelty": 0.8421052631578947
+    },
+    "focus_anchor_node": null,
+    "focus_id": null,
+    "human_feedback_ids": [],
+    "human_intervention_ids": [],
+    "intent": {
+      "change_tags": [
+        "twisted-smc-population",
+        "pcn-rejuvenation"
+      ],
+      "expected_effects": [
+        {
+          "direction": "increase",
+          "metric": "val_score",
+          "minimum_effect": 0.005
+        },
+        {
+          "direction": "increase",
+          "metric": "sample_efficiency_auc",
+          "minimum_effect": 0.005
+        }
+      ],
+      "focus_id": null,
+      "hypothesis": "After each accepted batch, refitting a task-local exact Morgan-Tanimoto GP and transporting 128 persistent frozen SELFIES-VAE latent particles with incremental stable LogPI ratios, systematic resampling below 50% ESS, and three prior-preserving pCN Metropolis rejuvenation steps after every twist update will amplify rare promising modes into ten unseen stochastic de novo decodes instead of collapsing onto one chain, increasing terminal val_score within 300 calls.",
+      "intent_signature": "8352e1ae9de81c6a65b961a0daa918db6138493b4d75b8a069bae7cf10107943",
+      "method_references": [],
+      "pair": "COWBOYS latent Bayesian optimization + ESS-resampled twisted-SMC populations with pCN rejuvenation of GP-tilted SELFIES-VAE generation",
+      "parent_node": "",
+      "required_methods": {}
+    },
+    "phase": "regular",
+    "policy_revision": 2,
+    "policy_snapshot_hash": "42b64cbf4c48ef36614204e33d0c73b52cba55ed85d0345910f3881a24c1b5e2",
+    "policy_version": "graph-policy-v2",
+    "reason": "autonomous portfolio novelty exploration; bound highest-novelty eligible idea (0.842105)",
+    "round": 14,
+    "selected_parent": null,
+    "shortlist": [],
+    "super_cycle": 7,
+    "ticket_id": "r0014-novel_method-1",
+    "ticket_role": "novel_method"
+  },
+  "standard": true,
+  "target_sha": null,
+  "total_oracle_evaluations": 1500,
+  "validation": {
+    "candidate_fingerprint": "0de07c4927ecba392c46e226463b009f5b0ff9edd493a5dc1c639da6bdbd8e81",
+    "evaluation_contract_error": null,
+    "evaluation_contract_valid": true,
+    "replica_index": 1,
+    "sample_efficiency_auc_std": 0.0,
+    "successful_replica_count": 1,
+    "trusted_execution": true,
+    "val_score_std": 0.0
+  }
+}

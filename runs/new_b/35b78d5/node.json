@@ -1,0 +1,231 @@
+{
+  "artifact_sha": "35b78d5",
+  "edge_type": "research_root",
+  "effects": {
+    "analyzer_verdict": "inconclusive",
+    "expected_effects": [
+      {
+        "direction": "increase",
+        "metric": "val_score",
+        "minimum_effect": 0.01
+      },
+      {
+        "direction": "increase",
+        "metric": "sample_efficiency_auc",
+        "minimum_effect": 0.005
+      }
+    ],
+    "mechanism_verdict": "inconclusive",
+    "observed_effects": [
+      {
+        "current": 0.438600314539973,
+        "delta": null,
+        "direction": "increase",
+        "metric": "val_score",
+        "minimum_effect": 0.01,
+        "outcome": "inconclusive",
+        "parent": null
+      },
+      {
+        "current": 0.34137282316506024,
+        "delta": null,
+        "direction": "increase",
+        "metric": "sample_efficiency_auc",
+        "minimum_effect": 0.005,
+        "outcome": "inconclusive",
+        "parent": null
+      }
+    ],
+    "overall_outcome": "no_parent_baseline",
+    "schema_version": 1,
+    "val_score_delta": null
+  },
+  "evaluation_status": "ok",
+  "finalized_at": "2026-08-30T17:26:18.286700+00:00",
+  "finding": "inconclusive — This valid parentless research root has no matched comparator, so neither the registered +0.01 val_score nor +0.005 sample-efficiency-AUC effect, nor any task-level Top-1 delta, is identifiable; absolute val_score was 0.438600314539973, final Top-1 was 0.39970285249856186/0.5634996546043891/0.821870936405735/0.18460135751479526/0.2233267716763821 for zaleplon/deco/DRD2/median-2/sitagliptin, macro AUC was 0.34137282316506024, duplicate and invalid rates were zero, and wall time was 84.91086479008663 seconds. The conditional-positive GP/pCN path ran in 5/5 tasks and all 145 batches, but the hypothesis-distinguishing Bernoulli gate activated in only 2/5 tasks and 34/145 batches because just 3/1,500 scores were zero, so the hurdle mechanism was inert on most runs and bought little information; CUDA routed to logical cuda:0 and fixed-profile checks passed without an evidenced affecting breach.",
+  "hypothesis": "At every batch, fitting a Tanimoto-kernel Bernoulli GP to 1[score>0] and a separate Tanimoto GP to positive scores, holding the gate at a neutral probability of one until both classes are observed, and tilting the frozen SELFIES-VAE’s de novo pCN target by gate probability times conditional-positive expected improvement will use zero-floor labels to avoid infeasible chemotypes and positive labels to rank magnitude, increasing val_score by at least 0.01.",
+  "lifecycle_status": "finalized",
+  "method_references": [
+    {
+      "kind": "paper",
+      "supports": "base method: decoupled SELFIES-VAE generation and structure-space GP prediction combined by a Bayesian update and sampled with pCN",
+      "title": "Return of the Latent Space COWBOYS: Re-thinking the use of VAEs for Bayesian Optimisation of Structured Spaces",
+      "url": "https://proceedings.mlr.press/v267/moss25a.html"
+    },
+    {
+      "kind": "code",
+      "supports": "base method: official COWBOYS implementation of the decoupled VAE, GP, and pCN workflow",
+      "title": "henrymoss/ROTLSC",
+      "url": "https://github.com/henrymoss/ROTLSC"
+    },
+    {
+      "kind": "paper",
+      "supports": "improvement: separate GP modeling of a gate and feasibility-weighted acquisition, adapted here as a zero-inflated score hurdle rather than an external constraint",
+      "title": "Bayesian Optimization with Inequality Constraints",
+      "url": "https://proceedings.mlr.press/v32/gardner14.html"
+    }
+  ],
+  "method_tags": {
+    "acquisition_mechanism": [
+      "feasibility-weighted-improvement"
+    ],
+    "base_method": "cowboys",
+    "change_tags": [
+      "two-part-gate-magnitude-model",
+      "score-positive-feasibility-tilt"
+    ],
+    "learning_mechanism": [
+      "zero-inflated-hurdle-gp",
+      "conditional-positive-score-gp"
+    ],
+    "paradigm": "latent-bo",
+    "proposal_mechanism": "hurdle-gp-feasibility-weighted-pcn",
+    "representation": "selfies-vae-tanimoto-fingerprint"
+  },
+  "metrics": {
+    "accepted_attempts": 1450,
+    "budget_full_attempts": 0,
+    "duplicate_attempts": 0,
+    "duplicate_rate": 0.0,
+    "invalid_attempts": 0,
+    "method_novelty": 0.8216216216216217,
+    "oracle_seconds": 6.418306307983585,
+    "parent_improvement": 0.0,
+    "parent_improvement_applicable": false,
+    "per_task": {
+      "deco_hop": {
+        "auc": 0.5628556328083278,
+        "final_top1": 0.5634996546043891,
+        "oracle_seconds": 3.8838139289291576,
+        "validity": 1.0,
+        "wall_seconds": 19.2222449160181
+      },
+      "drd2_docking": {
+        "auc": 0.4275652773100626,
+        "final_top1": 0.821870936405735,
+        "oracle_seconds": 0.9619634500704706,
+        "validity": 1.0,
+        "wall_seconds": 16.37318208196666
+      },
+      "median_2": {
+        "auc": 0.17566125189577475,
+        "final_top1": 0.18460135751479526,
+        "oracle_seconds": 0.24441358109470457,
+        "validity": 1.0,
+        "wall_seconds": 15.971643803990446
+      },
+      "sitagliptin_mpo": {
+        "auc": 0.15854794747251175,
+        "final_top1": 0.2233267716763821,
+        "oracle_seconds": 0.6879114209441468,
+        "validity": 1.0,
+        "wall_seconds": 15.008990018046461
+      },
+      "zaleplon_mpo": {
+        "auc": 0.38223400633862425,
+        "final_top1": 0.39970285249856186,
+        "oracle_seconds": 0.6402039269451052,
+        "validity": 1.0,
+        "wall_seconds": 18.199062937987037
+      }
+    },
+    "proposal_acceptance_efficiency": 1.0,
+    "proposal_attempts": 1450,
+    "sample_efficiency_auc": 0.34137282316506024,
+    "val_score": 0.438600314539973,
+    "validity": 1.0,
+    "wall_seconds": 84.91086479008663
+  },
+  "node_sha": "35b78d5998ed94c15133b129206ccb5f87959c32",
+  "operator": "draft",
+  "pair": "COWBOYS latent Bayesian optimization + zero-inflated hurdle Tanimoto-GP feasibility-weighted SELFIES-VAE pCN generation",
+  "research_parent": null,
+  "resource_audit": {
+    "allocation": {
+      "acquired_at": "2026-08-30T17:07:07.257592+00:00",
+      "cpu_cores": 6,
+      "device": "cuda",
+      "enforcement": "slurm-step",
+      "gpu_count": 1,
+      "gpu_id": null,
+      "gpu_memory_mb": 46068,
+      "gpu_pool_id": "1",
+      "memory_mb": 16000,
+      "resource_id": "cuda-1",
+      "resource_index": 1,
+      "run_tag": "new_b",
+      "schema_version": 1,
+      "slot": 3
+    },
+    "compliance_only": true,
+    "device": "cuda",
+    "usage": {
+      "cpu_cores": 6,
+      "cuda_visible_devices": "0",
+      "device": "cuda",
+      "hostname": "agc07",
+      "platform": "Linux-4.18.0-553.148.1.el8_10.x86_64-x86_64-with-glibc2.28",
+      "task_workers": 1,
+      "wall_seconds": 84.91086479008663
+    }
+  },
+  "schema_version": 2,
+  "selection": {
+    "evidence": {
+      "method_novelty": 0.8216216216216217
+    },
+    "focus_anchor_node": null,
+    "focus_id": null,
+    "human_feedback_ids": [],
+    "human_intervention_ids": [],
+    "intent": {
+      "change_tags": [
+        "two-part-gate-magnitude-model",
+        "score-positive-feasibility-tilt"
+      ],
+      "expected_effects": [
+        {
+          "direction": "increase",
+          "metric": "val_score",
+          "minimum_effect": 0.01
+        },
+        {
+          "direction": "increase",
+          "metric": "sample_efficiency_auc",
+          "minimum_effect": 0.005
+        }
+      ],
+      "focus_id": null,
+      "hypothesis": "At every batch, fitting a Tanimoto-kernel Bernoulli GP to 1[score>0] and a separate Tanimoto GP to positive scores, holding the gate at a neutral probability of one until both classes are observed, and tilting the frozen SELFIES-VAE’s de novo pCN target by gate probability times conditional-positive expected improvement will use zero-floor labels to avoid infeasible chemotypes and positive labels to rank magnitude, increasing val_score by at least 0.01.",
+      "intent_signature": "f5a58c3b7d334fc9c5b307c4804b5f8a920d4962a94faf4ef4a84beefbaa3b03",
+      "method_references": [],
+      "pair": "COWBOYS latent Bayesian optimization + zero-inflated hurdle Tanimoto-GP feasibility-weighted SELFIES-VAE pCN generation",
+      "parent_node": "",
+      "required_methods": {}
+    },
+    "phase": "regular",
+    "policy_revision": 2,
+    "policy_snapshot_hash": "c60871c8ce3e2f6df724829493e3bdddbc63d46f28b5c5e404b978b477380f1c",
+    "policy_version": "graph-policy-v2",
+    "reason": "autonomous portfolio novelty exploration; bound highest-novelty eligible idea (0.821622)",
+    "round": 26,
+    "selected_parent": null,
+    "shortlist": [],
+    "super_cycle": 13,
+    "ticket_id": "r0026-novel_method-1",
+    "ticket_role": "novel_method"
+  },
+  "standard": true,
+  "target_sha": null,
+  "total_oracle_evaluations": 1500,
+  "validation": {
+    "candidate_fingerprint": "1a976e1177a717e1be8c04302f2fc94c4592532acb7decb18c47abec497c337b",
+    "evaluation_contract_error": null,
+    "evaluation_contract_valid": true,
+    "replica_index": 1,
+    "sample_efficiency_auc_std": 0.0,
+    "successful_replica_count": 1,
+    "trusted_execution": true,
+    "val_score_std": 0.0
+  }
+}

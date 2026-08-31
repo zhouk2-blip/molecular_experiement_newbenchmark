@@ -1,0 +1,263 @@
+{
+  "artifact_sha": "4fb6994",
+  "edge_type": "research_parent",
+  "effects": {
+    "analyzer_verdict": "refuted",
+    "expected_effects": [
+      {
+        "direction": "increase",
+        "metric": "val_score",
+        "minimum_effect": 0.005
+      }
+    ],
+    "mechanism_verdict": "refuted",
+    "observed_effects": [
+      {
+        "current": 0.409745514404989,
+        "delta": -0.025723092162009964,
+        "direction": "increase",
+        "metric": "val_score",
+        "minimum_effect": 0.005,
+        "outcome": "refuted",
+        "parent": 0.435468606566999
+      }
+    ],
+    "overall_outcome": "not_improved",
+    "schema_version": 1,
+    "val_score_delta": -0.025723092162009964
+  },
+  "evaluation_status": "ok",
+  "finalized_at": "2026-08-27T15:05:38.031400+00:00",
+  "finding": "refuted — The correlated posterior-maximum sampler executed in 5/5 runs through all 145 fallback batches (pCN remained inactive in 0/5), yet val_score fell from 0.435469 to 0.409746 (delta -0.025723 versus the registered +0.005): Top-1 was unchanged on zaleplon and median, fell on deco (-0.007515) and severely on DRD2 (-0.226322), and rose only on sitagliptin (+0.105221); macro AUC fell 0.005388, duplicate and invalid rates remained zero, and runtime increased 17.8 seconds on correctly routed CUDA.",
+  "hypothesis": "Because the implemented Gumbel maximum sampler multiplies marginal scout CDFs as though strongly correlated VAE-decoded molecules were independent, it inflates reachable maxima and leaves GIBBON nearly flat—consistent with 0.679–0.964 pCN acceptance and four terminal regressions in the fully active child; replacing it with joint Tanimoto-GP posterior function draws over each de novo scout set and using their correlated sample maxima will make every fallback and pCN batch target realistically reachable high-value regions rather than diversity-dominated broad moves, increasing val_score.",
+  "lifecycle_status": "finalized",
+  "method_references": [
+    {
+      "kind": "paper",
+      "supports": "base method: decoupled SELFIES-VAE generation and molecular structure GP combined as a GP-tilted prior sampled through pCN",
+      "title": "Return of the Latent Space COWBOYS: Re-thinking the use of VAEs for Bayesian Optimisation of Structured Spaces",
+      "url": "https://proceedings.mlr.press/v267/moss25a.html"
+    },
+    {
+      "kind": "code",
+      "supports": "base method: official implementation of COWBOYS' task-local Tanimoto GP and prior-preserving de novo pCN sampler",
+      "title": "ROTLSC",
+      "url": "https://github.com/henrymoss/ROTLSC"
+    },
+    {
+      "kind": "paper",
+      "supports": "improvement: computationally lightweight max-value information gain for joint batch Bayesian optimization in non-Euclidean structured spaces, including molecular search, with a posterior-correlation diversity term",
+      "title": "GIBBON: General-purpose Information-Based Bayesian Optimisation",
+      "url": "https://jmlr.org/papers/v22/21-0120.html"
+    }
+  ],
+  "method_tags": {
+    "acquisition_mechanism": [
+      "max-value-information-gain",
+      "batch-correlation-penalty"
+    ],
+    "base_method": "cowboys",
+    "change_tags": [
+      "correlated-posterior-maximum-sampling",
+      "reachable-max-calibrated-gibbon"
+    ],
+    "learning_mechanism": [
+      "decoupled-vae-gp",
+      "online-tanimoto-gp"
+    ],
+    "paradigm": "latent-bo",
+    "proposal_mechanism": "gibbon-joint-batch-pcn",
+    "representation": "selfies-vae-tanimoto-fingerprint"
+  },
+  "metrics": {
+    "accepted_attempts": 1450,
+    "budget_full_attempts": 0,
+    "duplicate_attempts": 0,
+    "duplicate_rate": 0.0,
+    "invalid_attempts": 0,
+    "method_novelty": 0.3666666666666667,
+    "oracle_seconds": 6.537906058947556,
+    "parent_improvement": -0.025723092162009964,
+    "parent_improvement_applicable": true,
+    "per_task": {
+      "deco_hop": {
+        "auc": 0.5837917099935809,
+        "final_top1": 0.5913428338250989,
+        "oracle_seconds": 4.0343120489269495,
+        "validity": 1.0,
+        "wall_seconds": 166.8555000150227
+      },
+      "drd2_docking": {
+        "auc": 0.4684641240401181,
+        "final_top1": 0.5960345715230196,
+        "oracle_seconds": 0.921876517997589,
+        "validity": 1.0,
+        "wall_seconds": 163.12693048198707
+      },
+      "median_2": {
+        "auc": 0.17467408669522927,
+        "final_top1": 0.19158901118370336,
+        "oracle_seconds": 0.24198787490604445,
+        "validity": 1.0,
+        "wall_seconds": 170.77245621499605
+      },
+      "sitagliptin_mpo": {
+        "auc": 0.18677334356452208,
+        "final_top1": 0.31311388747515556,
+        "oracle_seconds": 0.7278121210401878,
+        "validity": 1.0,
+        "wall_seconds": 163.8390266049537
+      },
+      "zaleplon_mpo": {
+        "auc": 0.34587001953136803,
+        "final_top1": 0.3566472680179669,
+        "oracle_seconds": 0.611917496076785,
+        "validity": 1.0,
+        "wall_seconds": 165.03935805999208
+      }
+    },
+    "proposal_acceptance_efficiency": 1.0,
+    "proposal_attempts": 1450,
+    "sample_efficiency_auc": 0.3519146567649637,
+    "val_score": 0.409745514404989,
+    "validity": 1.0,
+    "wall_seconds": 829.7848712230334
+  },
+  "node_sha": "4fb6994bd54f4ebe287307ea576aa3c6150993ed",
+  "operator": "improve",
+  "pair": "COWBOYS latent Bayesian optimization + GIBBON joint batch-information-tilted SELFIES-VAE pCN generation",
+  "research_parent": "166f553587bf36fc7bafd6546259c3fb25aef1cb",
+  "resource_audit": {
+    "allocation": {
+      "acquired_at": "2026-08-27T14:42:16.429212+00:00",
+      "cpu_cores": 6,
+      "device": "cuda",
+      "enforcement": "slurm-step",
+      "gpu_count": 1,
+      "gpu_id": null,
+      "gpu_memory_mb": 46068,
+      "gpu_pool_id": "0",
+      "memory_mb": 16000,
+      "resource_id": "cuda-0",
+      "resource_index": 0,
+      "run_tag": "new_b",
+      "schema_version": 1,
+      "slot": 0
+    },
+    "compliance_only": true,
+    "device": "cuda",
+    "usage": {
+      "cpu_cores": 6,
+      "cuda_visible_devices": "0",
+      "device": "cuda",
+      "hostname": "agc07",
+      "platform": "Linux-4.18.0-553.148.1.el8_10.x86_64-x86_64-with-glibc2.28",
+      "task_workers": 1,
+      "wall_seconds": 829.7848712230334
+    }
+  },
+  "schema_version": 2,
+  "selection": {
+    "evidence": {
+      "balance_bonus": 0.8571428571428572,
+      "compensation_score": 0.7306405819700996,
+      "effective_lineage_load": 1,
+      "historical_load": 1,
+      "lineage_best_val_score": 0.435468606566999,
+      "lineage_compensation_weights": {
+        "balance": 0.7,
+        "val_score": 0.3
+      },
+      "lineage_min_val_score": 0.35,
+      "maximum_eligible_lineage_load": 6,
+      "provisional_active_round_reservations": 0,
+      "selected_candidate_sha": "166f553587bf36fc7bafd6546259c3fb25aef1cb",
+      "selected_fingerprint": "3ca73aacfa1ad3caafcc18ae5c697abe27553004494d5794c31f871376cb9a80",
+      "selected_lineage_root": "166f553587bf36fc7bafd6546259c3fb25aef1cb",
+      "selector": "lineage_compensation"
+    },
+    "focus_anchor_node": null,
+    "focus_id": null,
+    "human_feedback_ids": [],
+    "human_intervention_ids": [],
+    "intent": {
+      "change_tags": [
+        "correlated-posterior-maximum-sampling",
+        "reachable-max-calibrated-gibbon"
+      ],
+      "expected_effects": [
+        {
+          "direction": "increase",
+          "metric": "val_score",
+          "minimum_effect": 0.005
+        }
+      ],
+      "focus_id": null,
+      "hypothesis": "Because the implemented Gumbel maximum sampler multiplies marginal scout CDFs as though strongly correlated VAE-decoded molecules were independent, it inflates reachable maxima and leaves GIBBON nearly flat—consistent with 0.679–0.964 pCN acceptance and four terminal regressions in the fully active child; replacing it with joint Tanimoto-GP posterior function draws over each de novo scout set and using their correlated sample maxima will make every fallback and pCN batch target realistically reachable high-value regions rather than diversity-dominated broad moves, increasing val_score.",
+      "intent_signature": "af1e6145d3a0f44ec8bd411a20999704b0dcd089b0b038d62de1f0dcf212ed48",
+      "method_references": [],
+      "pair": "COWBOYS latent Bayesian optimization + GIBBON joint batch-information-tilted SELFIES-VAE pCN generation",
+      "parent_node": "166f553587bf36fc7bafd6546259c3fb25aef1cb",
+      "required_methods": {}
+    },
+    "phase": "regular",
+    "policy_revision": 0,
+    "policy_snapshot_hash": "039a279641363b0238b9eb28d4387a82c30cb70cd93bafc7db157dfcfecee8cd",
+    "policy_version": "graph-policy-v2",
+    "reason": "quality-gated lineage compensation: 0.7 * low-load balance bonus + 0.3 * lineage-best val_score",
+    "round": 6,
+    "selected_parent": "166f553587bf36fc7bafd6546259c3fb25aef1cb",
+    "shortlist": [
+      {
+        "balance_bonus": 0.8571428571428572,
+        "compensation_score": 0.7306405819700996,
+        "effective_lineage_load": 1,
+        "fingerprint": "3ca73aacfa1ad3caafcc18ae5c697abe27553004494d5794c31f871376cb9a80",
+        "historical_load": 1,
+        "lineage_best_val_score": 0.435468606566999,
+        "lineage_root": "166f553587bf36fc7bafd6546259c3fb25aef1cb",
+        "maximum_eligible_lineage_load": 6,
+        "node_sha": "166f553587bf36fc7bafd6546259c3fb25aef1cb",
+        "pair": "COWBOYS latent Bayesian optimization + GIBBON joint batch-information-tilted SELFIES-VAE pCN generation",
+        "provisional_active_round_reservations": 0,
+        "sample_efficiency_auc": 0.35730246490836903,
+        "val_score": 0.435468606566999,
+        "val_score_std": 0.0,
+        "validation_count": 1
+      },
+      {
+        "balance_bonus": 0.8571428571428572,
+        "compensation_score": 0.7306405819700996,
+        "effective_lineage_load": 1,
+        "fingerprint": "45cfd8ae5f4c499cb7f351f7224086a98f7c44ea8add5ce9c4089001349918d0",
+        "historical_load": 1,
+        "lineage_best_val_score": 0.435468606566999,
+        "lineage_root": "166f553587bf36fc7bafd6546259c3fb25aef1cb",
+        "maximum_eligible_lineage_load": 6,
+        "node_sha": "ddc3d67a572e122e7a505d6a7839e2b028d3b0a2",
+        "pair": "COWBOYS latent Bayesian optimization + GIBBON joint batch-information-tilted SELFIES-VAE pCN generation",
+        "provisional_active_round_reservations": 0,
+        "sample_efficiency_auc": 0.37531460407118733,
+        "val_score": 0.423424788037342,
+        "val_score_std": 0.0,
+        "validation_count": 1
+      }
+    ],
+    "super_cycle": 3,
+    "ticket_id": "r0006-lineage_compensation-1",
+    "ticket_role": "lineage_compensation"
+  },
+  "standard": true,
+  "target_sha": null,
+  "total_oracle_evaluations": 1500,
+  "validation": {
+    "candidate_fingerprint": "f08513912ac0f2c3963a31e16e97ca7acbdb7fb2f055c5a2062b12e13bcb8915",
+    "evaluation_contract_error": null,
+    "evaluation_contract_valid": true,
+    "replica_index": 1,
+    "sample_efficiency_auc_std": 0.0,
+    "successful_replica_count": 1,
+    "trusted_execution": true,
+    "val_score_std": 0.0
+  }
+}

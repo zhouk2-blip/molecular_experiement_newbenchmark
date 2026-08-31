@@ -1,0 +1,286 @@
+{
+  "artifact_sha": "bdded5f",
+  "edge_type": "research_parent",
+  "effects": {
+    "analyzer_verdict": "confirmed",
+    "expected_effects": [
+      {
+        "direction": "increase",
+        "metric": "val_score",
+        "minimum_effect": 0.005
+      }
+    ],
+    "mechanism_verdict": "supported",
+    "observed_effects": [
+      {
+        "current": 0.398623099301236,
+        "delta": 0.005755845752059008,
+        "direction": "increase",
+        "metric": "val_score",
+        "minimum_effect": 0.005,
+        "outcome": "supported",
+        "parent": 0.392867253549177
+      }
+    ],
+    "overall_outcome": "improved",
+    "schema_version": 1,
+    "val_score_delta": 0.005755845752059008
+  },
+  "evaluation_status": "ok",
+  "finalized_at": "2026-08-28T17:16:16.139067+00:00",
+  "finding": "confirmed — The registered final-score effect is confirmed: val_score rose from 0.392867253549177 to 0.398623099301236, clearing the +0.005 threshold; parent-to-child Top-1 was 0.326656→0.415227 (zaleplon), 0.563725→0.567998 (deco), 0.645942→0.364494 (a severe DRD2 regression), 0.167839→0.167839 (median_2), and 0.260173→0.477557 (sitagliptin). The allocator executed adaptively in 28 of 29 batches in all 5/5 runs with no fallbacks, while macro AUC fell from 0.315949 to 0.277918, duplicate and invalid rates stayed zero, wall time rose from 501.98s to 523.51s, and the fixed CUDA:0/slurm-step profile passed its recorded checks.",
+  "hypothesis": "e98094c rigidly spends four of every ten oracle calls on novelty-guided or prior-only terminals even though exploit-guided terminals were upper-tail enriched on four of five tasks and supplied every final incumbent; retaining the frozen SELFIES prior, prequential Bayesian prefix-value updates, all ten root-parallel progressive-widening PUCT searches, and protected novelty/prior coverage but replacing one-call-per-lane output with a task-local source-attributed Bayesian allocation updated after each observed batch from prequential upper-tail and incumbent-success credit will let productive sources contribute multiple diverse terminals while weak sources fall to protected minima, adapt the exploration share to each objective, and increase val_score.",
+  "lifecycle_status": "finalized",
+  "method_references": [
+    {
+      "kind": "paper",
+      "supports": "semantically robust molecular token construction for valid neural rollouts",
+      "title": "SELFIES: a robust representation of semantically constrained graphs with an example application in chemistry",
+      "url": "https://arxiv.org/abs/1905.13741"
+    },
+    {
+      "kind": "code",
+      "supports": "reference encoder, decoder, and semantic constraints for SELFIES generation",
+      "title": "Official SELFIES implementation",
+      "url": "https://github.com/the-matter-lab/selfies"
+    },
+    {
+      "kind": "paper",
+      "supports": "neural-prior Monte Carlo tree search for sample-efficient de novo molecular construction",
+      "title": "ChemTS: An Efficient Python Library for de novo Molecular Generation",
+      "url": "https://arxiv.org/abs/1710.00616"
+    },
+    {
+      "kind": "code",
+      "supports": "reference progressive tree policies, predictor-guided PUCT, and SELFIES-compatible nodes",
+      "title": "ChemTSv3 unified molecular tree-search framework",
+      "url": "https://github.com/molecule-generator-collection/ChemTSv3"
+    }
+  ],
+  "method_tags": {
+    "acquisition_mechanism": [
+      "upper-confidence-tree-policy",
+      "root-parallel-novelty-reservation"
+    ],
+    "base_method": "chemts-puct",
+    "change_tags": [
+      "oracle-attributed-puct-source-allocation",
+      "protected-minimum-adaptive-terminal-portfolio"
+    ],
+    "learning_mechanism": [
+      "unlabeled-autoregressive-rollout-prior",
+      "prequential-bayesian-prefix-value-updates"
+    ],
+    "paradigm": "neural-tree-search",
+    "proposal_mechanism": "progressive-widening-puct-selfies-construction",
+    "representation": "selfies-prefix-derivations"
+  },
+  "metrics": {
+    "accepted_attempts": 1450,
+    "budget_full_attempts": 0,
+    "duplicate_attempts": 0,
+    "duplicate_rate": 0.0,
+    "invalid_attempts": 0,
+    "method_novelty": 0.25333333333333335,
+    "oracle_seconds": 12.125212283339351,
+    "parent_improvement": 0.005755845752059008,
+    "parent_improvement_applicable": true,
+    "per_task": {
+      "deco_hop": {
+        "auc": 0.5508308900935269,
+        "final_top1": 0.5679984383133785,
+        "oracle_seconds": 7.384859254583716,
+        "validity": 1.0,
+        "wall_seconds": 108.28139381599613
+      },
+      "drd2_docking": {
+        "auc": 0.17996503972888042,
+        "final_top1": 0.36449412662702413,
+        "oracle_seconds": 1.9863015834707767,
+        "validity": 1.0,
+        "wall_seconds": 102.20608973503113
+      },
+      "median_2": {
+        "auc": 0.16783865947913237,
+        "final_top1": 0.1678386594791329,
+        "oracle_seconds": 0.3653284620959312,
+        "validity": 1.0,
+        "wall_seconds": 98.96593999001198
+      },
+      "sitagliptin_mpo": {
+        "auc": 0.1334194052239944,
+        "final_top1": 0.4775568728179446,
+        "oracle_seconds": 1.2978474628180265,
+        "validity": 1.0,
+        "wall_seconds": 99.69888448086567
+      },
+      "zaleplon_mpo": {
+        "auc": 0.3575340520370571,
+        "final_top1": 0.41522739926869984,
+        "oracle_seconds": 1.0908755203709006,
+        "validity": 1.0,
+        "wall_seconds": 114.10097334720194
+      }
+    },
+    "proposal_acceptance_efficiency": 1.0,
+    "proposal_attempts": 1450,
+    "sample_efficiency_auc": 0.27791760931251824,
+    "val_score": 0.398623099301236,
+    "validity": 1.0,
+    "wall_seconds": 523.5104375339579
+  },
+  "node_sha": "bdded5fea0af9fea21745b48e2e94106ba464d68",
+  "operator": "improve",
+  "pair": "SELFIES transformer construction + prequential Bayesian prefix-value progressive-widening PUCT",
+  "research_parent": "e98094c9832aeb9d62ccbe58c52ead82965227ca",
+  "resource_audit": {
+    "allocation": {
+      "acquired_at": "2026-08-28T16:47:08.495777+00:00",
+      "cpu_cores": 6,
+      "device": "cuda",
+      "enforcement": "slurm-step",
+      "gpu_count": 1,
+      "gpu_id": null,
+      "gpu_memory_mb": 46068,
+      "gpu_pool_id": "0",
+      "memory_mb": 16000,
+      "resource_id": "cuda-0",
+      "resource_index": 0,
+      "run_tag": "new_b",
+      "schema_version": 1,
+      "slot": 1
+    },
+    "compliance_only": true,
+    "device": "cuda",
+    "usage": {
+      "cpu_cores": 6,
+      "cuda_visible_devices": "0",
+      "device": "cuda",
+      "hostname": "agc08",
+      "platform": "Linux-4.18.0-553.148.1.el8_10.x86_64-x86_64-with-glibc2.28",
+      "task_workers": 1,
+      "wall_seconds": 523.5104375339579
+    }
+  },
+  "schema_version": 2,
+  "selection": {
+    "evidence": {
+      "balance_bonus": 0.8,
+      "compensation_score": 0.677860176064753,
+      "effective_lineage_load": 3,
+      "historical_load": 3,
+      "lineage_best_val_score": 0.392867253549177,
+      "lineage_compensation_weights": {
+        "balance": 0.7,
+        "val_score": 0.3
+      },
+      "lineage_min_val_score": 0.35,
+      "maximum_eligible_lineage_load": 14,
+      "provisional_active_round_reservations": 0,
+      "selected_candidate_sha": "e98094c9832aeb9d62ccbe58c52ead82965227ca",
+      "selected_fingerprint": "353351994c0400d8045f79a2395bbfe1b06300eadba3285f666fe42cc6ebd645",
+      "selected_lineage_root": "e98094c9832aeb9d62ccbe58c52ead82965227ca",
+      "selector": "lineage_compensation"
+    },
+    "focus_anchor_node": null,
+    "focus_id": null,
+    "human_feedback_ids": [],
+    "human_intervention_ids": [],
+    "intent": {
+      "change_tags": [
+        "oracle-attributed-puct-source-allocation",
+        "protected-minimum-adaptive-terminal-portfolio"
+      ],
+      "expected_effects": [
+        {
+          "direction": "increase",
+          "metric": "val_score",
+          "minimum_effect": 0.005
+        }
+      ],
+      "focus_id": null,
+      "hypothesis": "e98094c rigidly spends four of every ten oracle calls on novelty-guided or prior-only terminals even though exploit-guided terminals were upper-tail enriched on four of five tasks and supplied every final incumbent; retaining the frozen SELFIES prior, prequential Bayesian prefix-value updates, all ten root-parallel progressive-widening PUCT searches, and protected novelty/prior coverage but replacing one-call-per-lane output with a task-local source-attributed Bayesian allocation updated after each observed batch from prequential upper-tail and incumbent-success credit will let productive sources contribute multiple diverse terminals while weak sources fall to protected minima, adapt the exploration share to each objective, and increase val_score.",
+      "intent_signature": "dbc7a683ec62a4c6beda163cc64843223a9899a622b473d3959797308ef74312",
+      "method_references": [],
+      "pair": "SELFIES transformer construction + prequential Bayesian prefix-value progressive-widening PUCT",
+      "parent_node": "e98094c9832aeb9d62ccbe58c52ead82965227ca",
+      "required_methods": {}
+    },
+    "phase": "regular",
+    "policy_revision": 2,
+    "policy_snapshot_hash": "42b64cbf4c48ef36614204e33d0c73b52cba55ed85d0345910f3881a24c1b5e2",
+    "policy_version": "graph-policy-v2",
+    "reason": "quality-gated lineage compensation: 0.7 * low-load balance bonus + 0.3 * lineage-best val_score",
+    "round": 14,
+    "selected_parent": "e98094c9832aeb9d62ccbe58c52ead82965227ca",
+    "shortlist": [
+      {
+        "balance_bonus": 0.8,
+        "compensation_score": 0.677860176064753,
+        "effective_lineage_load": 3,
+        "fingerprint": "353351994c0400d8045f79a2395bbfe1b06300eadba3285f666fe42cc6ebd645",
+        "historical_load": 3,
+        "lineage_best_val_score": 0.392867253549177,
+        "lineage_root": "e98094c9832aeb9d62ccbe58c52ead82965227ca",
+        "maximum_eligible_lineage_load": 14,
+        "node_sha": "e98094c9832aeb9d62ccbe58c52ead82965227ca",
+        "pair": "SELFIES transformer construction + prequential Bayesian prefix-value progressive-widening PUCT",
+        "provisional_active_round_reservations": 0,
+        "sample_efficiency_auc": 0.3159487205845747,
+        "val_score": 0.392867253549177,
+        "val_score_std": 0.0,
+        "validation_count": 1
+      },
+      {
+        "balance_bonus": 0.8,
+        "compensation_score": 0.677860176064753,
+        "effective_lineage_load": 3,
+        "fingerprint": "745da1556ca2274cc0401ce9eeb2eab6f0148e790c2660d6b31307869f84a15e",
+        "historical_load": 3,
+        "lineage_best_val_score": 0.392867253549177,
+        "lineage_root": "e98094c9832aeb9d62ccbe58c52ead82965227ca",
+        "maximum_eligible_lineage_load": 14,
+        "node_sha": "5c74e7b776e2931ffc05248728992753a2882085",
+        "pair": "SELFIES transformer construction + prequential Bayesian prefix-value progressive-widening PUCT",
+        "provisional_active_round_reservations": 0,
+        "sample_efficiency_auc": 0.28641500304209966,
+        "val_score": 0.379874608821579,
+        "val_score_std": 0.0,
+        "validation_count": 1
+      },
+      {
+        "balance_bonus": 0.8,
+        "compensation_score": 0.677860176064753,
+        "effective_lineage_load": 3,
+        "fingerprint": "41b4eaa1977173ecfeef12ff5b93d47300d1d84b9a861ecd429109c49bbe3b9c",
+        "historical_load": 3,
+        "lineage_best_val_score": 0.392867253549177,
+        "lineage_root": "e98094c9832aeb9d62ccbe58c52ead82965227ca",
+        "maximum_eligible_lineage_load": 14,
+        "node_sha": "677126d0c15c8fc557e7542b6631d20c4d49dd9d",
+        "pair": "SELFIES transformer construction + prequential Bayesian prefix-value progressive-widening PUCT",
+        "provisional_active_round_reservations": 0,
+        "sample_efficiency_auc": 0.29457278041100804,
+        "val_score": 0.377893764292177,
+        "val_score_std": 0.0,
+        "validation_count": 1
+      }
+    ],
+    "super_cycle": 7,
+    "ticket_id": "r0014-lineage_compensation-1",
+    "ticket_role": "lineage_compensation"
+  },
+  "standard": true,
+  "target_sha": null,
+  "total_oracle_evaluations": 1500,
+  "validation": {
+    "candidate_fingerprint": "c1acf95073151aa376a4003f4a453ecc3497e7f7e14195a370e4342561378ac0",
+    "evaluation_contract_error": null,
+    "evaluation_contract_valid": true,
+    "replica_index": 1,
+    "sample_efficiency_auc_std": 0.0,
+    "successful_replica_count": 1,
+    "trusted_execution": true,
+    "val_score_std": 0.0
+  }
+}

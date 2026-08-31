@@ -1,0 +1,259 @@
+{
+  "artifact_sha": "01947ba",
+  "edge_type": "research_parent",
+  "effects": {
+    "analyzer_verdict": "confirmed",
+    "expected_effects": [
+      {
+        "direction": "increase",
+        "metric": "val_score",
+        "minimum_effect": 0.01
+      }
+    ],
+    "mechanism_verdict": "supported",
+    "observed_effects": [
+      {
+        "current": 0.463001080502833,
+        "delta": 0.08441540527872199,
+        "direction": "increase",
+        "metric": "val_score",
+        "minimum_effect": 0.01,
+        "outcome": "supported",
+        "parent": 0.378585675224111
+      }
+    ],
+    "overall_outcome": "improved",
+    "schema_version": 1,
+    "val_score_delta": 0.08441540527872199
+  },
+  "evaluation_status": "ok",
+  "finalized_at": "2026-08-29T00:49:52.976201+00:00",
+  "finding": "confirmed — val_score rose from 0.378585675224111 to 0.463001080502833, exceeding the registered +0.01 effect; Top-1 changed on zaleplon 0.456717→0.399629 (severe regression), deco 0.573804→0.571532, DRD2 0.557999→0.766161, median 0.175158→0.179912, and sitagliptin 0.129251→0.397772. Macro sample-efficiency AUC improved from 0.294859 to 0.356395, duplicate and invalid rates remained zero, and wall time fell from 225.97 to 221.53 seconds. The LogEI-feasible k-DPP path executed in 5/5 runs and all 145 batches, pruning every source pool while retaining active set-swap sampling, with correct CUDA routing and no resource breach.",
+  "hypothesis": "The parent’s self-centered raw values from independent frozen posterior draws are not incumbent-comparable, while its low-noise I + σ^-2 Kpost determinant contributes roughly two to three times the quality term, so replacing that quality channel with a tail-stable incumbent-relative LogEI feasibility layer—first retaining only credible improvers from the unchanged Thompson-pCN pool and then sampling the regularized k-DPP within that set—will prevent covariance volume from spending late calls on noncompetitive scouts while preserving negative dependence among high-upside molecules, increasing val_score.",
+  "lifecycle_status": "finalized",
+  "method_references": [
+    {
+      "kind": "paper",
+      "supports": "base method: decoupled SELFIES-VAE generation, structure-space Tanimoto GP updating, and prior-preserving pCN sampling under the matching constrained-oracle regime",
+      "title": "Return of the Latent Space COWBOYS: Re-thinking the use of VAEs for Bayesian Optimisation of Structured Spaces",
+      "url": "https://proceedings.mlr.press/v267/moss25a.html"
+    },
+    {
+      "kind": "code",
+      "supports": "base method: official COWBOYS implementation of the separate generative prior, molecular GP, and pCN proposal loop",
+      "title": "henrymoss/ROTLSC",
+      "url": "https://github.com/henrymoss/ROTLSC"
+    },
+    {
+      "kind": "paper",
+      "supports": "improvement: regularized k-DPP Thompson sampling, mutual-information covariance determinants, and MCMC sampling of quality-weighted negatively dependent batches",
+      "title": "Diversified Sampling for Batched Bayesian Optimization with Determinantal Point Processes",
+      "url": "https://proceedings.mlr.press/v151/nava22a.html"
+    },
+    {
+      "kind": "paper",
+      "supports": "improvement: numerically stable incumbent-relative LogEI used to quality-condition the Thompson candidate set before regularized k-DPP sampling",
+      "title": "Unexpected Improvements to Expected Improvement for Bayesian Optimization",
+      "url": "https://proceedings.neurips.cc/paper_files/paper/2023/hash/419f72cbd568ad62183f8132a3605a2a-Abstract-Conference.html"
+    }
+  ],
+  "method_tags": {
+    "acquisition_mechanism": [
+      "mutual-information-determinant",
+      "fixed-cardinality-negative-dependence"
+    ],
+    "base_method": "cowboys",
+    "change_tags": [
+      "incumbent-relative-logei-feasible-set",
+      "quality-conditioned-regularized-kdpp"
+    ],
+    "learning_mechanism": [
+      "decoupled-structure-gp",
+      "posterior-maximum-function-sampling"
+    ],
+    "paradigm": "latent-bo",
+    "proposal_mechanism": "l-ensemble-dpp-thompson-set-pcn",
+    "representation": "selfies-vae-tanimoto-posterior-covariance-kernel"
+  },
+  "metrics": {
+    "accepted_attempts": 1450,
+    "budget_full_attempts": 0,
+    "duplicate_attempts": 0,
+    "duplicate_rate": 0.0,
+    "invalid_attempts": 0,
+    "method_novelty": 0.4813953488372093,
+    "oracle_seconds": 12.19257559790276,
+    "parent_improvement": 0.08441540527872199,
+    "parent_improvement_applicable": true,
+    "per_task": {
+      "deco_hop": {
+        "auc": 0.5587059056226971,
+        "final_top1": 0.571531594745254,
+        "oracle_seconds": 7.9034390083979815,
+        "validity": 1.0,
+        "wall_seconds": 50.63474897504784
+      },
+      "drd2_docking": {
+        "auc": 0.3045402131278841,
+        "final_top1": 0.7661608219721143,
+        "oracle_seconds": 1.3417032989673316,
+        "validity": 1.0,
+        "wall_seconds": 40.085368721047416
+      },
+      "median_2": {
+        "auc": 0.17142049409776977,
+        "final_top1": 0.1799122593172338,
+        "oracle_seconds": 0.38528892607428133,
+        "validity": 1.0,
+        "wall_seconds": 37.86862850794569
+      },
+      "sitagliptin_mpo": {
+        "auc": 0.3587083902696036,
+        "final_top1": 0.39777184394993864,
+        "oracle_seconds": 1.5882662620861083,
+        "validity": 1.0,
+        "wall_seconds": 44.388675085036084
+      },
+      "zaleplon_mpo": {
+        "auc": 0.38860107387762416,
+        "final_top1": 0.3996288825296233,
+        "oracle_seconds": 0.9738781023770571,
+        "validity": 1.0,
+        "wall_seconds": 48.270201324950904
+      }
+    },
+    "proposal_acceptance_efficiency": 1.0,
+    "proposal_attempts": 1450,
+    "sample_efficiency_auc": 0.35639521539911573,
+    "val_score": 0.463001080502833,
+    "validity": 1.0,
+    "wall_seconds": 221.52806946309283
+  },
+  "node_sha": "01947ba56bd63edc124f9c5dc98e248709076c98",
+  "operator": "improve",
+  "pair": "COWBOYS latent Bayesian optimization + regularized k-DPP Thompson set-sampled SELFIES-VAE pCN batch generation",
+  "research_parent": "96d9325d952426ace0bd7610662619ecb83a4e74",
+  "resource_audit": {
+    "allocation": {
+      "acquired_at": "2026-08-29T00:35:19.204502+00:00",
+      "cpu_cores": 6,
+      "device": "cuda",
+      "enforcement": "slurm-step",
+      "gpu_count": 1,
+      "gpu_id": null,
+      "gpu_memory_mb": 46068,
+      "gpu_pool_id": "0",
+      "memory_mb": 16000,
+      "resource_id": "cuda-0",
+      "resource_index": 0,
+      "run_tag": "new_b",
+      "schema_version": 1,
+      "slot": 1
+    },
+    "compliance_only": true,
+    "device": "cuda",
+    "usage": {
+      "cpu_cores": 6,
+      "cuda_visible_devices": "0",
+      "device": "cuda",
+      "hostname": "agc08",
+      "platform": "Linux-4.18.0-553.148.1.el8_10.x86_64-x86_64-with-glibc2.28",
+      "task_workers": 1,
+      "wall_seconds": 221.52806946309283
+    }
+  },
+  "schema_version": 2,
+  "selection": {
+    "evidence": {
+      "balance_bonus": 1.0,
+      "compensation_score": 0.8135757025672332,
+      "effective_lineage_load": 0,
+      "historical_load": 0,
+      "lineage_best_val_score": 0.378585675224111,
+      "lineage_compensation_weights": {
+        "balance": 0.7,
+        "val_score": 0.3
+      },
+      "lineage_min_val_score": 0.35,
+      "maximum_eligible_lineage_load": 22,
+      "provisional_active_round_reservations": 0,
+      "selected_candidate_sha": "96d9325d952426ace0bd7610662619ecb83a4e74",
+      "selected_fingerprint": "89501e28d9a80c4f2b7c906e8a20a0ed752e3deafcdf73095873459dc03e4281",
+      "selected_lineage_root": "96d9325d952426ace0bd7610662619ecb83a4e74",
+      "selector": "lineage_compensation"
+    },
+    "focus_anchor_node": null,
+    "focus_id": null,
+    "human_feedback_ids": [],
+    "human_intervention_ids": [],
+    "intent": {
+      "change_tags": [
+        "incumbent-relative-logei-feasible-set",
+        "quality-conditioned-regularized-kdpp"
+      ],
+      "expected_effects": [
+        {
+          "direction": "increase",
+          "metric": "val_score",
+          "minimum_effect": 0.01
+        }
+      ],
+      "focus_id": null,
+      "hypothesis": "The parent’s self-centered raw values from independent frozen posterior draws are not incumbent-comparable, while its low-noise I + σ^-2 Kpost determinant contributes roughly two to three times the quality term, so replacing that quality channel with a tail-stable incumbent-relative LogEI feasibility layer—first retaining only credible improvers from the unchanged Thompson-pCN pool and then sampling the regularized k-DPP within that set—will prevent covariance volume from spending late calls on noncompetitive scouts while preserving negative dependence among high-upside molecules, increasing val_score.",
+      "intent_signature": "93a987717bc9816359bd1eef6759146e750cfd9d6d1ab9d22e804ff0be8d62fa",
+      "method_references": [
+        {
+          "kind": "paper",
+          "supports": "improvement: numerically stable incumbent-relative LogEI used to quality-condition the Thompson candidate set before regularized k-DPP sampling",
+          "title": "Unexpected Improvements to Expected Improvement for Bayesian Optimization",
+          "url": "https://proceedings.neurips.cc/paper_files/paper/2023/hash/419f72cbd568ad62183f8132a3605a2a-Abstract-Conference.html"
+        }
+      ],
+      "pair": "COWBOYS latent Bayesian optimization + regularized k-DPP Thompson set-sampled SELFIES-VAE pCN batch generation",
+      "parent_node": "96d9325d952426ace0bd7610662619ecb83a4e74",
+      "required_methods": {}
+    },
+    "phase": "regular",
+    "policy_revision": 2,
+    "policy_snapshot_hash": "d712781dc4e46e09babc8dd539cecf45091b4fcde45fb0912f7241183c8d0cbe",
+    "policy_version": "graph-policy-v2",
+    "reason": "quality-gated lineage compensation: 0.7 * low-load balance bonus + 0.3 * lineage-best val_score",
+    "round": 18,
+    "selected_parent": "96d9325d952426ace0bd7610662619ecb83a4e74",
+    "shortlist": [
+      {
+        "balance_bonus": 1.0,
+        "compensation_score": 0.8135757025672332,
+        "effective_lineage_load": 0,
+        "fingerprint": "89501e28d9a80c4f2b7c906e8a20a0ed752e3deafcdf73095873459dc03e4281",
+        "historical_load": 0,
+        "lineage_best_val_score": 0.378585675224111,
+        "lineage_root": "96d9325d952426ace0bd7610662619ecb83a4e74",
+        "maximum_eligible_lineage_load": 22,
+        "node_sha": "96d9325d952426ace0bd7610662619ecb83a4e74",
+        "pair": "COWBOYS latent Bayesian optimization + regularized k-DPP Thompson set-sampled SELFIES-VAE pCN batch generation",
+        "provisional_active_round_reservations": 0,
+        "sample_efficiency_auc": 0.2948591484099402,
+        "val_score": 0.378585675224111,
+        "val_score_std": 0.0,
+        "validation_count": 1
+      }
+    ],
+    "super_cycle": 9,
+    "ticket_id": "r0018-lineage_compensation-1",
+    "ticket_role": "lineage_compensation"
+  },
+  "standard": true,
+  "target_sha": null,
+  "total_oracle_evaluations": 1500,
+  "validation": {
+    "candidate_fingerprint": "f7286005ff3d43dd0732873a146275fe36a8d1bdde1c2e3fdb6b15b9bb181559",
+    "evaluation_contract_error": null,
+    "evaluation_contract_valid": true,
+    "replica_index": 1,
+    "sample_efficiency_auc_std": 0.0,
+    "successful_replica_count": 1,
+    "trusted_execution": true,
+    "val_score_std": 0.0
+  }
+}

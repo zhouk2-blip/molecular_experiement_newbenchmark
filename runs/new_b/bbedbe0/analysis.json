@@ -1,0 +1,13 @@
+{
+  "schema_version": 1,
+  "verdict": "refuted",
+  "finding": "The adaptive three-population mechanism executed in 5/5 runs and all 29 oracle batches per run, with restarts activating in 2/5 runs and champion vaulting in 1/5, but val_score fell from 0.57007935480589 to 0.523516069687946 (-0.04656328511794405), refuting the registered +0.005 effect; final Top-1 changed by zaleplon_mpo +0.09836240770211774, deco_hop -0.012204849508795412, drd2_docking +0.004429713853621897, median_2 -0.015200462767917783, and sitagliptin_mpo -0.3082032348687472, so it violated the no-regression constraint with a severe loss on the parent’s solved sitagliptin regime. Macro sample_efficiency_auc improved from 0.40411126327371727 to 0.4491383632947696, duplicate_rate and invalid_rate remained zero, and wall time decreased from 912.5136103208642 to 842.017185515957 seconds, but none substitutes for the lower objective; CUDA routed correctly to the single visible cuda:0 device and fixed-profile checks passed.",
+  "possible_failure_causes": [
+    "The sitagliptin stream finished 22 rounds after its last improvement, yet every adaptation classified it as non-stagnating because low improvement hazard was not corroborated by the rank-agreement, tie, or elite-collapse gates; consequently no population restart occurred on the task with the severe regression.",
+    "Oracle credit often collapsed onto one early-leading population—279/290 labels on drd2_docking, 257/290 on zaleplon_mpo, and 247/290 on median_2—so the nominally independent portfolio frequently provided little effective variance control."
+  ],
+  "applicability_conditions": [
+    "The mechanism may transfer to near-saturated streams where a strong population is found early enough for score-only vaulting to protect it, as occurred on drd2_docking.",
+    "Stagnating landscapes require observed-score signals that trigger restructuring while meaningful budget remains and population allocation that preserves enough independent evidence to avoid starving alternative search states."
+  ]
+}

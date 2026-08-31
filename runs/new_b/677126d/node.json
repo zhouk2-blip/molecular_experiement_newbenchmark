@@ -1,0 +1,288 @@
+{
+  "artifact_sha": "677126d",
+  "edge_type": "research_parent",
+  "effects": {
+    "analyzer_verdict": "refuted",
+    "expected_effects": [
+      {
+        "direction": "increase",
+        "metric": "val_score",
+        "minimum_effect": 0.005
+      },
+      {
+        "direction": "increase",
+        "metric": "sample_efficiency_auc",
+        "minimum_effect": 0.005
+      }
+    ],
+    "mechanism_verdict": "refuted",
+    "observed_effects": [
+      {
+        "current": 0.377893764292177,
+        "delta": -0.014973489256999983,
+        "direction": "increase",
+        "metric": "val_score",
+        "minimum_effect": 0.005,
+        "outcome": "refuted",
+        "parent": 0.392867253549177
+      },
+      {
+        "current": 0.29457278041100804,
+        "delta": -0.021375940173566643,
+        "direction": "increase",
+        "metric": "sample_efficiency_auc",
+        "minimum_effect": 0.005,
+        "outcome": "refuted",
+        "parent": 0.3159487205845747
+      }
+    ],
+    "overall_outcome": "not_improved",
+    "schema_version": 1,
+    "val_score_delta": -0.014973489256999983
+  },
+  "evaluation_status": "ok",
+  "finalized_at": "2026-08-28T02:21:55.653035+00:00",
+  "finding": "refuted — The matched child completed all 1,500 calls with zero invalid or duplicate attempts, but val_score fell from 0.392867253549177 to 0.377893764292177 (delta -0.014973489257 versus the registered +0.005) and macro sample-efficiency AUC fell from 0.315948720584575 to 0.294572780411008 (delta -0.021375940174 versus +0.005), refuting both effects. The replacement critic was materially active in all 145 batches: each retained 4,000 expansions, eight guided empty-root Thompson trees, two prior-only lanes, and four novelty reservations; proposal-time learning accumulated 2,885 deterministic pairs (1,445 adjacent-rank and 1,440 upper-tail), 119,019 depth-weighted post-divergence differences, and 3,169 cancelled LCP tokens with zero skipped pairs, while every source produced native candidates and both fallback totals stayed zero. Final/AUC deltas were zaleplon +0.073565/+0.020879, deco +0.002172/-0.001401, DRD2 -0.050601/-0.017845, median 0/0, and sitagliptin -0.100002/-0.108513; every improved task's terminal incumbent was emitted in a guided lane, so contrastive feedback influenced search but did not improve aggregate ordering.",
+  "hypothesis": "Because e98094c backed each terminal rank and sparse incumbent bit equally onto every SELFIES prefix, producing late or absent gains, while 5c74e7b’s elite-root localization reduced both val_score and AUC, preserve the frozen transformer, empty-root progressive-widening PUCT, eight posterior-guided Thompson trees, two prior-only lanes, four novelty reservations, and 4,000-expansion cap, but replace absolute all-prefix backup with a longest-common-prefix contrastive Bayesian branch-advantage posterior: pair each newly scored trajectory prequentially with deterministic adjacent-rank and upper-tail prior trajectories, cancel their shared prefix, and update only post-divergence prefix-feature differences using clipped score differences normalized by the pre-update task-local IQR and depth-increasing eligibility weights, thereby providing dense branch-local credit without restart calls, improving candidate ordering earlier, and increasing terminal val_score.",
+  "lifecycle_status": "finalized",
+  "method_references": [
+    {
+      "kind": "paper",
+      "supports": "semantically robust molecular token construction for valid neural rollouts",
+      "title": "SELFIES: a robust representation of semantically constrained graphs with an example application in chemistry",
+      "url": "https://arxiv.org/abs/1905.13741"
+    },
+    {
+      "kind": "code",
+      "supports": "reference encoder, decoder, and semantic constraints for SELFIES generation",
+      "title": "Official SELFIES implementation",
+      "url": "https://github.com/the-matter-lab/selfies"
+    },
+    {
+      "kind": "paper",
+      "supports": "neural-prior Monte Carlo tree search for sample-efficient de novo molecular construction",
+      "title": "ChemTS: An Efficient Python Library for de novo Molecular Generation",
+      "url": "https://arxiv.org/abs/1710.00616"
+    },
+    {
+      "kind": "code",
+      "supports": "reference progressive tree policies, predictor-guided PUCT, and SELFIES-compatible nodes",
+      "title": "ChemTSv3 unified molecular tree-search framework",
+      "url": "https://github.com/molecule-generator-collection/ChemTSv3"
+    }
+  ],
+  "method_tags": {
+    "acquisition_mechanism": [
+      "upper-confidence-tree-policy",
+      "root-parallel-novelty-reservation"
+    ],
+    "base_method": "chemts-puct",
+    "change_tags": [
+      "longest-common-prefix-contrastive-credit",
+      "prequential-bayesian-branch-advantage"
+    ],
+    "learning_mechanism": [
+      "unlabeled-autoregressive-rollout-prior",
+      "prequential-bayesian-prefix-value-updates"
+    ],
+    "paradigm": "neural-tree-search",
+    "proposal_mechanism": "progressive-widening-puct-selfies-construction",
+    "representation": "selfies-prefix-derivations"
+  },
+  "metrics": {
+    "accepted_attempts": 1450,
+    "budget_full_attempts": 0,
+    "duplicate_attempts": 0,
+    "duplicate_rate": 0.0,
+    "invalid_attempts": 0,
+    "method_novelty": 0.33333333333333337,
+    "oracle_seconds": 7.4771203660639,
+    "parent_improvement": -0.014973489256999983,
+    "parent_improvement_applicable": true,
+    "per_task": {
+      "deco_hop": {
+        "auc": 0.5561408555390885,
+        "final_top1": 0.565897244973939,
+        "oracle_seconds": 5.100158699322492,
+        "validity": 1.0,
+        "wall_seconds": 100.17962351499591
+      },
+      "drd2_docking": {
+        "auc": 0.3625660357717825,
+        "final_top1": 0.5953408664870761,
+        "oracle_seconds": 0.9244505566894077,
+        "validity": 1.0,
+        "wall_seconds": 93.24671626696363
+      },
+      "median_2": {
+        "auc": 0.16783865947913237,
+        "final_top1": 0.1678386594791329,
+        "oracle_seconds": 0.19928278506267816,
+        "validity": 1.0,
+        "wall_seconds": 89.94362018897664
+      },
+      "sitagliptin_mpo": {
+        "auc": 0.051928919964194624,
+        "final_top1": 0.16017097089120408,
+        "oracle_seconds": 0.6745907281292602,
+        "validity": 1.0,
+        "wall_seconds": 92.39009752997663
+      },
+      "zaleplon_mpo": {
+        "auc": 0.33438943130084214,
+        "final_top1": 0.4002210796295354,
+        "oracle_seconds": 0.5786375968600623,
+        "validity": 1.0,
+        "wall_seconds": 95.49831704603275
+      }
+    },
+    "proposal_acceptance_efficiency": 1.0,
+    "proposal_attempts": 1450,
+    "sample_efficiency_auc": 0.29457278041100804,
+    "val_score": 0.377893764292177,
+    "validity": 1.0,
+    "wall_seconds": 471.4765542380046
+  },
+  "node_sha": "677126d0c15c8fc557e7542b6631d20c4d49dd9d",
+  "operator": "improve",
+  "pair": "SELFIES transformer construction + prequential Bayesian prefix-value progressive-widening PUCT",
+  "research_parent": "e98094c9832aeb9d62ccbe58c52ead82965227ca",
+  "resource_audit": {
+    "allocation": {
+      "acquired_at": "2026-08-28T01:59:51.606635+00:00",
+      "cpu_cores": 6,
+      "device": "cuda",
+      "enforcement": "slurm-step",
+      "gpu_count": 1,
+      "gpu_id": null,
+      "gpu_memory_mb": 46068,
+      "gpu_pool_id": "2",
+      "memory_mb": 16000,
+      "resource_id": "cuda-2",
+      "resource_index": 2,
+      "run_tag": "new_b",
+      "schema_version": 1,
+      "slot": 3
+    },
+    "compliance_only": true,
+    "device": "cuda",
+    "usage": {
+      "cpu_cores": 6,
+      "cuda_visible_devices": "0",
+      "device": "cuda",
+      "hostname": "agc07",
+      "platform": "Linux-4.18.0-553.148.1.el8_10.x86_64-x86_64-with-glibc2.28",
+      "task_workers": 1,
+      "wall_seconds": 471.4765542380046
+    }
+  },
+  "schema_version": 2,
+  "selection": {
+    "evidence": {
+      "balance_bonus": 0.9230769230769231,
+      "compensation_score": 0.7640140222185993,
+      "effective_lineage_load": 1,
+      "historical_load": 1,
+      "lineage_best_val_score": 0.392867253549177,
+      "lineage_compensation_weights": {
+        "balance": 0.7,
+        "val_score": 0.3
+      },
+      "lineage_min_val_score": 0.35,
+      "maximum_eligible_lineage_load": 12,
+      "provisional_active_round_reservations": 0,
+      "selected_candidate_sha": "e98094c9832aeb9d62ccbe58c52ead82965227ca",
+      "selected_fingerprint": "353351994c0400d8045f79a2395bbfe1b06300eadba3285f666fe42cc6ebd645",
+      "selected_lineage_root": "e98094c9832aeb9d62ccbe58c52ead82965227ca",
+      "selector": "lineage_compensation"
+    },
+    "focus_anchor_node": null,
+    "focus_id": null,
+    "human_feedback_ids": [],
+    "human_intervention_ids": [],
+    "intent": {
+      "change_tags": [
+        "longest-common-prefix-contrastive-credit",
+        "prequential-bayesian-branch-advantage"
+      ],
+      "expected_effects": [
+        {
+          "direction": "increase",
+          "metric": "val_score",
+          "minimum_effect": 0.005
+        },
+        {
+          "direction": "increase",
+          "metric": "sample_efficiency_auc",
+          "minimum_effect": 0.005
+        }
+      ],
+      "focus_id": null,
+      "hypothesis": "Because e98094c backed each terminal rank and sparse incumbent bit equally onto every SELFIES prefix, producing late or absent gains, while 5c74e7b’s elite-root localization reduced both val_score and AUC, preserve the frozen transformer, empty-root progressive-widening PUCT, eight posterior-guided Thompson trees, two prior-only lanes, four novelty reservations, and 4,000-expansion cap, but replace absolute all-prefix backup with a longest-common-prefix contrastive Bayesian branch-advantage posterior: pair each newly scored trajectory prequentially with deterministic adjacent-rank and upper-tail prior trajectories, cancel their shared prefix, and update only post-divergence prefix-feature differences using clipped score differences normalized by the pre-update task-local IQR and depth-increasing eligibility weights, thereby providing dense branch-local credit without restart calls, improving candidate ordering earlier, and increasing terminal val_score.",
+      "intent_signature": "d2ea3a843125720e47e492f412472fff8d46c53760e9b6ef78e8b50439f3937b",
+      "method_references": [],
+      "pair": "SELFIES transformer construction + prequential Bayesian prefix-value progressive-widening PUCT",
+      "parent_node": "e98094c9832aeb9d62ccbe58c52ead82965227ca",
+      "required_methods": {}
+    },
+    "phase": "regular",
+    "policy_revision": 0,
+    "policy_snapshot_hash": "a4b4e983aa63b0fb6a890af432b7b397c9a7849317246a7b11f71133d8fe5b4b",
+    "policy_version": "graph-policy-v2",
+    "reason": "quality-gated lineage compensation: 0.7 * low-load balance bonus + 0.3 * lineage-best val_score",
+    "round": 12,
+    "selected_parent": "e98094c9832aeb9d62ccbe58c52ead82965227ca",
+    "shortlist": [
+      {
+        "balance_bonus": 0.9230769230769231,
+        "compensation_score": 0.7640140222185993,
+        "effective_lineage_load": 1,
+        "fingerprint": "353351994c0400d8045f79a2395bbfe1b06300eadba3285f666fe42cc6ebd645",
+        "historical_load": 1,
+        "lineage_best_val_score": 0.392867253549177,
+        "lineage_root": "e98094c9832aeb9d62ccbe58c52ead82965227ca",
+        "maximum_eligible_lineage_load": 12,
+        "node_sha": "e98094c9832aeb9d62ccbe58c52ead82965227ca",
+        "pair": "SELFIES transformer construction + prequential Bayesian prefix-value progressive-widening PUCT",
+        "provisional_active_round_reservations": 0,
+        "sample_efficiency_auc": 0.3159487205845747,
+        "val_score": 0.392867253549177,
+        "val_score_std": 0.0,
+        "validation_count": 1
+      },
+      {
+        "balance_bonus": 0.9230769230769231,
+        "compensation_score": 0.7640140222185993,
+        "effective_lineage_load": 1,
+        "fingerprint": "745da1556ca2274cc0401ce9eeb2eab6f0148e790c2660d6b31307869f84a15e",
+        "historical_load": 1,
+        "lineage_best_val_score": 0.392867253549177,
+        "lineage_root": "e98094c9832aeb9d62ccbe58c52ead82965227ca",
+        "maximum_eligible_lineage_load": 12,
+        "node_sha": "5c74e7b776e2931ffc05248728992753a2882085",
+        "pair": "SELFIES transformer construction + prequential Bayesian prefix-value progressive-widening PUCT",
+        "provisional_active_round_reservations": 0,
+        "sample_efficiency_auc": 0.28641500304209966,
+        "val_score": 0.379874608821579,
+        "val_score_std": 0.0,
+        "validation_count": 1
+      }
+    ],
+    "super_cycle": 6,
+    "ticket_id": "r0012-lineage_compensation-1",
+    "ticket_role": "lineage_compensation"
+  },
+  "standard": true,
+  "target_sha": null,
+  "total_oracle_evaluations": 1500,
+  "validation": {
+    "candidate_fingerprint": "41b4eaa1977173ecfeef12ff5b93d47300d1d84b9a861ecd429109c49bbe3b9c",
+    "evaluation_contract_error": null,
+    "evaluation_contract_valid": true,
+    "replica_index": 1,
+    "sample_efficiency_auc_std": 0.0,
+    "successful_replica_count": 1,
+    "trusted_execution": true,
+    "val_score_std": 0.0
+  }
+}

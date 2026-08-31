@@ -1,0 +1,14 @@
+{
+  "schema_version": 1,
+  "verdict": "refuted",
+  "finding": "The mechanism executed in 5/5 runs: edges appeared by batch 2–3, depth-2/3 plans were generated on every objective, and the unchanged six-GP LogEI/exact k-DPP acquisition selected 634 transition-derived molecules; nevertheless val_score fell from 0.57007935480589 to 0.509192592164403 (-0.06088676264148696), with Top-1 deltas of zaleplon -0.029301841153569486, deco_hop +0.02994435577425325, drd2 +0.0037080350802563, median_2 -0.019976286843507496, and a severe sitagliptin -0.2888080760648696. The registered AUC effect was met (+0.027955337386694812), duplicate and invalid rates remained zero, wall time fell by 190.39218405087013 seconds, and CUDA routing/profile checks passed, but these diagnostics do not substitute for the objective regression.",
+  "possible_failure_causes": [
+    "Transition eligibility was too permissive and prematurely displaced the parent's constrained channel: sitagliptin formed 45 mostly single-evidence edges after only 20 labels, all below 0.01, then grew to 2529 edges while its LogEI credible set stayed at 0–3 and required 287 fallback additions.",
+    "Evidence counts remained close to edge counts across objectives, indicating little repeated support per edit; composing these weakly supported rank-oriented edges to depth 2–3 can amplify noisy or nontransferable local preferences.",
+    "Transition-derived candidates consumed 634 of 1450 post-initial oracle calls, so replacing rather than preserving the established constrained channel imposed substantial opportunity cost when the learned edit graph was misleading."
+  ],
+  "applicability_conditions": [
+    "Dense landscapes where matched-fragment transitions receive repeated independent support and remain credible under the surrogate may benefit, consistent with the deco_hop Top-1 gain and much earlier drd2 progress.",
+    "Transfer is more plausible if graph replay is delayed until score signal and edge support are substantive, the parent constrained channel retains protected capacity, and deeper paths require observed downstream validation."
+  ]
+}

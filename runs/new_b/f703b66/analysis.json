@@ -1,0 +1,13 @@
+{
+  "schema_version": 1,
+  "verdict": "refuted",
+  "finding": "The three-item LogEI frontier mechanism executed in 5/5 runs and all 145 batches, but val_score fell from 0.57007935480589 to 0.495853618118526 (-0.07422573668736399), refuting the registered +0.005 effect; final Top-1 changed by zaleplon_mpo -0.002306435205598034, deco_hop -0.012271811358174567, drd2_docking -0.026190291227655926, median_2 +0.0067187374596681115, and sitagliptin_mpo -0.3370788831050625, a severe regression. Macro sample_efficiency_auc rose from 0.40411126327371727 to 0.4275447160362879, duplicate_rate and invalid_rate remained zero, and wall time fell from 912.5136103208642 to 750.4657935850555 seconds, but none substitutes for the lower objective; the prior one-anchor test also refuted the hypothesis at 0.553996573549091, and forcing three anchors scored another 0.058142955430565024 lower. CUDA routed correctly to logical cuda:0 and fixed-profile checks passed.",
+  "possible_failure_causes": [
+    "Sitagliptin had zero initially credible candidates in 27/29 batches and required credible-set fallback in all 29, so three mandatory anchors repeatedly committed calls to poorly supported surrogate ranks; this is consistent with rank error, rather than omission of top-ranked candidates, being the limiting failure.",
+    "Fixing three of ten calls before conditional diversity reduced the selector's ability to hedge correlated surrogate errors; underperformance versus both the unconstrained parent and the one-anchor test supports over-concentration on the LogEI frontier."
+  ],
+  "applicability_conditions": [
+    "A fixed LogEI frontier may transfer when surrogate-oracle rank agreement is demonstrably strong and batches contain a substantial credible-improver set rather than fallback-only rankings.",
+    "Mandatory multi-item anchoring is most plausible when top-LogEI candidates are repeatedly omitted by unconstrained k-DPP and their oracle gains are stable enough to justify sacrificing three diversity slots."
+  ]
+}

@@ -1,0 +1,17 @@
+{
+  "schema_version": 1,
+  "verdict": "refuted",
+  "finding": "The bank/controller executed in 5/5 runs and all 145 rounds, with full parent pools, shared 300-label histories, and logged invariants intact, but val_score fell from 0.57007935480589 to 0.553976217934866 (-0.01610313687102405), missing the registered +0.005 effect. Final Top-1 deltas were zaleplon +0.03445229116925208, deco +0.009689825540264985, drd2 -0.009454035867547339, median +0.008409545901124305, and sitagliptin -0.1236133110982156; the severe sitagliptin regression violates the consistency focus, and only deco exceeded this lineage's prior per-objective best. Macro sample_efficiency_auc rose from 0.40411126327371727 to 0.45448825535494064, duplicate_rate and invalid_rate remained zero, and wall time rose from 912.5136103208642 to 3913.186924317968 seconds. CUDA routed correctly to logical cuda:0, all fixed-profile isolation checks passed, and every task stayed below 3600 seconds. Evidence: .worktrees/slot-3/runs/staging/summary.json, .worktrees/slot-3/runs/staging/logs/*.log, .worktrees/slot-3/runs/staging/candidate_execution.json, and runs/new_b/4ff30cf/summary.json.",
+  "possible_failure_causes": [
+    "Full generation capacity did not preserve the parent search trajectory: pooled LogEI/k-DPP assigned only 896/1450 optimizer calls to parent candidates, versus 484 to challengers and 70 to frozen sources, so additive populations displaced oracle evidence even though they did not displace generation slots; all five terminal records ultimately came from the altered parent lane.",
+    "The saturation signal did not identify the failed sitagliptin landscape at all and protected drd2 only during four transient rounds; it also declared protection at modest incumbents such as 0.385223 on zaleplon and 0.645535 on drd2, showing that diminished relative gains plus elite collapse can confuse an early local plateau with near-saturation (.worktrees/slot-3/runs/staging/logs/*.log).",
+    "Frozen sources preserved only configurations reached inside the altered run and received just 70 oracle selections overall, so they could not recover the parent run's 0.6136756351523347 sitagliptin mode or its 0.9737673334246956 drd2 state.",
+    "The claimed RNG isolation is incomplete in .worktrees/slot-3/optimize.py: _push_lane reseeds the process-global Torch RNG, while _pop_lane restores models and Python/NumPy RNGs but not Torch RNG state, allowing challenger or record generation and fine-tuning to perturb subsequent parent sampling."
+  ],
+  "applicability_conditions": [
+    "A champion-challenger bank may transfer when independent lanes discover complementary modes that the shared surrogate ranks reliably enough to receive oracle calls without crowding the productive baseline trajectory.",
+    "Immutable record sources are useful when productive checkpoints arise early enough and are sampled often enough after freezing to generate improved descendants.",
+    "Score-only saturation protection requires signals that distinguish genuine near-saturation from a temporary low-scoring local plateau across heterogeneous reward shapes.",
+    "The added compute is operationally feasible when roughly 4.3 times the parent wall time remains within the per-task budget, as it did here."
+  ]
+}
