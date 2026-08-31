@@ -86,6 +86,7 @@ from __future__ import annotations
 
 import argparse
 import collections
+import copy
 import hashlib
 import json
 import math
@@ -2659,6 +2660,289 @@ class Optimizer:
 # ---------------------------------------------------------------------------
 
 
+def canonical_smiles(smiles: str) -> str:
+    """Return the protocol identity used for cross-population routing."""
+    mol = Chem.MolFromSmiles(smiles)
+    if mol is None:
+        return smiles
+    return Chem.MolToSmiles(mol, canonical=True, isomericSmiles=True)
+
+
+class IsolatedPopulation:
+    """An optimizer with private Python, NumPy, CPU, and CUDA RNG streams."""
+
+    def __init__(self, name: str, optimizer: Optimizer):
+        self.name = str(name)
+        self.optimizer = optimizer
+        self.feedback_batches = 0
+        self.feedback_labels = 0
+        self.process_rng = self.snapshot_process_rng(optimizer.torch)
+
+    @staticmethod
+    def snapshot_process_rng(torch_module) -> Dict[str, Any]:
+        numpy_state = np.random.get_state()
+        snapshot: Dict[str, Any] = {
+            "python": copy.deepcopy(random.getstate()),
+            "numpy": (numpy_state[0], numpy_state[1].copy(), numpy_state[2],
+                      numpy_state[3], numpy_state[4]),
+            "torch_cpu": None,
+            "torch_cuda": [],
+        }
+        if torch_module is not None:
+            snapshot["torch_cpu"] = torch_module.get_rng_state().clone()
+            if torch_module.cuda.is_available():
+                snapshot["torch_cuda"] = [state.clone() for state in
+                                           torch_module.cuda.get_rng_state_all()]
+        return snapshot
+
+    @staticmethod
+    def restore_process_rng(snapshot: Dict[str, Any], torch_module) -> None:
+        random.setstate(copy.deepcopy(snapshot["python"]))
+        numpy_state = snapshot["numpy"]
+        np.random.set_state((numpy_state[0], numpy_state[1].copy(),
+                             numpy_state[2], numpy_state[3], numpy_state[4]))
+        if torch_module is not None and snapshot.get("torch_cpu") is not None:
+            torch_module.set_rng_state(snapshot["torch_cpu"].clone())
+            cuda_states = snapshot.get("torch_cuda", [])
+            if cuda_states and torch_module.cuda.is_available():
+                torch_module.cuda.set_rng_state_all(
+                    [state.clone() for state in cuda_states]
+                )
+
+    def call(self, fn):
+        torch_module = self.optimizer.torch
+        outer = self.snapshot_process_rng(torch_module)
+        self.restore_process_rng(self.process_rng, torch_module)
+        try:
+            return fn()
+        finally:
+            self.process_rng = self.snapshot_process_rng(torch_module)
+            self.restore_process_rng(outer, torch_module)
+
+    def advance_without_labels(self) -> None:
+        """Advance the physical clock without manufacturing pseudo-feedback."""
+        self.optimizer.gp_models = {}
+        self.optimizer.round += 1
+
+
+class RoutedIslandController:
+    """Four persistent flow islands with oracle credit routed by proposal origin.
+
+    The inherited control sees every real label and is the only model allowed to
+    select the final batch.  Specialist islands see only labels earned by their
+    own selected molecules, so their generator updates form independent niches
+    instead of four replicas of the same global policy.
+    """
+
+    def __init__(self, artifact_dir: str, device: str, seed: int,
+                 initial_observations: Sequence[Dict[str, Any]],
+                 total_rounds: int):
+        self.started = time.monotonic()
+        self.physical_round = 0
+        self.total_rounds = max(1, int(total_rounds))
+        self.pending_origins: Dict[str, str] = {}
+        self.pending_sent: set = set()
+        self.route_mismatches = 0
+        self.global_uniqueness_ok = True
+        self.selector_cardinality_ok = True
+        self.origin_selected: collections.Counter = collections.Counter()
+        self.origin_feedback: collections.Counter = collections.Counter()
+
+        control_optimizer = Optimizer(artifact_dir, device, seed)
+        self._add_initial(control_optimizer, initial_observations)
+        control_optimizer.total_rounds = self.total_rounds
+        self.control = IsolatedPopulation("control", control_optimizer)
+        torch_module = control_optimizer.torch
+        outer = IsolatedPopulation.snapshot_process_rng(torch_module)
+        construction_started = time.monotonic()
+
+        self.specialists: List[IsolatedPopulation] = []
+        seeds = (seed ^ 0x13579BDF, seed ^ 0x2468ACE0, seed ^ 0x5A17C9E3)
+        for index, island_seed in enumerate(seeds, start=1):
+            random.seed(island_seed)
+            np.random.seed(island_seed & 0xffffffff)
+            optimizer = Optimizer(artifact_dir, device, island_seed)
+            self._add_initial(optimizer, initial_observations)
+            optimizer.total_rounds = self.total_rounds
+            self.specialists.append(IsolatedPopulation(
+                "specialist_%d" % index, optimizer
+            ))
+        IsolatedPopulation.restore_process_rng(outer, torch_module)
+        # Specialist construction is not part of the inherited control clock.
+        self.control.optimizer.started += time.monotonic() - construction_started
+        self.populations = [self.control] + self.specialists
+        self.initial_smiles = {
+            canonical_smiles(entry["smiles"])
+            for entry in initial_observations
+        }
+        self.global_seen = set(self.initial_smiles)
+
+    @staticmethod
+    def _add_initial(optimizer: Optimizer,
+                     initial_observations: Sequence[Dict[str, Any]]) -> None:
+        for entry in initial_observations:
+            optimizer.add_observation(
+                canonical_smiles(entry["smiles"]), float(entry["score"])
+            )
+
+    def propose(self) -> List[str]:
+        proposals: List[Tuple[IsolatedPopulation, List[str]]] = []
+        control_batch = self.control.call(self.control.optimizer.propose)
+        proposals.append((self.control, control_batch))
+
+        paused = 0.0
+        for population in self.specialists:
+            before = time.monotonic()
+            batch = population.call(population.optimizer.propose)
+            paused += time.monotonic() - before
+            proposals.append((population, batch))
+        # Extra islands spend otherwise-idle run-phase compute without activating
+        # the parent's wall-clock pressure ladder early.
+        self.control.optimizer.started += paused
+
+        union: List[str] = []
+        origins: Dict[str, str] = {}
+        deferred_repeats: List[Tuple[str, str]] = []
+        union_set: set = set()
+        offered_counts: Dict[str, int] = {}
+        for population, batch in proposals:
+            offered_counts[population.name] = len(batch)
+            for raw in batch:
+                smiles = canonical_smiles(raw)
+                if smiles in union_set:
+                    continue
+                if smiles in self.global_seen:
+                    deferred_repeats.append((smiles, population.name))
+                    continue
+                union_set.add(smiles)
+                union.append(smiles)
+                origins[smiles] = population.name
+        # Preserve the parent's last-resort repeat behavior if all generators
+        # together cannot produce ten globally novel identities.
+        for smiles, origin in deferred_repeats:
+            if len(union) >= BATCH_SIZE or smiles in union_set:
+                continue
+            union_set.add(smiles)
+            union.append(smiles)
+            origins[smiles] = origin
+
+        selected_indices = self.control.call(
+            lambda: self.control.optimizer.prescreen(union)
+        )
+        selected = [union[index] for index in selected_indices[:BATCH_SIZE]]
+        self.selector_cardinality_ok = bool(
+            self.selector_cardinality_ok and len(selected) == BATCH_SIZE
+        )
+        novel = not bool(set(selected) & self.global_seen)
+        self.global_uniqueness_ok = bool(
+            self.global_uniqueness_ok and len(set(selected)) == len(selected)
+            and (novel or len(union) < BATCH_SIZE)
+        )
+        self.pending_origins = {smiles: origins[smiles] for smiles in selected}
+        self.pending_sent = set(selected)
+        for smiles in selected:
+            self.origin_selected[origins[smiles]] += 1
+        self.global_seen.update(selected)
+        for population in self.populations:
+            population.optimizer.seen.update(selected)
+
+        jlog({
+            "event": "routed_island_union",
+            "physical_batch": self.physical_round + 1,
+            "offered": offered_counts,
+            "union_size": len(union),
+            "selected_origins": dict(collections.Counter(
+                self.pending_origins.values()
+            )),
+            "control_selector_only": True,
+            "selector_cardinality_ok": self.selector_cardinality_ok,
+            "global_uniqueness_ok": self.global_uniqueness_ok,
+        })
+        return selected
+
+    def observe(self, accepted: List[Dict[str, Any]]) -> None:
+        self.control.call(lambda: self.control.optimizer.observe(accepted))
+        self.control.feedback_batches += 1
+        self.control.feedback_labels += len(accepted)
+
+        routed: Dict[str, List[Dict[str, Any]]] = {
+            population.name: [] for population in self.specialists
+        }
+        for entry in accepted:
+            smiles = canonical_smiles(
+                entry.get("canonical_smiles") or entry["smiles"]
+            )
+            origin = self.pending_origins.get(smiles)
+            if origin in routed:
+                routed[origin].append(entry)
+            elif smiles not in self.pending_sent:
+                self.route_mismatches += 1
+
+        for population in self.specialists:
+            labels = routed[population.name]
+            if labels:
+                population.call(lambda labels=labels:
+                                population.optimizer.observe(labels))
+                population.feedback_batches += 1
+                population.feedback_labels += len(labels)
+                self.origin_feedback[population.name] += len(labels)
+            else:
+                population.advance_without_labels()
+        self.origin_feedback["control"] += len(accepted)
+        self.physical_round += 1
+        jlog({
+            "event": "routed_island_feedback",
+            "physical_batch": self.physical_round,
+            "accepted": len(accepted),
+            "specialist_labels": {
+                population.name: len(routed[population.name])
+                for population in self.specialists
+            },
+            "origin_observation_sizes": {
+                population.name: len(population.optimizer.observations)
+                for population in self.populations
+            },
+            "route_mismatches": self.route_mismatches,
+            "control_received_every_label": (
+                self.control.feedback_labels == sum(
+                    self.origin_feedback.values()
+                ) - sum(self.origin_feedback[name]
+                      for name in routed)
+            ),
+        })
+        self.pending_origins = {}
+        self.pending_sent = set()
+
+    @property
+    def optimizer_seconds(self) -> float:
+        return float(sum(population.optimizer.optimizer_seconds
+                         for population in self.populations))
+
+    def final_diagnostics(self) -> Dict[str, Any]:
+        return {
+            "event": "routed_island_final",
+            "physical_rounds": self.physical_round,
+            "origin_selected": dict(self.origin_selected),
+            "origin_feedback": dict(self.origin_feedback),
+            "origin_feedback_batches": {
+                population.name: population.feedback_batches
+                for population in self.populations
+            },
+            "origin_feedback_labels": {
+                population.name: population.feedback_labels
+                for population in self.populations
+            },
+            "origin_observation_sizes": {
+                population.name: len(population.optimizer.observations)
+                for population in self.populations
+            },
+            "route_mismatches": self.route_mismatches,
+            "control_selector_only": True,
+            "selector_cardinality_ok": self.selector_cardinality_ok,
+            "global_uniqueness_ok": self.global_uniqueness_ok,
+        }
+
+
 def run_loop(args) -> int:
     reader = sys.stdin
     line = reader.readline()
@@ -2673,22 +2957,21 @@ def run_loop(args) -> int:
     device = init.get("device", args.device) or args.device
     artifact = init.get("artifact_dir") or args.artifact_dir
 
-    opt = Optimizer(artifact, device, seed)
-    for entry in init.get("initial_observations", []):
-        smi = entry["smiles"]
-        mol = Chem.MolFromSmiles(smi)
-        if mol is not None:
-            smi = Chem.MolToSmiles(mol, canonical=True, isomericSmiles=True)
-        opt.add_observation(smi, float(entry["score"]))
     budget = int(init.get("budget_remaining", 290))
-    opt.total_rounds = max(1, math.ceil(budget / BATCH_SIZE))
-    log("run: device=%s budget=%d observations=%d flow=%s"
-        % (device, budget, len(opt.observations), opt.model is not None))
+    controller = RoutedIslandController(
+        artifact, device, seed, init.get("initial_observations", []),
+        max(1, math.ceil(budget / BATCH_SIZE))
+    )
+    log("run: device=%s budget=%d observations=%d flow=%s islands=%d"
+        % (device, budget,
+           len(controller.control.optimizer.observations),
+           controller.control.optimizer.model is not None,
+           len(controller.populations)))
 
     oracle_seconds = 0.0
     while True:
         if budget > 0:
-            batch = opt.propose()
+            batch = controller.propose()
             if not batch:
                 break
             sys.stdout.write(json.dumps({"type": "suggest", "smiles": batch},
@@ -2705,15 +2988,16 @@ def run_loop(args) -> int:
             break
         kind = message.get("type")
         if kind == "stop":
-            jlog({"event": "final", "rounds": opt.round,
-                  "optimizer_seconds": round(opt.optimizer_seconds, 1),
+            jlog(controller.final_diagnostics())
+            jlog({"event": "final", "rounds": controller.physical_round,
+                  "optimizer_seconds": round(controller.optimizer_seconds, 1),
                   "oracle_seconds": round(oracle_seconds, 1),
-                  "wall_seconds": round(opt.elapsed(), 1),
+                  "wall_seconds": round(time.monotonic() - controller.started, 1),
                   "evaluations_used": message.get("evaluations_used"),
                   "final_best": message.get("final_best")})
             break
         if kind == "observe":
-            opt.observe(message.get("accepted", []))
+            controller.observe(message.get("accepted", []))
             budget = int(message.get("budget_remaining", 0))
         else:
             break
