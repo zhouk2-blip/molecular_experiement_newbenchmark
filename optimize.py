@@ -42,7 +42,11 @@ Method (InVirtuoGen family, arXiv:2509.26405 / github.com/invirtuolabs/InVirtuoG
 * Feedback .......... after every accepted batch the flow denoiser is fine-tuned
   with scale-free quantile-rank advantages (no raw score magnitude, no absolute
   epsilon) plus an unlabeled-corpus anchor term that keeps the generator on the
-  drug-like manifold.  A tie-fraction guard zeroes the advantage of every label
+  drug-like manifold.  Its bounded replay set always retains the global-best
+  observation, then forms a Bemis--Murcko scaffold/fingerprint-stratified
+  coreset so redundant analogs do not crowd out other positive-advantage
+  chemotypes; the selected observations keep their original quantile weights.
+  A tie-fraction guard zeroes the advantage of every label
   that is bit-identical to the modal label of a tie-saturated batch and, when
   the history carries no above-modal molecule at all, reverts sampling to
   prior-plus-length-diversity.
@@ -104,6 +108,7 @@ os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
 
 from rdkit import Chem, DataStructs, RDLogger
 from rdkit.Chem import AllChem, BRICS, MACCSkeys, rdFMCS, rdMolDescriptors
+from rdkit.Chem.Scaffolds import MurckoScaffold
 
 RDLogger.DisableLog("rdApp.*")
 
@@ -1257,6 +1262,7 @@ class Optimizer:
         self.best_top10: List[float] = []
         self.generic_cache: Dict[str, Optional[str]] = {}
         self.fp_cache: Dict[str, Any] = {}
+        self.replay_scaffold_cache: Dict[str, str] = {}
         self.gp_fp_cache: Dict[Tuple[str, str], Optional[np.ndarray]] = {}
         self.gp_log_weights: Dict[str, float] = {
             kind: 0.0 for kind in GP_FINGERPRINTS
@@ -2565,6 +2571,111 @@ class Optimizer:
                 out.append((obs, adv))
         return out
 
+    def replay_scaffold_key(self, observation: Observation) -> str:
+        """Canonical Bemis--Murcko stratum, with one explicit acyclic stratum."""
+        cached = self.replay_scaffold_cache.get(observation.smiles)
+        if cached is not None:
+            return cached
+        key = "<acyclic>"
+        try:
+            mol = self.mol_for(observation.smiles)
+            if mol is not None:
+                scaffold = MurckoScaffold.MurckoScaffoldSmiles(
+                    mol=mol, includeChirality=True
+                )
+                if scaffold:
+                    key = scaffold
+        except Exception:
+            pass
+        self.replay_scaffold_cache[observation.smiles] = key
+        return key
+
+    def replay_coreset(self, weighted: Sequence[Tuple[Observation, float]],
+                       limit: int = ELITE_K
+                       ) -> List[Tuple[Observation, float]]:
+        """Global-best-protected scaffold/fingerprint replay representatives.
+
+        Stage one admits the best positive-advantage member of each scaffold in
+        global advantage order.  Remaining capacity is distributed round-robin
+        across those scaffold strata; within a stratum, farthest-first Morgan
+        fingerprint selection removes redundant analogs.  The returned weights
+        are the original quantile advantages, unchanged.
+        """
+        ranked = sorted(weighted, key=lambda pair: pair[1], reverse=True)
+        if limit <= 0 or not ranked:
+            return []
+        if len(ranked) <= limit:
+            return ranked
+
+        groups: Dict[str, List[Tuple[Observation, float]]] = {}
+        rank_index: Dict[str, int] = {}
+        for index, pair in enumerate(ranked):
+            observation, _advantage = pair
+            rank_index[observation.smiles] = index
+            key = self.replay_scaffold_key(observation)
+            groups.setdefault(key, []).append(pair)
+
+        # The globally highest-advantage molecule is unconditional: diversity
+        # can replace redundant analogs, never the best replay evidence.
+        selected: List[Tuple[Observation, float]] = [ranked[0]]
+        selected_smiles = {ranked[0][0].smiles}
+        selected_fps = [self.fingerprint(ranked[0][0].smiles)]
+
+        # Protect one high-ranking representative of every available chemotype
+        # before any scaffold receives a second slot.
+        for members in groups.values():
+            if len(selected) >= limit:
+                break
+            head = members[0]
+            if head[0].smiles in selected_smiles:
+                continue
+            selected.append(head)
+            selected_smiles.add(head[0].smiles)
+            selected_fps.append(self.fingerprint(head[0].smiles))
+
+        # Allocate later representatives evenly across scaffolds.  Within each
+        # scaffold, choose the fingerprint farthest from the coreset assembled
+        # so far, breaking equal novelty by the unchanged advantage rank.
+        while len(selected) < min(limit, len(ranked)):
+            progress = False
+            valid_selected_fps = [fp for fp in selected_fps if fp is not None]
+            for members in groups.values():
+                if len(selected) >= limit:
+                    break
+                remaining = [pair for pair in members
+                             if pair[0].smiles not in selected_smiles]
+                if not remaining:
+                    continue
+
+                def representative_key(pair: Tuple[Observation, float]
+                                       ) -> Tuple[float, float, int]:
+                    observation, advantage = pair
+                    fp = self.fingerprint(observation.smiles)
+                    if fp is None:
+                        novelty = -1.0
+                    elif not valid_selected_fps:
+                        novelty = 1.0
+                    else:
+                        novelty = 1.0 - max(
+                            DataStructs.BulkTanimotoSimilarity(
+                                fp, valid_selected_fps
+                            )
+                        )
+                    return (float(novelty), float(advantage),
+                            -rank_index[observation.smiles])
+
+                chosen = max(remaining, key=representative_key)
+                selected.append(chosen)
+                selected_smiles.add(chosen[0].smiles)
+                chosen_fp = self.fingerprint(chosen[0].smiles)
+                selected_fps.append(chosen_fp)
+                if chosen_fp is not None:
+                    valid_selected_fps.append(chosen_fp)
+                progress = True
+            if not progress:
+                break
+        return selected
+
     def finetune(self, degenerate: bool, batch_modal: Optional[float]) -> None:
         if self.model is None or self.opt is None:
             return
@@ -2576,8 +2687,12 @@ class Optimizer:
             jlog({"event": "finetune", "batch": self.batch_index, "steps": 0,
                   "reason": "zero_advantage"})
             return
-        weighted.sort(key=lambda pair: pair[1], reverse=True)
-        weighted = weighted[:ELITE_K]
+        replay_pool = len(weighted)
+        weighted = self.replay_coreset(weighted, ELITE_K)
+        replay_scaffolds = collections.Counter(
+            self.replay_scaffold_key(observation)
+            for observation, _advantage in weighted
+        )
         mean_w = sum(a for _, a in weighted) / len(weighted)
         if mean_w <= 0:
             return
@@ -2651,7 +2766,10 @@ class Optimizer:
         self.model.eval()
         jlog({"event": "finetune", "batch": self.batch_index, "steps": done,
               "elites": len(weighted), "loss": round(losses / max(1, done), 4),
-              "stagnation": self.stagnation})
+              "stagnation": self.stagnation,
+              "replay_positive_pool": replay_pool,
+              "replay_scaffolds": len(replay_scaffolds),
+              "replay_largest_scaffold": max(replay_scaffolds.values(), default=0)})
 
 
 # ---------------------------------------------------------------------------
