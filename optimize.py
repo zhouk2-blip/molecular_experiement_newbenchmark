@@ -42,7 +42,14 @@ Method (InVirtuoGen family, arXiv:2509.26405 / github.com/invirtuolabs/InVirtuoG
 * Feedback .......... after every accepted batch the flow denoiser is fine-tuned
   with scale-free quantile-rank advantages (no raw score magnitude, no absolute
   epsilon) plus an unlabeled-corpus anchor term that keeps the generator on the
-  drug-like manifold.  A tie-fraction guard zeroes the advantage of every label
+  drug-like manifold.  Rather than truncating replay to the 48 highest-ranked
+  molecules, a global-best-protected chemotype coreset groups the whole
+  positive-advantage history by Bemis--Murcko scaffold and Morgan-fingerprint
+  similarity, trains on a representative medoid of each group, and gives that
+  medoid the SUM of the unchanged quantile advantages of all molecules it
+  represents.  Thus redundant analogues are compressed without flattening the
+  exploitation signal carried by a productive dense series.  A tie-fraction
+  guard zeroes the advantage of every label
   that is bit-identical to the modal label of a tie-saturated batch and, when
   the history carries no above-modal molecule at all, reverts sampling to
   prior-plus-length-diversity.
@@ -104,6 +111,7 @@ os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
 
 from rdkit import Chem, DataStructs, RDLogger
 from rdkit.Chem import AllChem, BRICS, MACCSkeys, rdFMCS, rdMolDescriptors
+from rdkit.Chem.Scaffolds import MurckoScaffold
 
 RDLogger.DisableLog("rdApp.*")
 
@@ -1257,6 +1265,7 @@ class Optimizer:
         self.best_top10: List[float] = []
         self.generic_cache: Dict[str, Optional[str]] = {}
         self.fp_cache: Dict[str, Any] = {}
+        self.replay_scaffold_cache: Dict[str, str] = {}
         self.gp_fp_cache: Dict[Tuple[str, str], Optional[np.ndarray]] = {}
         self.gp_log_weights: Dict[str, float] = {
             kind: 0.0 for kind in GP_FINGERPRINTS
@@ -2565,6 +2574,273 @@ class Optimizer:
                 out.append((obs, adv))
         return out
 
+    def replay_scaffold_key(self, observation: Observation) -> str:
+        """Canonical Bemis--Murcko scaffold, with an explicit acyclic key."""
+        cached = self.replay_scaffold_cache.get(observation.smiles)
+        if cached is not None:
+            return cached
+        key = "<acyclic>"
+        try:
+            mol = self.mol_for(observation.smiles)
+            if mol is not None:
+                scaffold = MurckoScaffold.MurckoScaffoldSmiles(
+                    mol=mol, includeChirality=True
+                )
+                if scaffold:
+                    key = scaffold
+        except Exception:
+            pass
+        self.replay_scaffold_cache[observation.smiles] = key
+        return key
+
+    def replay_coreset(self, weighted: Sequence[Tuple[Observation, float]],
+                       limit: int = ELITE_K
+                       ) -> Tuple[List[Tuple[Observation, float]], Dict[str, Any]]:
+        """Compress positive-advantage replay into mass-weighted medoids.
+
+        Farthest-first seeds use scaffold novelty before Morgan distance inside
+        an already represented scaffold, with inherited advantage resolving
+        which uncovered high-rank chemotype is admitted first.  Every replay
+        molecule is then assigned once to its nearest same-scaffold seed (or its
+        nearest fingerprint seed when that scaffold cannot fit in ``limit``).
+        The actual member minimizing advantage-weighted structural distance is
+        the cluster medoid.  Its replay weight is the SUM of all member
+        advantages, so compressing an analogue series cannot erase its
+        exploitation mass.  The eligible task-global best is the first seed and
+        remains its cluster's representative even when another member would be
+        the geometric medoid.
+        """
+        history_position = {
+            id(observation): index
+            for index, observation in enumerate(self.observations)
+        }
+        ranked = sorted(
+            ((observation, float(advantage))
+             for observation, advantage in weighted if advantage > 0.0),
+            key=lambda pair: (
+                -pair[1], -pair[0].score,
+                history_position.get(id(pair[0]), len(self.observations)),
+            ),
+        )
+        input_mass = float(sum(advantage for _observation, advantage in ranked))
+        empty_stats: Dict[str, Any] = {
+            "replay_positive_pool": len(ranked),
+            "replay_capacity": max(0, int(limit)),
+            "replay_coreset_size": 0,
+            "replay_members_covered": 0,
+            "replay_cluster_size_sum": 0,
+            "replay_input_scaffolds": 0,
+            "replay_representative_scaffolds": 0,
+            "replay_cluster_sizes": [],
+            "replay_cluster_advantage_masses": [],
+            "replay_cluster_scaffold_counts": [],
+            "replay_cluster_mean_fingerprint_similarity": [],
+            "replay_cross_scaffold_clusters": 0,
+            "replay_advantage_mass_input": input_mass,
+            "replay_advantage_mass_represented": 0.0,
+            "replay_advantage_mass_error": input_mass,
+            "replay_mass_preserved": bool(input_mass == 0.0),
+            "replay_coverage_complete": not ranked,
+            "replay_global_best_eligible": False,
+            "replay_global_best_protected": False,
+            "replay_global_best_score": None,
+            "replay_medoids_are_members": True,
+            "replay_unique_representatives": True,
+            "replay_invariant_ok": bool(not ranked),
+        }
+        if limit <= 0 or not ranked:
+            return [], empty_stats
+
+        observations = [pair[0] for pair in ranked]
+        advantages = np.asarray([pair[1] for pair in ranked], dtype=np.float64)
+        scaffolds = [self.replay_scaffold_key(observation)
+                     for observation in observations]
+        fingerprints = [self.fingerprint(observation.smiles)
+                        for observation in observations]
+        n = len(observations)
+        target = min(int(limit), n)
+
+        def fingerprint_similarity(left: int, right: int) -> float:
+            if left == right:
+                return 1.0
+            lhs, rhs = fingerprints[left], fingerprints[right]
+            if lhs is None or rhs is None:
+                return 0.0
+            try:
+                value = float(DataStructs.TanimotoSimilarity(lhs, rhs))
+            except Exception:
+                return 0.0
+            return min(1.0, max(0.0, value)) if math.isfinite(value) else 0.0
+
+        def structural_similarity(left: int, right: int) -> float:
+            # The unit scaffold bonus makes shared-scaffold membership primary;
+            # the continuous Morgan similarity then resolves analogue geometry.
+            return fingerprint_similarity(left, right) + \
+                (1.0 if scaffolds[left] == scaffolds[right] else 0.0)
+
+        global_best = max(
+            self.observations,
+            key=lambda observation: (
+                observation.score,
+                -history_position.get(id(observation), len(self.observations)),
+            ),
+        )
+        global_best_index = next(
+            (index for index, observation in enumerate(observations)
+             if observation is global_best),
+            None,
+        )
+        global_best_eligible = global_best_index is not None
+        best_index = global_best_index if global_best_index is not None else max(
+            range(n),
+            key=lambda index: (
+                observations[index].score, advantages[index], -index
+            ),
+        )
+
+        # Protect the best first, then admit the high-advantage molecule with
+        # greatest uncovered chemotype distance.  No fixed similarity threshold
+        # or task-dependent rule is needed.
+        selected = [best_index]
+        selected_set = {best_index}
+        while len(selected) < target:
+            chosen = None
+            chosen_key: Optional[Tuple[float, float, float, int]] = None
+            for index in range(n):
+                if index in selected_set:
+                    continue
+                same_scaffold = [seed for seed in selected
+                                 if scaffolds[seed] == scaffolds[index]]
+                if same_scaffold:
+                    distance = 1.0 - max(
+                        fingerprint_similarity(index, seed)
+                        for seed in same_scaffold
+                    )
+                else:
+                    distance = 1.0
+                key = (float(advantages[index]) * max(0.0, distance),
+                       float(advantages[index]), observations[index].score,
+                       -index)
+                if chosen_key is None or key > chosen_key:
+                    chosen = index
+                    chosen_key = key
+            if chosen is None:
+                break
+            selected.append(chosen)
+            selected_set.add(chosen)
+
+        # A seed always owns itself, preventing fingerprint-identical ties from
+        # creating empty clusters.  Every non-seed is assigned exactly once.
+        clusters: Dict[int, List[int]] = {seed: [seed] for seed in selected}
+        selected_order = {seed: position for position, seed in enumerate(selected)}
+        for index in range(n):
+            if index in selected_set:
+                continue
+            candidates = [seed for seed in selected
+                          if scaffolds[seed] == scaffolds[index]]
+            if not candidates:
+                candidates = selected
+            owner = max(
+                candidates,
+                key=lambda seed: (
+                    fingerprint_similarity(index, seed),
+                    float(advantages[seed]),
+                    -selected_order[seed],
+                ),
+            )
+            clusters[owner].append(index)
+
+        records: List[Tuple[Observation, float, List[int], int, float]] = []
+        for seed in selected:
+            members = clusters[seed]
+            if best_index in members:
+                medoid = best_index
+            else:
+                # Preserve the seed's admitted chemotype even when capacity
+                # forces otherwise-unrepresented scaffolds into its cluster.
+                candidates = [index for index in members
+                              if scaffolds[index] == scaffolds[seed]] or members
+                medoid = max(
+                    candidates,
+                    key=lambda candidate: (
+                        sum(float(advantages[member])
+                            * structural_similarity(candidate, member)
+                            for member in members),
+                        float(advantages[candidate]),
+                        observations[candidate].score,
+                        -candidate,
+                    ),
+                )
+            mass = float(sum(float(advantages[index]) for index in members))
+            mean_similarity = float(sum(
+                fingerprint_similarity(medoid, index) for index in members
+            ) / len(members))
+            records.append((observations[medoid], mass, members, medoid,
+                            mean_similarity))
+
+        records.sort(
+            key=lambda record: (
+                record[0] is global_best, record[1], record[0].score,
+                -history_position.get(id(record[0]), len(self.observations)),
+            ),
+            reverse=True,
+        )
+        representatives = [(record[0], record[1]) for record in records]
+        cluster_sizes = [len(record[2]) for record in records]
+        cluster_masses = [float(record[1]) for record in records]
+        cluster_scaffold_counts = [
+            len({scaffolds[index] for index in record[2]}) for record in records
+        ]
+        cluster_similarities = [float(record[4]) for record in records]
+        represented_mass = float(sum(cluster_masses))
+        mass_error = abs(input_mass - represented_mass)
+        mass_preserved = math.isclose(input_mass, represented_mass,
+                                      rel_tol=1e-12, abs_tol=1e-12)
+        covered = sorted(index for record in records for index in record[2])
+        coverage_complete = covered == list(range(n))
+        representative_ids = [id(record[0]) for record in records]
+        unique_representatives = len(set(representative_ids)) == len(records)
+        global_best_protected = any(record[0] is global_best for record in records)
+        medoids_are_members = all(record[3] in record[2] for record in records)
+        invariant_ok = bool(
+            len(records) <= target
+            and coverage_complete
+            and mass_preserved
+            and medoids_are_members
+            and unique_representatives
+            and (not global_best_eligible or global_best_protected)
+        )
+        stats: Dict[str, Any] = {
+            "replay_positive_pool": n,
+            "replay_capacity": int(limit),
+            "replay_coreset_size": len(records),
+            "replay_members_covered": len(covered),
+            "replay_cluster_size_sum": sum(cluster_sizes),
+            "replay_input_scaffolds": len(set(scaffolds)),
+            "replay_representative_scaffolds": len({
+                self.replay_scaffold_key(record[0]) for record in records
+            }),
+            "replay_cluster_sizes": cluster_sizes,
+            "replay_cluster_advantage_masses": cluster_masses,
+            "replay_cluster_scaffold_counts": cluster_scaffold_counts,
+            "replay_cluster_mean_fingerprint_similarity": cluster_similarities,
+            "replay_cross_scaffold_clusters": sum(
+                count > 1 for count in cluster_scaffold_counts
+            ),
+            "replay_advantage_mass_input": input_mass,
+            "replay_advantage_mass_represented": represented_mass,
+            "replay_advantage_mass_error": mass_error,
+            "replay_mass_preserved": bool(mass_preserved),
+            "replay_coverage_complete": bool(coverage_complete),
+            "replay_global_best_eligible": bool(global_best_eligible),
+            "replay_global_best_protected": bool(global_best_protected),
+            "replay_global_best_score": float(global_best.score),
+            "replay_medoids_are_members": bool(medoids_are_members),
+            "replay_unique_representatives": bool(unique_representatives),
+            "replay_invariant_ok": invariant_ok,
+        }
+        return representatives, stats
+
     def finetune(self, degenerate: bool, batch_modal: Optional[float]) -> None:
         if self.model is None or self.opt is None:
             return
@@ -2576,8 +2852,11 @@ class Optimizer:
             jlog({"event": "finetune", "batch": self.batch_index, "steps": 0,
                   "reason": "zero_advantage"})
             return
-        weighted.sort(key=lambda pair: pair[1], reverse=True)
-        weighted = weighted[:ELITE_K]
+        weighted, replay_stats = self.replay_coreset(weighted, ELITE_K)
+        if not weighted:
+            jlog({"event": "finetune", "batch": self.batch_index, "steps": 0,
+                  "reason": "empty_replay_coreset", **replay_stats})
+            return
         mean_w = sum(a for _, a in weighted) / len(weighted)
         if mean_w <= 0:
             return
@@ -2651,7 +2930,7 @@ class Optimizer:
         self.model.eval()
         jlog({"event": "finetune", "batch": self.batch_index, "steps": done,
               "elites": len(weighted), "loss": round(losses / max(1, done), 4),
-              "stagnation": self.stagnation})
+              "stagnation": self.stagnation, **replay_stats})
 
 
 # ---------------------------------------------------------------------------
